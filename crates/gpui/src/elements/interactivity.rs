@@ -2701,7 +2701,7 @@ impl Interactivity {
             let mut scroll_offset = scroll_offset.borrow_mut();
 
             scroll_offset.x = scroll_offset.x.clamp(-scroll_max.x, PrecisePixels::ZERO);
-            if scroll_to_bottom {
+            if scroll_to_bottom && allows_programmatic_scroll(style.overflow.y) {
                 scroll_offset.y = -scroll_max.y;
             } else {
                 scroll_offset.y = scroll_offset.y.clamp(-scroll_max.y, PrecisePixels::ZERO);
@@ -8145,6 +8145,27 @@ mod tests {
         });
         assert_eq!(handle.offset().x, px(-100.));
         assert_eq!((handle.top_item(), handle.bottom_item()), (2, 4));
+    }
+
+    #[gpui::test]
+    fn scroll_to_bottom_leaves_a_visible_overflow_alone(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let mut offset = |scrollable: fn(Stateful<Div>) -> Stateful<Div>| {
+            let handle = ScrollHandle::new();
+            handle.scroll_to_bottom();
+            cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+                let strip = scrollable(div().id("strip").size_full())
+                    .track_scroll(&handle)
+                    .child(div().flex_none().size(px(300.)));
+                ScrollView::wrap(strip, cx)
+            });
+            handle.offset()
+        };
+        assert_eq!(offset(|strip| strip.overflow_x_scroll()), Point::default());
+        assert_eq!(
+            offset(|strip| strip.overflow_hidden()),
+            point(px(0.), px(-200.))
+        );
     }
 
     #[gpui::test]
