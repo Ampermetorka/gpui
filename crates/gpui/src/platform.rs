@@ -3324,7 +3324,8 @@ pub struct WindowOptions {
     /// The platform may ignore requests it cannot satisfy.
     pub window_decorations: Option<WindowDecorations>,
 
-    /// Window icon in BGRA order (X11 only).
+    /// Window icon, shown instead of the application's on X11, and on Wayland if the compositor
+    /// supports `xdg-toplevel-icon-v1`.
     pub icon: Option<Arc<crate::BgraImage>>,
 
     /// Tab group name, allows opening the window as a native tab on macOS 10.12+. Windows with the same tabbing identifier will be grouped together.
@@ -3385,8 +3386,7 @@ pub struct WindowParams {
     #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
     pub show: bool,
 
-    /// An image to set as the window icon (x11 only)
-    #[cfg_attr(feature = "wayland", allow(dead_code))]
+    /// An image to set as the window icon (X11 and Wayland only)
     pub icon: Option<Arc<crate::BgraImage>>,
 
     #[cfg_attr(feature = "wayland", allow(dead_code))]

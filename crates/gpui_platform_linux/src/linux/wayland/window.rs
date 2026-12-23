@@ -9,7 +9,7 @@ use std::{
 
 use calloop::ping::Ping;
 use futures::channel::oneshot::Receiver;
-use gpui_util::collections::FxHashMap;
+use gpui_util::{ResultExt as _, collections::FxHashMap};
 
 use raw_window_handle as rwh;
 use wayland_backend::client::ObjectId;
@@ -286,6 +286,9 @@ impl WaylandSurfaceState {
         }
         if let Some(app_id) = params.app_id.as_ref() {
             toplevel.set_app_id(wayland_string(app_id));
+        }
+        if let Some(icon) = &params.icon {
+            super::icon::set_window_icon(globals, &toplevel, icon).log_err();
         }
 
         let xdg_parent = parent.as_ref().and_then(|w| w.toplevel());

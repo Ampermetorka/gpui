@@ -72,6 +72,9 @@ use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
 use wayland_protocols::xdg::system_bell::v1::client::xdg_system_bell_v1;
+use wayland_protocols::xdg::toplevel_icon::v1::client::{
+    xdg_toplevel_icon_manager_v1, xdg_toplevel_icon_v1,
+};
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 use wayland_protocols::{
     wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1},
@@ -268,6 +271,8 @@ pub(crate) struct Globals {
     gesture_manager: Option<zwp_pointer_gestures_v1::ZwpPointerGesturesV1>,
     pub(super) dialog: Option<xdg_wm_dialog_v1::XdgWmDialogV1>,
     pub(super) system_bell: Option<xdg_system_bell_v1::XdgSystemBellV1>,
+    pub(super) toplevel_icon_manager:
+        Option<xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1>,
     xdg_output_manager: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
     pub(super) executor: ForegroundExecutor,
     pub(super) frame_ping: Ping,
@@ -344,6 +349,7 @@ impl Globals {
             gesture_manager: globals.bind(&qh, 1..=3, ()).ok(),
             dialog: globals.bind(&qh, dialog_v..=dialog_v, ()).ok(),
             system_bell: globals.bind(&qh, 1..=1, ()).ok(),
+            toplevel_icon_manager: globals.bind(&qh, 1..=1, ()).ok(),
             // Since version 3, `wl_output.done` ends its updates too.
             xdg_output_manager: globals.bind(&qh, 3..=3, ()).ok(),
             executor,
@@ -2124,6 +2130,8 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
 
 delegate_noop!(WaylandClientStatePtr: ignore xdg_activation_v1::XdgActivationV1);
 delegate_noop!(WaylandClientStatePtr: ignore xdg_system_bell_v1::XdgSystemBellV1);
+delegate_noop!(WaylandClientStatePtr: ignore xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1);
+delegate_noop!(WaylandClientStatePtr: ignore xdg_toplevel_icon_v1::XdgToplevelIconV1);
 delegate_noop!(WaylandClientStatePtr: ignore zxdg_output_manager_v1::ZxdgOutputManagerV1);
 delegate_noop!(WaylandClientStatePtr: ignore wl_compositor::WlCompositor);
 delegate_noop!(WaylandClientStatePtr: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
@@ -3824,7 +3832,8 @@ pub(super) mod test_client;
 #[cfg(test)]
 mod tests {
     use gpui::{
-        App, Empty, InputHandler, PlatformInputHandler, TestAppContext, UTF16Selection, Window,
+        App, BgraImage, Empty, InputHandler, PlatformInputHandler, TestAppContext, UTF16Selection,
+        Window,
     };
     use std::{
         cell::Cell,
@@ -3836,6 +3845,7 @@ mod tests {
         test_client::{FIRST_SEAT, RegistryEvent, TestClient},
         *,
     };
+    use crate::linux::wayland::icon::set_window_icon;
 
     #[test]
     fn stale_ime_events_precede_the_session() {
@@ -4794,6 +4804,59 @@ mod tests {
         };
         for focused in ["window", "menu", "submenu"] {
             assert_eq!(outside_popups(focused, popup_parent), "window", "{focused}");
+        }
+    }
+
+    #[test]
+    fn a_window_icon_is_a_square_buffer() {
+        const MANAGER: u32 = 6;
+        let client = TestClient::connect_with(
+            &[RegistryEvent::Global(
+                MANAGER,
+                "xdg_toplevel_icon_manager_v1",
+                1,
+            )],
+            &[],
+        );
+        let globals = client.state().globals.clone();
+        let window = client.open_window();
+        let toplevel = window.0.toplevel().expect("a toplevel");
+        let image = BgraImage::from_bgra(3, 2, vec![255; 24]).unwrap();
+        set_window_icon(&globals, &toplevel, &image).unwrap();
+
+        let manager = globals.toplevel_icon_manager.as_ref().unwrap();
+        let manager = manager.id().protocol_id();
+        let set = xdg_toplevel_icon_manager_v1::REQ_SET_ICON_OPCODE;
+        let [on_window, icon] = client.last_request(manager, set).unwrap()[..] else {
+            panic!("unexpected arguments of set_icon");
+        };
+        assert_eq!(on_window, toplevel.id().protocol_id());
+
+        let add = xdg_toplevel_icon_v1::REQ_ADD_BUFFER_OPCODE;
+        let [buffer, scale] = client.last_request(icon, add).unwrap()[..] else {
+            panic!("unexpected arguments of add_buffer");
+        };
+        assert_eq!(scale, 1);
+
+        let shm = globals.shm.id().protocol_id();
+        let pools = client.requests(shm, wl_shm::REQ_CREATE_POOL_OPCODE);
+        let &[pool, length] = &pools.last().unwrap()[..] else {
+            panic!("unexpected arguments of create_pool");
+        };
+        assert_eq!(length, 3 * 3 * 4);
+        let create = wl_shm_pool::REQ_CREATE_BUFFER_OPCODE;
+        let format = wl_shm::Format::Argb8888 as u32;
+        assert_eq!(
+            client.last_request(pool, create),
+            Some(vec![buffer, 0, 3, 3, 12, format])
+        );
+        // A buffer that is gone before its icon is a protocol error.
+        let destroyed = [
+            (icon, xdg_toplevel_icon_v1::REQ_DESTROY_OPCODE),
+            (buffer, wl_buffer::REQ_DESTROY_OPCODE),
+        ];
+        for (object, opcode) in destroyed {
+            assert_eq!(client.requests(object, opcode).len(), 1);
         }
     }
 

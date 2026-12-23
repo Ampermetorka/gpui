@@ -2377,6 +2377,7 @@ dependencies = [
  "open",
  "parking_lot 0.13.0",
  "raw-window-handle",
+ "rustix",
  "smallvec",
  "url",
  "uuid",
