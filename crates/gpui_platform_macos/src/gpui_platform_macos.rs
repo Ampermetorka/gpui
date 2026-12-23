@@ -12,6 +12,7 @@ mod keyboard;
 mod pasteboard;
 mod quick_look;
 mod system_notifications;
+mod system_symbol;
 
 use gpui_renderer_metal as renderer;
 
@@ -47,6 +48,7 @@ pub(crate) use platform::*;
 pub(crate) use window::*;
 
 pub use platform::MacPlatform;
+pub use system_symbol::{SystemSymbol, system_symbol};
 
 trait BoolExt {
     fn to_objc(self) -> Bool;

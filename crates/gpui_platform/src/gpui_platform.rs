@@ -2,6 +2,9 @@
 
 pub use gpui::Platform;
 
+#[cfg(target_os = "macos")]
+pub use gpui_platform_macos::{SystemSymbol, system_symbol};
+
 #[cfg(target_family = "wasm")]
 pub use gpui_platform_web::WebBackendPreference;
 
