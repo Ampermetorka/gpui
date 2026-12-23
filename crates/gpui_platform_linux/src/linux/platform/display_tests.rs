@@ -262,6 +262,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         check_pointer_grab(handle, &mut received, cx).await;
         check_minimize_without_unmapping(cx).await;
         #[cfg(feature = "x11")]
+        check_forbidden_window_functions(cx).await;
+        #[cfg(feature = "x11")]
         check_arrow_cursor(cx).await;
         #[cfg(feature = "x11")]
         file_drop::check(cx).await;
@@ -1189,6 +1191,33 @@ impl Render for CountRenders {
         self.0.set(self.0.get() + 1);
         div().size_full()
     }
+}
+
+/// The window manager learns that a window can't be moved or minimized.
+#[cfg(feature = "x11")]
+async fn check_forbidden_window_functions(cx: &mut AsyncApp) {
+    let options = WindowOptions {
+        is_movable: false,
+        is_minimizable: false,
+        ..Default::default()
+    };
+    let handle = cx
+        .open_window(options, |_, cx| cx.new(|_| gpui::EmptyView))
+        .await
+        .unwrap();
+    let id = x11_window(handle, cx);
+    let output = Command::new("xprop")
+        .args(["-id", &id, "-notype", "_MOTIF_WM_HINTS"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "_MOTIF_WM_HINTS = 0x3, 0x32, 0x1, 0x0, 0x0"
+    );
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
 }
 
 // Simulate a compositing window manager that keeps minimized windows mapped.

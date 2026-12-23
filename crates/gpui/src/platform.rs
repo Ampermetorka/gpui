@@ -3268,6 +3268,9 @@ pub struct WindowOptions {
     /// Whether the window can be moved by the user. When `false`, the user cannot drag
     /// the window (on macOS this sets `NSWindow.isMovable`, which also disables the
     /// Window-menu tiling items); programmatic moves are still allowed.
+    ///
+    /// A Wayland client can't forbid it. There `false` only disables
+    /// [`Window::start_window_move`].
     pub is_movable: bool,
 
     /// Whether the application owns dragging of the (custom) titlebar, rather than
@@ -3304,7 +3307,9 @@ pub struct WindowOptions {
     /// Whether the window should be resizable by the user
     pub is_resizable: bool,
 
-    /// Whether the window should be minimized by the user
+    /// Whether the window should be minimized by the user.
+    ///
+    /// Has no effect on Wayland, and some X11 window managers, such as KWin, ignore it.
     pub is_minimizable: bool,
 
     /// The display to create the window on. If neither this nor `window_bounds` is set, the window

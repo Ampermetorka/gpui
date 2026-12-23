@@ -407,6 +407,8 @@ pub(crate) struct X11WindowState {
     redraw_requested: bool,
     client_side_decorations_supported: bool,
     supports_net_moveresize_window: bool,
+    is_movable: bool,
+    is_minimizable: bool,
     decorations: WindowDecorations,
     edge_constraints: Option<EdgeConstraints>,
     pub(super) handle: AnyWindowHandle,
@@ -997,6 +999,8 @@ impl X11WindowState {
                 background_appearance: WindowBackgroundAppearance::Opaque,
                 client_side_decorations_supported,
                 supports_net_moveresize_window,
+                is_movable: params.is_movable,
+                is_minimizable: params.is_minimizable,
                 decorations: WindowDecorations::Server,
                 last_insets: [0, 0, 0, 0],
                 edge_constraints: None,
@@ -1020,6 +1024,38 @@ impl X11WindowState {
     fn content_size(&self) -> Size<Pixels> {
         self.bounds.size
     }
+}
+
+/// The value of `_MOTIF_WM_HINTS`: flags, functions, decorations, input mode and status.
+///
+/// https://github.com/rust-windowing/winit/blob/master/src/platform_impl/linux/x11/util/hint.rs#L53-L87
+fn motif_hints(decorations: WindowDecorations, is_movable: bool, is_minimizable: bool) -> [u32; 5] {
+    const HINTS_FUNCTIONS: u32 = 1 << 0;
+    const HINTS_DECORATIONS: u32 = 1 << 1;
+    const FUNCTION_RESIZE: u32 = 1 << 1;
+    const FUNCTION_MOVE: u32 = 1 << 2;
+    const FUNCTION_MINIMIZE: u32 = 1 << 3;
+    const FUNCTION_MAXIMIZE: u32 = 1 << 4;
+    const FUNCTION_CLOSE: u32 = 1 << 5;
+
+    let mut flags = HINTS_DECORATIONS;
+    let mut functions = 0;
+    // Without the functions, the window manager offers all of them.
+    if !is_movable || !is_minimizable {
+        flags |= HINTS_FUNCTIONS;
+        functions = FUNCTION_RESIZE | FUNCTION_MAXIMIZE | FUNCTION_CLOSE;
+        if is_movable {
+            functions |= FUNCTION_MOVE;
+        }
+        if is_minimizable {
+            functions |= FUNCTION_MINIMIZE;
+        }
+    }
+    let decorations = match decorations {
+        WindowDecorations::Server => 1,
+        WindowDecorations::Client => 0,
+    };
+    [flags, functions, decorations, 0, 0]
 }
 
 pub(crate) struct X11Window(pub(super) X11WindowStatePtr);
@@ -2121,7 +2157,9 @@ impl PlatformWindow for X11Window {
 
     fn start_window_move(&self) {
         const MOVERESIZE_MOVE: u32 = 8;
-        self.send_moveresize(MOVERESIZE_MOVE).log_err();
+        if self.0.state.borrow().is_movable {
+            self.send_moveresize(MOVERESIZE_MOVE).log_err();
+        }
     }
 
     fn start_window_resize(&self, edge: ResizeEdge) {
@@ -2266,11 +2304,7 @@ impl PlatformWindow for X11Window {
             decorations = gpui::WindowDecorations::Server;
         }
 
-        // https://github.com/rust-windowing/winit/blob/master/src/platform_impl/linux/x11/util/hint.rs#L53-L87
-        let hints_data: [u32; 5] = match decorations {
-            WindowDecorations::Server => [1 << 1, 0, 1, 0, 0],
-            WindowDecorations::Client => [1 << 1, 0, 0, 0, 0],
-        };
+        let hints_data = motif_hints(decorations, state.is_movable, state.is_minimizable);
 
         let success = check_reply(
             || "X11 ChangeProperty for _MOTIF_WM_HINTS failed.",
@@ -2566,6 +2600,29 @@ mod tests {
             expected(Point::new(px(-20.), px(40.)))
         );
         assert_eq!(bounds(Some(Err(anyhow!("BadWindow")))), expected(previous));
+    }
+
+    #[test]
+    fn motif_hints_leave_out_what_the_window_forbids() {
+        const RESIZE_MAXIMIZE_CLOSE: u32 = 0b11_0010;
+        const MOVE: u32 = 0b100;
+        const MINIMIZE: u32 = 0b1000;
+        let server = WindowDecorations::Server;
+        let client = WindowDecorations::Client;
+        assert_eq!(motif_hints(server, true, true), [2, 0, 1, 0, 0]);
+        assert_eq!(motif_hints(client, true, true), [2, 0, 0, 0, 0]);
+        assert_eq!(
+            motif_hints(server, false, true),
+            [3, RESIZE_MAXIMIZE_CLOSE | MINIMIZE, 1, 0, 0]
+        );
+        assert_eq!(
+            motif_hints(client, true, false),
+            [3, RESIZE_MAXIMIZE_CLOSE | MOVE, 0, 0, 0]
+        );
+        assert_eq!(
+            motif_hints(server, false, false),
+            [3, RESIZE_MAXIMIZE_CLOSE, 1, 0, 0]
+        );
     }
 
     #[test]

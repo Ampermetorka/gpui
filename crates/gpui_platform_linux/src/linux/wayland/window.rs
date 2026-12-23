@@ -118,6 +118,7 @@ pub(super) struct WaylandWindowState {
     pub(super) surface: wl_surface::WlSurface,
     title: String,
     app_id: Option<String>,
+    is_movable: bool,
     appearance: WindowAppearance,
     kde_blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
     background_effects: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
@@ -709,6 +710,7 @@ impl WaylandWindowState {
             surface,
             title: title.to_string(),
             app_id: options.app_id,
+            is_movable: options.is_movable,
             kde_blur: None,
             background_effects: None,
             viewport,
@@ -2367,6 +2369,9 @@ impl PlatformWindow for WaylandWindow {
 
     fn start_window_move(&self) {
         let state = self.borrow();
+        if !state.is_movable {
+            return;
+        }
         let serial = state.client.get_serial(SerialKind::MousePress);
         if let Some(toplevel) = state.surface_state.toplevel() {
             toplevel._move(&state.client.seat(), serial.as_raw());

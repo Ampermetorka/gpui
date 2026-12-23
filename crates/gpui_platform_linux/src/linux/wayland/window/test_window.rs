@@ -40,6 +40,7 @@ impl WaylandWindow {
             surface,
             title: String::new(),
             app_id: None,
+            is_movable: true,
             appearance: WindowAppearance::Light,
             kde_blur: None,
             background_effects: None,
@@ -84,6 +85,21 @@ impl WaylandWindow {
             frame_ping,
         })
     }
+}
+
+#[test]
+fn a_window_that_is_not_movable_stays_in_place() {
+    let client = TestClient::connect();
+    let window = client.open_window();
+    window.borrow_mut().is_movable = false;
+    window.start_window_move();
+
+    let toplevel = window.0.toplevel().expect("a toplevel").id().protocol_id();
+    let moves = || client.last_request(toplevel, xdg_toplevel::REQ_MOVE_OPCODE);
+    assert_eq!(moves(), None);
+    window.borrow_mut().is_movable = true;
+    window.start_window_move();
+    assert!(moves().is_some());
 }
 
 #[test]
