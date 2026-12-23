@@ -1905,6 +1905,17 @@ impl CosmicTextSystemState {
             offs = run_end;
         }
 
+        // cosmic-text shapes an ellipsis for an empty text too, which panics when no font has been
+        // loaded yet.
+        if text.is_empty() {
+            return LineLayout {
+                font_size,
+                ascent: max_ascent.into(),
+                descent: max_descent.into(),
+                ..Default::default()
+            };
+        }
+
         // Even a single partial span can split a word from the default attributes.
         let has_partial_span = attrs_list
             .spans_iter()
@@ -6154,6 +6165,22 @@ mod tests {
         assert_eq!(text_system.1.lock().fonts.len(), 2);
         let _ = text_system.typographic_bounds(fallback_font_id, fallback_glyph)?;
         Ok(())
+    }
+
+    #[test]
+    fn an_empty_line_can_be_the_first_one_laid_out() {
+        let mut system_db = cosmic_text::fontdb::Database::new();
+        system_db.load_font_data(IBM_PLEX.to_vec());
+        let system = CosmicTextSystem::from_locale_and_system_db(
+            "en-US".to_string(),
+            system_db,
+            "IBM Plex Sans",
+        );
+
+        let layout = system.layout_line("", gpui::px(14.), &[]);
+
+        assert_eq!((layout.len, layout.width), (0, Pixels::ZERO));
+        assert!(layout.runs.is_empty());
     }
 
     #[test]
