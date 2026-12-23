@@ -1274,6 +1274,9 @@ impl X11Client {
                 }
                 handle_visibility_changed(state, event.window);
             }
+            Event::ClientMessage(event) if self.0.borrow().atoms.is_ping(&event) => {
+                self.get_window(event.window)?.answer_ping(event);
+            }
             Event::ClientMessage(event) => {
                 let window = self.get_window(event.window)?;
                 let [source, _, arg2, arg3, _] = event.data.as_data32();
@@ -1398,6 +1401,10 @@ impl X11Client {
                     self.read_xdnd_data(event.requestor, event.property, Some(event.time));
                 }
             }
+            // The focus isn't on this window, only the pointer is over it. If the window is unmapped
+            // next, no event takes this back and it would stay active.
+            Event::FocusIn(event) | Event::FocusOut(event)
+                if event.detail == xproto::NotifyDetail::POINTER => {}
             Event::ConfigureNotify(event) => {
                 let bounds = Bounds {
                     origin: Point {
@@ -2074,7 +2081,13 @@ impl X11Client {
             .enumerate()
             .filter_map(|(root_id, _)| {
                 Some(Rc::new(
-                    X11Display::new(&state.xcb_connection, state.scale_factor, root_id).ok()?,
+                    X11Display::new(
+                        &state.xcb_connection,
+                        &state.atoms,
+                        state.scale_factor,
+                        root_id,
+                    )
+                    .ok()?,
                 ) as Rc<dyn PlatformDisplay>)
             })
             .collect()
@@ -2084,6 +2097,7 @@ impl X11Client {
         let state = self.0.borrow();
         X11Display::new(
             &state.xcb_connection,
+            &state.atoms,
             state.scale_factor,
             state.x_root_index,
         )
@@ -2341,6 +2355,24 @@ impl X11Client {
             .get_any(clipboard::ClipboardKind::Clipboard, preferences)
             .context("X11: Failed to read from clipboard (clipboard)")
             .log_with_level(log::Level::Debug)
+    }
+
+    /// Activates the topmost window of the app, unless one of its windows has the focus.
+    pub(crate) fn activate(&self) {
+        if self.active_window().is_some() {
+            return;
+        }
+        let topmost = self
+            .window_stack()
+            .and_then(|windows| windows.into_iter().next());
+        let state = self.0.borrow();
+        let window = topmost.and_then(|topmost| {
+            let mut windows = state.windows.values();
+            windows.find(|window| window.handle() == topmost)
+        });
+        if let Some(window) = window {
+            window.window.request_activation();
+        }
     }
 
     pub(crate) fn active_window(&self) -> Option<AnyWindowHandle> {

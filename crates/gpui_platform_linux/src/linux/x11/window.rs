@@ -61,6 +61,8 @@ x11rb::atom_manager! {
         _NET_WM_PID,
         _NET_WM_USER_TIME,
         _NET_WM_NAME,
+        _NET_WM_PING,
+        WM_CLIENT_MACHINE,
         _NET_WM_ICON,
         _NET_WM_STATE,
         _NET_WM_STATE_MAXIMIZED_VERT,
@@ -82,9 +84,19 @@ x11rb::atom_manager! {
         _MOTIF_WM_HINTS,
         _GTK_SHOW_WINDOW_MENU,
         _GTK_FRAME_EXTENTS,
+        _KDE_NET_WM_BLUR_BEHIND_REGION,
         _GTK_EDGE_CONSTRAINTS,
         _NET_CLIENT_LIST_STACKING,
         _XIM_PROTOCOL,
+        _NET_CURRENT_DESKTOP,
+        _NET_WORKAREA,
+    }
+}
+
+impl XcbAtoms {
+    /// Whether a window manager asks if the window still responds.
+    pub(crate) fn is_ping(&self, message: &ClientMessageEvent) -> bool {
+        message.type_ == self.WM_PROTOCOLS && message.data.as_data32()[0] == self._NET_WM_PING
     }
 }
 
@@ -492,6 +504,8 @@ pub(crate) struct X11WindowState {
     redraw_requested: bool,
     client_side_decorations_supported: bool,
     supports_net_moveresize_window: bool,
+    is_movable: bool,
+    is_minimizable: bool,
     decorations: WindowDecorations,
     edge_constraints: Option<EdgeConstraints>,
     pub(super) handle: AnyWindowHandle,
@@ -499,6 +513,8 @@ pub(crate) struct X11WindowState {
     min_size: Option<Size<Pixels>>,
     /// The region set by the app, and the scale factor it was sent to the server with.
     input_region: Option<(Vec<Bounds<Pixels>>, f32)>,
+    /// What `_KDE_NET_WM_BLUR_BEHIND_REGION` holds, or `None` without the property.
+    blur_region: Option<Vec<u32>>,
     accesskit_adapter: Option<accesskit_unix::Adapter>,
 }
 
@@ -915,6 +931,18 @@ impl X11WindowState {
                 )?;
             }
 
+            // Window managers offer to kill a window that stops answering pings. They need its
+            // host to know that the process ID is one of theirs.
+            check_reply(
+                || "X11 ChangeProperty for WM_CLIENT_MACHINE failed.",
+                xcb.change_property8(
+                    xproto::PropMode::REPLACE,
+                    x_window,
+                    atoms.WM_CLIENT_MACHINE,
+                    xproto::AtomEnum::STRING,
+                    std::os::unix::ffi::OsStrExt::as_bytes(&*gethostname::gethostname()),
+                ),
+            )?;
             check_reply(
                 || "X11 ChangeProperty32 setting protocols failed.",
                 xcb.change_property32(
@@ -922,7 +950,11 @@ impl X11WindowState {
                     x_window,
                     atoms.WM_PROTOCOLS,
                     xproto::AtomEnum::ATOM,
-                    &[atoms.WM_DELETE_WINDOW, atoms._NET_WM_SYNC_REQUEST],
+                    &[
+                        atoms.WM_DELETE_WINDOW,
+                        atoms._NET_WM_PING,
+                        atoms._NET_WM_SYNC_REQUEST,
+                    ],
                 ),
             )?;
 
@@ -1050,7 +1082,7 @@ impl X11WindowState {
                 )?;
             }
 
-            let display = Rc::new(X11Display::new(xcb, scale_factor, x_screen_index)?);
+            let display = Rc::new(X11Display::new(xcb, atoms, scale_factor, x_screen_index)?);
             let supports_net_moveresize_window = params.kind != WindowKind::PopUp
                 && net_moveresize_supported_by_screen
                     .get(x_screen_index)
@@ -1087,10 +1119,13 @@ impl X11WindowState {
                 background_appearance: WindowBackgroundAppearance::Opaque,
                 client_side_decorations_supported,
                 supports_net_moveresize_window,
+                is_movable: params.is_movable,
+                is_minimizable: params.is_minimizable,
                 decorations: WindowDecorations::Server,
                 last_insets: [0, 0, 0, 0],
                 min_size: params.window_min_size,
                 input_region: None,
+                blur_region: None,
                 edge_constraints: None,
                 accesskit_adapter: None,
                 counter_id: sync_request_counter,
@@ -1113,6 +1148,38 @@ impl X11WindowState {
     fn content_size(&self) -> Size<Pixels> {
         self.bounds.size
     }
+}
+
+/// The value of `_MOTIF_WM_HINTS`: flags, functions, decorations, input mode and status.
+///
+/// https://github.com/rust-windowing/winit/blob/master/src/platform_impl/linux/x11/util/hint.rs#L53-L87
+fn motif_hints(decorations: WindowDecorations, is_movable: bool, is_minimizable: bool) -> [u32; 5] {
+    const HINTS_FUNCTIONS: u32 = 1 << 0;
+    const HINTS_DECORATIONS: u32 = 1 << 1;
+    const FUNCTION_RESIZE: u32 = 1 << 1;
+    const FUNCTION_MOVE: u32 = 1 << 2;
+    const FUNCTION_MINIMIZE: u32 = 1 << 3;
+    const FUNCTION_MAXIMIZE: u32 = 1 << 4;
+    const FUNCTION_CLOSE: u32 = 1 << 5;
+
+    let mut flags = HINTS_DECORATIONS;
+    let mut functions = 0;
+    // Without the functions, the window manager offers all of them.
+    if !is_movable || !is_minimizable {
+        flags |= HINTS_FUNCTIONS;
+        functions = FUNCTION_RESIZE | FUNCTION_MAXIMIZE | FUNCTION_CLOSE;
+        if is_movable {
+            functions |= FUNCTION_MOVE;
+        }
+        if is_minimizable {
+            functions |= FUNCTION_MINIMIZE;
+        }
+    }
+    let decorations = match decorations {
+        WindowDecorations::Server => 1,
+        WindowDecorations::Client => 0,
+    };
+    [flags, functions, decorations, 0, 0]
 }
 
 pub(crate) struct X11Window(pub(super) X11WindowStatePtr);
@@ -1436,6 +1503,65 @@ impl X11WindowStatePtr {
         }
     }
 
+    /// Tells the window manager that this window still handles its events.
+    pub(crate) fn answer_ping(&self, ping: ClientMessageEvent) {
+        let root = self.state.borrow().x_root_window;
+        check_reply(
+            || "X11 SendEvent to answer a ping failed.",
+            self.xcb.send_event(
+                false,
+                root,
+                xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+                ClientMessageEvent::new(32, root, ping.type_, ping.data),
+            ),
+        )
+        .log_err();
+    }
+
+    /// Asks the window manager to focus this window, and to restore it if it is minimized.
+    pub(crate) fn request_activation(&self) {
+        let (root, message_type) = {
+            let state = self.state.borrow();
+            (state.x_root_window, state.atoms._NET_ACTIVE_WINDOW)
+        };
+        let data = [1, xproto::Time::CURRENT_TIME.into(), 0, 0, 0];
+        check_reply(
+            || "X11 SendEvent to activate a window failed.",
+            self.xcb.send_event(
+                false,
+                root,
+                xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+                ClientMessageEvent::new(32, self.x_window, message_type, data),
+            ),
+        )
+        .log_err();
+    }
+
+    /// Tells KWin where to blur what is behind the window.
+    fn update_blur_region(&self, state: &mut X11WindowState) {
+        let blurred = state.background_appearance == WindowBackgroundAppearance::Blurred;
+        let region = blurred.then(|| {
+            let size = state.bounds.size.to_device_pixels(state.scale_factor);
+            blur_region(size.map(|length| length.0 as u32), state.last_insets)
+        });
+        if state.blur_region == region {
+            return;
+        }
+        let property = state.atoms._KDE_NET_WM_BLUR_BEHIND_REGION;
+        let request = match &region {
+            Some(region) => self.xcb.change_property32(
+                xproto::PropMode::REPLACE,
+                self.x_window,
+                property,
+                xproto::AtomEnum::CARDINAL,
+                region,
+            ),
+            None => self.xcb.delete_property(self.x_window, property),
+        };
+        check_reply(|| "X11 update of the blur region failed.", request).log_err();
+        state.blur_region = region;
+    }
+
     pub(super) fn request_redraw(&self) {
         self.state.borrow_mut().redraw_requested = true;
     }
@@ -1575,6 +1701,9 @@ impl X11WindowStatePtr {
             result
         };
 
+        if is_resize {
+            self.update_blur_region(&mut self.state.borrow_mut());
+        }
         if is_resize {
             let callback = self.callbacks.borrow_mut().resize.take();
             if let Some(mut fun) = callback {
@@ -2081,6 +2210,7 @@ impl PlatformWindow for X11Window {
             return;
         }
         state.background_appearance = background_appearance;
+        self.0.update_blur_region(&mut state);
         state.update_transparency();
         state.redraw_requested = true;
     }
@@ -2313,7 +2443,9 @@ impl PlatformWindow for X11Window {
 
     fn start_window_move(&self) {
         const MOVERESIZE_MOVE: u32 = 8;
-        self.send_moveresize(MOVERESIZE_MOVE).log_err();
+        if self.0.state.borrow().is_movable {
+            self.send_moveresize(MOVERESIZE_MOVE).log_err();
+        }
     }
 
     fn start_window_resize(&self, edge: ResizeEdge) {
@@ -2446,6 +2578,7 @@ impl PlatformWindow for X11Window {
                 ),
             )
             .log_err();
+            self.0.update_blur_region(&mut state);
         }
     }
 
@@ -2461,11 +2594,7 @@ impl PlatformWindow for X11Window {
             decorations = gpui::WindowDecorations::Server;
         }
 
-        // https://github.com/rust-windowing/winit/blob/master/src/platform_impl/linux/x11/util/hint.rs#L53-L87
-        let hints_data: [u32; 5] = match decorations {
-            WindowDecorations::Server => [1 << 1, 0, 1, 0, 0],
-            WindowDecorations::Client => [1 << 1, 0, 0, 0, 0],
-        };
+        let hints_data = motif_hints(decorations, state.is_movable, state.is_minimizable);
 
         let success = check_reply(
             || "X11 ChangeProperty for _MOTIF_WM_HINTS failed.",
@@ -2606,6 +2735,17 @@ impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
     fn deactivate_accessibility(&mut self) {
         (self.callback)();
     }
+}
+
+/// The rectangle inside of the shadow that a window draws, given the insets `[left, right, top,
+/// bottom]`. Without a shadow it is empty, which stands for the whole window at any size.
+fn blur_region(size: Size<u32>, [left, right, top, bottom]: [u32; 4]) -> Vec<u32> {
+    if [left, right, top, bottom] == [0; 4] {
+        return Vec::new();
+    }
+    let width = size.width.saturating_sub(left + right);
+    let height = size.height.saturating_sub(top + bottom);
+    vec![left, top, width, height]
 }
 
 #[cfg(test)]
@@ -2762,6 +2902,39 @@ mod tests {
             expected(Point::new(px(-20.), px(40.)))
         );
         assert_eq!(bounds(Some(Err(anyhow!("BadWindow")))), expected(previous));
+    }
+
+    #[test]
+    fn motif_hints_leave_out_what_the_window_forbids() {
+        const RESIZE_MAXIMIZE_CLOSE: u32 = 0b11_0010;
+        const MOVE: u32 = 0b100;
+        const MINIMIZE: u32 = 0b1000;
+        let server = WindowDecorations::Server;
+        let client = WindowDecorations::Client;
+        assert_eq!(motif_hints(server, true, true), [2, 0, 1, 0, 0]);
+        assert_eq!(motif_hints(client, true, true), [2, 0, 0, 0, 0]);
+        assert_eq!(
+            motif_hints(server, false, true),
+            [3, RESIZE_MAXIMIZE_CLOSE | MINIMIZE, 1, 0, 0]
+        );
+        assert_eq!(
+            motif_hints(client, true, false),
+            [3, RESIZE_MAXIMIZE_CLOSE | MOVE, 0, 0, 0]
+        );
+        assert_eq!(
+            motif_hints(server, false, false),
+            [3, RESIZE_MAXIMIZE_CLOSE, 1, 0, 0]
+        );
+    }
+
+    #[test]
+    fn blur_leaves_out_the_shadow() {
+        assert!(blur_region(size(800, 600), [0; 4]).is_empty());
+        assert_eq!(
+            blur_region(size(800, 600), [10, 20, 0, 40]),
+            [10, 0, 770, 560]
+        );
+        assert_eq!(blur_region(size(15, 15), [10; 4]), [10, 10, 0, 0]);
     }
 
     #[test]

@@ -186,6 +186,9 @@ fn check_refresh_rate_after_mode_change() {
     assert_eq!(after, at_144_hz);
 }
 
+#[cfg(feature = "x11")]
+mod window_manager;
+
 async fn exercise_display(cx: &mut AsyncApp) {
     // Neither --ignored nor the window manager opt-in authorizes global input.
     let compositor = cx.update(|cx| cx.compositor_name());
@@ -237,6 +240,11 @@ async fn exercise_display(cx: &mut AsyncApp) {
         for &(target, expected) in targets {
             assert_eq!(paste(compositor, target).await, expected);
         }
+    }
+
+    #[cfg(feature = "x11")]
+    if compositor == "X11" {
+        window_manager::check(handle, cx).await;
     }
     if compositor == "X11" {
         let offered = String::from_utf8(paste(compositor, "TARGETS").await).unwrap();

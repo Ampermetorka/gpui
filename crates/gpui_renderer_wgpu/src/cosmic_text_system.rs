@@ -1906,6 +1906,16 @@ impl CosmicTextSystemState {
             self.add_emoji_spans(text, offs, run, &properties, &mut attrs_list);
             offs = run_end;
         }
+        // cosmic-text shapes an ellipsis for an empty text too, which panics when no font has been
+        // loaded yet.
+        if text.is_empty() {
+            return LineLayout {
+                font_size,
+                ascent: max_ascent.into(),
+                descent: max_descent.into(),
+                ..Default::default()
+            };
+        }
         self.choose_fallback_fonts(text, font_runs, &mut attrs_list);
 
         // Even a single partial span can split a word from the default attributes.
@@ -5055,6 +5065,16 @@ mod tests {
             }]
         );
         assert!(take_font_runs(&mut runs, 1).is_empty());
+    }
+
+    #[test]
+    fn an_empty_line_can_be_the_first_one_laid_out() {
+        let system = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
+
+        let layout = system.layout_line("", gpui::px(14.), &[]);
+
+        assert_eq!((layout.len, layout.width), (0, Pixels::ZERO));
+        assert!(layout.runs.is_empty());
     }
 
     #[test]

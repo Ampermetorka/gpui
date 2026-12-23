@@ -634,6 +634,17 @@ impl ListState {
         if distance < px(0.) {
             state.follow_state.stop_following();
         }
+        let mut current_offset = current_offset;
+        if distance < px(0.)
+            && state.scroll_anchor.is_some()
+            && current_offset.item_ix == state.items.summary().count
+        {
+            // `scroll_to_end` leaves the anchor past the last item until the next layout moves
+            // it up to show the content that ends there.
+            let viewport_height = state.last_layout_bounds.unwrap_or_default().size.height;
+            let padding = state.last_padding.unwrap_or_default();
+            current_offset.offset_in_item = padding.top + padding.bottom - viewport_height;
+        }
 
         let mut cursor = state.items.cursor::<ListItemSummary>(());
         cursor.seek(&Count(current_offset.item_ix), Bias::Right);
@@ -3055,6 +3066,30 @@ mod test {
                     ..Default::default()
                 });
                 assert_eq!(-state.scroll_px_offset_for_scrollbar().y, px(expected_top));
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn test_scroll_by_up_after_scroll_to_end_before_redraw(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| crate::Empty);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let to_end: [fn(&ListState); 2] = [ListState::scroll_to_end, |state| {
+            state.set_follow_mode(FollowMode::Tail)
+        }];
+        for alignment in [crate::ListAlignment::Top, crate::ListAlignment::Bottom] {
+            for to_end in to_end {
+                let state = ListState::new(10, alignment, px(0.)).measure_all();
+                let row = |_| div().h(px(20.)).into_any();
+                draw_list(&state, 100., row, cx);
+
+                to_end(&state);
+                state.scroll_by(px(-30.));
+                draw_list(&state, 100., row, cx);
+
+                let offset = state.logical_scroll_top();
+                assert_eq!((offset.item_ix, offset.offset_in_item), (3, px(10.)));
+                assert!(!state.is_following_tail());
             }
         }
     }

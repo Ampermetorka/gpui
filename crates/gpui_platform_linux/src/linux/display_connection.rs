@@ -150,6 +150,15 @@ impl DisplayConnection {
         dispatch!(self, connection => connection.active_window(), headless => None)
     }
 
+    /// Brings the app to the front, unless one of its windows has the focus.
+    pub(crate) fn activate(&self) {
+        match self {
+            #[cfg(feature = "x11")]
+            Self::X11(connection) => connection.activate(),
+            _ => log::info!("activate is not implemented here, ignoring the call"),
+        }
+    }
+
     pub(crate) fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
         dispatch!(self, connection => connection.window_stack(), headless => None)
     }

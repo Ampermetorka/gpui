@@ -2106,6 +2106,7 @@ pub struct Window {
     window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
     touch_gestures: TouchGestureRecognizer,
+    steps_touch_momentum: bool,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
@@ -3388,6 +3389,7 @@ impl Window {
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::with_clock(handle.window_id(), clock)?,
             last_input_modality: InputModality::Mouse,
+            steps_touch_momentum: false,
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -8660,10 +8662,19 @@ impl Window {
     }
 
     fn schedule_touch_momentum_tick(&mut self) {
+        // The tick of a fling that just ended may still be waiting for the frame.
+        if !mem::replace(&mut self.steps_touch_momentum, true) {
+            self.step_touch_momentum_on_next_frame();
+        }
+    }
+
+    fn step_touch_momentum_on_next_frame(&mut self) {
         self.on_next_frame(|window, cx| {
             window.tick_touch_momentum(cx.background_executor().now(), cx);
             if window.touch_gestures.has_momentum() {
-                window.schedule_touch_momentum_tick();
+                window.step_touch_momentum_on_next_frame();
+            } else {
+                window.steps_touch_momentum = false;
             }
         });
     }
@@ -9660,6 +9671,8 @@ impl Window {
         cx: &mut App,
     ) -> oneshot::Receiver<usize> {
         let (sender, receiver) = oneshot::channel();
+        // Focusing the prompt only redraws if the focus moves.
+        self.refresh();
         let handle = PromptHandle::new(sender);
         let handle = (prompt_builder)(level, message, detail, answers, handle, self, cx);
         drop(self.prompt.replace(handle));
@@ -11975,6 +11988,110 @@ mod tests {
             .update(cx, |_, window, _| window.bounds().size)
             .unwrap();
         assert_eq!(opened_size, new_size);
+    }
+
+    #[gpui::test]
+    fn a_flick_during_a_fling_keeps_one_fling_step_per_frame(cx: &mut TestAppContext) {
+        struct Page;
+
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("page")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .child(div().flex_none().h(px(100_000.)))
+            }
+        }
+
+        let window = cx.add_window(|_, _| Page);
+        let flick = |cx: &mut TestAppContext| {
+            let started = cx.executor().now() - Duration::from_millis(80);
+            for (step, y) in [300., 267., 234., 201., 200.].into_iter().enumerate() {
+                let phase = match step {
+                    0 => TouchPhase::Started,
+                    4 => TouchPhase::Ended,
+                    _ => TouchPhase::Moved,
+                };
+                let event = TouchEvent {
+                    id: TouchId(1),
+                    phase,
+                    position: point(px(100.), px(y)),
+                    predicted_position: None,
+                    force: None,
+                    timestamp: Some(started + Duration::from_millis(20) * step as u32),
+                };
+                cx.update_window(window.into(), |_, window, cx| {
+                    window.dispatch_event(event.to_platform_input(), cx);
+                })
+                .unwrap();
+            }
+        };
+        let callbacks_of_a_frame = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, cx| {
+                    let callbacks = window.next_frame_callbacks.take();
+                    let count = callbacks.len();
+                    for callback in callbacks {
+                        callback(window, cx);
+                    }
+                    count
+                })
+                .unwrap()
+        };
+
+        flick(cx);
+        let one_fling = callbacks_of_a_frame(cx);
+        assert!(one_fling > 0);
+        flick(cx);
+        flick(cx);
+        assert_eq!(callbacks_of_a_frame(cx), one_fling);
+        assert_eq!(callbacks_of_a_frame(cx), one_fling);
+    }
+
+    #[gpui::test]
+    fn a_prompt_is_drawn_when_opening_it_does_not_move_the_focus(cx: &mut TestAppContext) {
+        struct Prompt(FocusHandle);
+
+        impl crate::EventEmitter<crate::PromptResponse> for Prompt {}
+
+        impl crate::Focusable for Prompt {
+            fn focus_handle(&self, _: &crate::App) -> FocusHandle {
+                self.0.clone()
+            }
+        }
+
+        impl Render for Prompt {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().debug_selector(|| "prompt".into()).size_full()
+            }
+        }
+
+        cx.update(|cx| {
+            cx.set_prompt_builder(|_, _, _, _, handle, window, cx| {
+                let prompt = cx.new(|cx| Prompt(cx.focus_handle()));
+                handle.with_view(prompt, window, cx)
+            });
+        });
+        let window = cx.add_window(|_, _| Empty);
+        let mut cx = crate::VisualTestContext::from_window(window.into(), cx);
+        let draw_if_needed = |cx: &mut crate::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                if window.invalidator.is_dirty() {
+                    window.draw(cx).clear(cx);
+                }
+            });
+        };
+        cx.update(|window, cx| window.disable_focus(cx));
+        draw_if_needed(&mut cx);
+
+        let _answer = cx.update(|window, cx| {
+            window.prompt(crate::PromptLevel::Info, "message", None, &["Ok"], cx)
+        });
+        draw_if_needed(&mut cx);
+
+        assert!(cx.debug_bounds("prompt").is_some());
     }
 
     #[gpui::test]
