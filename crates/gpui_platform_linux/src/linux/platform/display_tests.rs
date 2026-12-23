@@ -21,6 +21,8 @@ use std::{
 mod compose;
 #[cfg(feature = "x11")]
 mod file_drop;
+#[cfg(feature = "x11")]
+mod startup;
 
 thread_local! {
     static NEEDLESS_LIBRARIES: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
@@ -34,6 +36,9 @@ fn isolated_display_input_and_clipboard() {
         // Take cursors from the X server's font, in case no cursor theme is installed.
         super::change_environment("XCURSOR_THEME", Some("core"));
     }
+    #[cfg(feature = "x11")]
+    let launcher = (std::env::var("GPUI_TEST_COMPOSITOR").as_deref() == Ok("X11"))
+        .then(startup::Launcher::launch);
     run_app(Rc::new(LinuxPlatform::new(WindowingModes::all())), |cx| {
         Box::pin(async move {
             let timeout = cx.background_executor().timer(Duration::from_secs(30));
@@ -49,6 +54,10 @@ fn isolated_display_input_and_clipboard() {
     #[cfg(feature = "x11")]
     if std::env::var("GPUI_TEST_COMPOSITOR").as_deref() == Ok("X11") {
         check_refresh_rate_after_mode_change();
+    }
+    #[cfg(feature = "x11")]
+    if let Some(launcher) = launcher {
+        launcher.check();
     }
 }
 
@@ -68,6 +77,7 @@ fn check_refresh_rate_after_mode_change() {
         event_loop.handle(),
         Rc::new(RefCell::new(common)),
         &GraphicalEnvironment::detect(),
+        None,
     )
     .unwrap();
     let params = WindowParams {
@@ -243,6 +253,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         #[cfg(feature = "x11")]
         check_selection_requests(cx).await;
         check_selection(cx);
+        #[cfg(feature = "x11")]
+        startup::check_first_window(handle, cx);
         #[cfg(feature = "x11")]
         check_input_region(handle, cx);
         #[cfg(feature = "x11")]

@@ -311,9 +311,9 @@ pub(crate) struct LinuxPlatform {
     transition_waiter: RefCell<Option<oneshot::Sender<anyhow::Result<()>>>>,
 }
 
-/// What a Wayland connection made at startup may use from this process's environment.
+/// What a connection made at startup may use from this process's environment.
 ///
-/// Both are taken from the environment when the platform is created, before it starts any
+/// All are taken from the environment when the platform is created, before it starts any
 /// threads, and are only meaningful for the connection made then.
 #[derive(Default)]
 struct StartupEnvironment {
@@ -323,6 +323,9 @@ struct StartupEnvironment {
     /// started us already opened.
     #[cfg(feature = "wayland")]
     wayland_socket: Option<std::os::unix::net::UnixStream>,
+    /// Names this launch in the startup notification protocol of X11 desktops.
+    #[cfg(feature = "x11")]
+    startup_id: Option<String>,
 }
 
 /// Sets or removes a variable in this process's environment, which programs that we launch
@@ -350,6 +353,8 @@ impl LinuxPlatform {
             activation_token: crate::linux::take_startup_activation_token_from_environment(),
             #[cfg(feature = "wayland")]
             wayland_socket: crate::linux::take_wayland_socket_from_environment(),
+            #[cfg(feature = "x11")]
+            startup_id: crate::linux::take_startup_id_from_environment(),
         };
         let event_loop = EventLoop::try_new().expect("failed to create Linux event loop");
         let (common, main_receiver, power_receiver) = LinuxCommon::new(event_loop.get_signal());
@@ -458,6 +463,7 @@ impl LinuxPlatform {
                 loop_handle,
                 common,
                 environment,
+                startup.startup_id,
             )?)),
         }
     }

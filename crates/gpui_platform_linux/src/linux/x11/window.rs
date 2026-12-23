@@ -71,6 +71,9 @@ x11rb::atom_manager! {
         _NET_WM_SYNC_REQUEST,
         _NET_WM_SYNC_REQUEST_COUNTER,
         _NET_WM_BYPASS_COMPOSITOR,
+        _NET_STARTUP_ID,
+        _NET_STARTUP_INFO,
+        _NET_STARTUP_INFO_BEGIN,
         _NET_WM_MOVERESIZE,
         _NET_MOVERESIZE_WINDOW,
         _NET_WM_WINDOW_TYPE,
@@ -2427,6 +2430,7 @@ mod tests {
             event_loop.handle(),
             Rc::new(RefCell::new(common)),
             &GraphicalEnvironment::detect(),
+            None,
         )
         .unwrap();
         let params = WindowParams {
@@ -2684,6 +2688,7 @@ mod tests {
             event_loop.handle(),
             Rc::new(RefCell::new(common)),
             &GraphicalEnvironment::detect(),
+            None,
         )
         .unwrap();
         let params = WindowParams {

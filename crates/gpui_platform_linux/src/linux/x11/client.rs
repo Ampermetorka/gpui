@@ -47,7 +47,9 @@ use super::{
     XimHandler, button_or_scroll_from_event_detail, check_reply,
     clipboard::{self, Clipboard},
     get_reply, get_valuator_axis_index, handle_connection_error, modifiers_from_state,
-    pressed_button_from_mask, xcb_flush,
+    pressed_button_from_mask,
+    startup::StartupSequence,
+    xcb_flush,
 };
 
 use crate::linux::{
@@ -253,6 +255,8 @@ pub(crate) struct X11ClientState {
     /// indexed by screen. Each screen can have its own window manager.
     net_moveresize_supported_by_screen: Rc<[bool]>,
     pub(crate) x_root_index: usize,
+    /// Until the first window appears.
+    startup: Option<StartupSequence>,
     pub(crate) resource_database: Database,
     pub(crate) atoms: XcbAtoms,
     pub(crate) windows: FxHashMap<xproto::Window, WindowRef>,
@@ -438,6 +442,7 @@ impl X11Connection {
         handle: LoopHandle<'static, ()>,
         common: Rc<RefCell<LinuxCommon>>,
         environment: &GraphicalEnvironment,
+        startup_id: Option<String>,
     ) -> anyhow::Result<Self> {
         let display = environment
             .x11_display
@@ -626,6 +631,7 @@ impl X11Connection {
                 client_side_decorations_supported,
                 net_moveresize_supported_by_screen,
                 x_root_index,
+                startup: startup_id.map(|id| StartupSequence { id }),
                 resource_database,
                 atoms,
                 windows: FxHashMap::default(),
@@ -1190,6 +1196,10 @@ impl X11Client {
                 let mut state = self.0.borrow_mut();
                 if let Some(window_ref) = state.windows.get_mut(&event.window) {
                     window_ref.is_mapped = true;
+                    if let Some(startup) = state.startup.take() {
+                        let root = state.xcb_connection.setup().roots[state.x_root_index].root;
+                        startup.complete(&state.xcb_connection, &state.atoms, root, event.window);
+                    }
                 }
                 handle_visibility_changed(state, event.window);
             }
@@ -2054,6 +2064,9 @@ impl X11Client {
             ),
         )
         .log_err();
+        if let Some(startup) = &state.startup {
+            startup.add_window(&state.xcb_connection, &state.atoms, x_window);
+        }
         xcb_flush(&state.xcb_connection);
 
         let window_ref = WindowRef {
