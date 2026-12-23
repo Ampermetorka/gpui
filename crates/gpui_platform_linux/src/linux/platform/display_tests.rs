@@ -495,7 +495,7 @@ async fn check_held_key(
 }
 
 // Window managers and launchers grab the keyboard for their shortcuts. The focus only moves if
-// they also set it.
+// they also set it. If no window has it then, the one under the pointer gets a `FocusIn` too.
 #[cfg(feature = "x11")]
 async fn check_keyboard_grab(
     handle: WindowHandle<Probe>,
@@ -524,9 +524,12 @@ async fn check_keyboard_grab(
         })
         .unwrap();
 
-    for (move_focus, expected) in [
-        (false, &[][..]),
-        (true, &[(false, false), (true, true)][..]),
+    xdotool(&["mousemove", "--window", &id, "20", "20"]).await;
+    let moved = &[(false, false), (true, true)][..];
+    for (new_focus, expected) in [
+        (None, &[][..]),
+        (Some(InputFocus::NONE), moved),
+        (Some(InputFocus::POINTER_ROOT), moved),
     ] {
         xdotool(&["windowfocus", &id, "keydown", "F8"]).await;
         assert_eq!(events.next().await, Some(Event::Down("f8".into(), false)));
@@ -537,9 +540,9 @@ async fn check_keyboard_grab(
             .reply()
             .unwrap();
         assert_eq!(grab.status, GrabStatus::SUCCESS);
-        if move_focus {
+        if let Some(new_focus) = new_focus {
             connection
-                .set_input_focus(InputFocus::NONE, x11rb::NONE, x11rb::CURRENT_TIME)
+                .set_input_focus(InputFocus::NONE, new_focus, x11rb::CURRENT_TIME)
                 .unwrap()
                 .check()
                 .unwrap();
@@ -561,7 +564,7 @@ async fn check_keyboard_grab(
         assert_eq!(event, Some(Event::Down("f8".into(), false)));
         assert_eq!(events.next().await, Some(Event::Up("f8".into())));
         let changes: Vec<_> = std::iter::from_fn(|| activations.try_recv().ok()).collect();
-        assert_eq!(changes, expected, "focus moved: {move_focus}");
+        assert_eq!(changes, expected, "focus moved to: {new_focus:?}");
     }
 }
 

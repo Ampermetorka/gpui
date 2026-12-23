@@ -31,7 +31,7 @@ use x11rb::{
     protocol::xkb::ConnectionExt as _,
     protocol::xproto::{
         AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent,
-        ConnectionExt as _, EventMask, NotifyMode, Visibility,
+        ConnectionExt as _, EventMask, NotifyDetail, NotifyMode, Visibility,
     },
     protocol::{Event, dri3, randr, render, xinput, xkb, xproto},
     resource_manager::Database,
@@ -1378,6 +1378,10 @@ impl X11Client {
                     handle_visibility_changed(self.0.borrow_mut(), event.window);
                 }
             }
+            // The focus isn't on this window, only the pointer is over it. If the window is unmapped
+            // next, no event takes this back and it would stay active.
+            Event::FocusIn(event) | Event::FocusOut(event)
+                if event.detail == NotifyDetail::POINTER => {}
             // Another client grabbed the keyboard, for example for a global shortcut. The focus
             // stays with the window, but the release of a held key may never arrive.
             Event::FocusIn(event) | Event::FocusOut(event)
