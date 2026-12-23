@@ -2189,6 +2189,7 @@ dependencies = [
  "objc2-metal 0.3.2",
  "parking",
  "parking_lot 0.13.0",
+ "percent-encoding",
  "pin-project",
  "pollster 1.0.3",
  "postage",
