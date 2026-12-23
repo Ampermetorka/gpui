@@ -741,6 +741,9 @@ impl X11Client {
                                 window.set_button_layout();
                             }
                         }
+                        XDPEvent::TitlebarDoubleClick(action) => {
+                            client.with_common(|common| common.titlebar_double_click = action);
+                        }
                         XDPEvent::CursorTheme(_) | XDPEvent::CursorSize(_) => {
                             // noop, X11 manages this for us.
                         }

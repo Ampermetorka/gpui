@@ -94,12 +94,59 @@ pub(crate) type LinuxTextSystem = cfg_select! {
     _ => gpui::NoopTextSystem,
 };
 
+/// What a double click on a title bar does. The desktop's `action-double-click-titlebar` selects it.
+#[cfg_attr(not(any(feature = "wayland", feature = "x11")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TitlebarAction {
+    #[default]
+    ToggleMaximize,
+    Minimize,
+    ShowMenu,
+    Nothing,
+}
+
+#[cfg_attr(not(any(feature = "wayland", feature = "x11")), allow(dead_code))]
+impl TitlebarAction {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            // Windows can't be maximized in one direction only, so do what GTK does.
+            "toggle-maximize" | "toggle-maximize-horizontally" | "toggle-maximize-vertically" => {
+                Some(Self::ToggleMaximize)
+            }
+            "minimize" => Some(Self::Minimize),
+            "menu" => Some(Self::ShowMenu),
+            // Wayland has no request to shade or lower a window.
+            "none" | "toggle-shade" | "lower" => Some(Self::Nothing),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn perform(
+        self,
+        window: &impl PlatformWindow,
+        is_resizable: bool,
+        is_minimizable: bool,
+    ) {
+        if window.is_fullscreen() {
+            return;
+        }
+        match self {
+            Self::ToggleMaximize if is_resizable => window.zoom(),
+            Self::Minimize if is_minimizable => window.minimize(),
+            Self::ShowMenu => window.show_window_menu(window.mouse_position()),
+            Self::ToggleMaximize | Self::Minimize | Self::Nothing => {}
+        }
+    }
+}
+
 pub(crate) struct LinuxCommon {
     pub(crate) foreground_executor: ForegroundExecutor,
     pub(crate) text_system: Arc<LinuxTextSystem>,
     pub(crate) appearance: WindowAppearance,
     pub(crate) auto_hide_scrollbars: bool,
     pub(crate) button_layout: WindowButtonLayout,
+    #[cfg_attr(not(any(feature = "wayland", feature = "x11")), allow(dead_code))]
+    pub(crate) titlebar_double_click: TitlebarAction,
     pub(crate) text_scale_factor: f32,
     pub(crate) callbacks: PlatformHandlers,
     pub(crate) signal: LoopSignal,
@@ -152,6 +199,7 @@ impl LinuxCommon {
             appearance: WindowAppearance::Light,
             auto_hide_scrollbars: false,
             button_layout: WindowButtonLayout::linux_default(),
+            titlebar_double_click: TitlebarAction::default(),
             text_scale_factor: 1.0,
             callbacks,
             signal,
@@ -2132,6 +2180,23 @@ mod tests {
             [(PowerMode::LowPower, false), (PowerMode::Balanced, true)]
         );
         Ok(())
+    }
+
+    #[test]
+    fn title_bar_actions_of_the_desktop_parse() {
+        use TitlebarAction::*;
+
+        for (value, action) in [
+            ("toggle-maximize", Some(ToggleMaximize)),
+            ("toggle-maximize-vertically", Some(ToggleMaximize)),
+            ("minimize", Some(Minimize)),
+            ("menu", Some(ShowMenu)),
+            ("none", Some(Nothing)),
+            ("lower", Some(Nothing)),
+            ("", None),
+        ] {
+            assert_eq!(TitlebarAction::parse(value), action, "{value}");
+        }
     }
 
     #[test]

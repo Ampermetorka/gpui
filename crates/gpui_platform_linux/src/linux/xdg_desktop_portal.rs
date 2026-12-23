@@ -10,7 +10,7 @@ use futures::future::BoxFuture;
 
 use gpui::{BackgroundExecutor, Task, WindowAppearance};
 
-use crate::linux::SystemTextRenderingMode;
+use crate::linux::{SystemTextRenderingMode, TitlebarAction};
 
 pub(super) enum Event {
     WindowAppearance(WindowAppearance),
@@ -19,6 +19,7 @@ pub(super) enum Event {
     #[cfg_attr(feature = "x11", allow(dead_code))]
     CursorSize(u32),
     ButtonLayout(String),
+    TitlebarDoubleClick(TitlebarAction),
     #[cfg_attr(feature = "x11", allow(dead_code))]
     TextScaleFactor(f32),
     TextRenderingMode(SystemTextRenderingMode),
@@ -27,6 +28,8 @@ pub(super) enum Event {
 const GNOME_INTERFACE: &str = "org.gnome.desktop.interface";
 const FONT_ANTIALIASING: &str = "font-antialiasing";
 const FONT_RGBA_ORDER: &str = "font-rgba-order";
+const GNOME_WM_PREFERENCES: &str = "org.gnome.desktop.wm.preferences";
+const TITLEBAR_DOUBLE_CLICK: &str = "action-double-click-titlebar";
 
 /// Forwards desktop settings from the portal to the event loop.
 ///
@@ -125,6 +128,19 @@ async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
         }));
     }
 
+    if let Ok(mut titlebar_double_click_changed) = settings
+        .receive_setting_changed_with_args::<String>(GNOME_WM_PREFERENCES, TITLEBAR_DOUBLE_CLICK)
+        .await
+    {
+        let sender = sender.clone();
+        listeners.push(Box::pin(async move {
+            while let Some(action) = titlebar_double_click_changed.next().await {
+                sender.send(Event::TitlebarDoubleClick(titlebar_action(&action?)))?;
+            }
+            anyhow::Ok(())
+        }));
+    }
+
     if let Ok(mut text_scale_changed) = settings
         .receive_setting_changed_with_args::<f64>(
             "org.gnome.desktop.interface",
@@ -182,6 +198,13 @@ async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
         .await
     {
         sender.send(Event::ButtonLayout(initial_layout))?;
+    }
+
+    if let Ok(initial_action) = settings
+        .read::<String>(GNOME_WM_PREFERENCES, TITLEBAR_DOUBLE_CLICK)
+        .await
+    {
+        sender.send(Event::TitlebarDoubleClick(titlebar_action(&initial_action)))?;
     }
 
     if let Ok(initial_scale) = settings
@@ -252,6 +275,10 @@ impl EventSource for XDPEventSource {
 
 fn cursor_size(value: i32) -> Option<u32> {
     u32::try_from(value).ok().filter(|&size| size > 0)
+}
+
+fn titlebar_action(value: &str) -> TitlebarAction {
+    TitlebarAction::parse(value).unwrap_or_default()
 }
 
 const MIN_TEXT_SCALE_FACTOR: f32 = 0.5;
@@ -501,6 +528,9 @@ mod tests {
                 "cursor-theme" => (Variant::from("Adwaita"), Variant::from("Yaru")),
                 "cursor-size" => (Variant::from(24i32), Variant::from(48i32)),
                 "button-layout" => (Variant::from(":close"), Variant::from("close:")),
+                "action-double-click-titlebar" => {
+                    (Variant::from("toggle-maximize"), Variant::from("menu"))
+                }
                 "text-scaling-factor" => (Variant::from(1f64), Variant::from(2f64)),
                 _ => return Err(fdo::Error::Failed("no such setting".into())),
             };
@@ -543,6 +573,9 @@ mod tests {
                     Event::CursorTheme(theme) => ("cursor theme", theme),
                     Event::CursorSize(size) => ("cursor size", size.to_string()),
                     Event::ButtonLayout(layout) => ("button layout", layout),
+                    Event::TitlebarDoubleClick(action) => {
+                        ("title bar double click", format!("{action:?}"))
+                    }
                     Event::TextScaleFactor(scale) => ("text scale", scale.to_string()),
                     Event::TextRenderingMode(mode) => ("text rendering", format!("{mode:?}")),
                 };
@@ -557,6 +590,7 @@ mod tests {
                 ("cursor size", "48"),
                 ("cursor theme", "Yaru"),
                 ("text scale", "2"),
+                ("title bar double click", "ShowMenu"),
             ]
             .map(|(name, value)| (name, value.to_owned())),
         );

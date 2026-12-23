@@ -2119,6 +2119,14 @@ impl PlatformWindow for X11Window {
         .log_err();
     }
 
+    fn titlebar_double_click(&self, is_resizable: bool, is_minimizable: bool) {
+        let Some(client) = self.0.state.borrow().client.0.upgrade() else {
+            return;
+        };
+        let action = client.borrow().common.borrow().titlebar_double_click;
+        action.perform(self, is_resizable, is_minimizable);
+    }
+
     fn start_window_move(&self) {
         const MOVERESIZE_MOVE: u32 = 8;
         self.send_moveresize(MOVERESIZE_MOVE).log_err();

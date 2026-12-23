@@ -93,9 +93,9 @@ use super::{
 
 use crate::linux::{
     ClickState, ImeInput, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT, SCROLL_LINES,
-    apply_composed_text, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
-    keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
-    open_uri_internal, paths_from_uri_list, pinch_delta, read_fd_with_timeout,
+    TitlebarAction, apply_composed_text, capslock_from_xkb, cursor_style_to_icon_names,
+    get_xkb_compose_state, keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb,
+    new_xkb_context, open_uri_internal, paths_from_uri_list, pinch_delta, read_fd_with_timeout,
     reveal_path_internal,
     wayland::{
         clipboard::{
@@ -998,6 +998,11 @@ impl WaylandClientStatePtr {
         self.get_client().borrow().wl_seat.clone()
     }
 
+    pub(super) fn titlebar_double_click(&self) -> TitlebarAction {
+        let common = self.get_client().borrow().common.clone();
+        common.borrow().titlebar_double_click
+    }
+
     pub(super) fn activation_context(&self) -> Option<ActivationContext> {
         self.0
             .upgrade()?
@@ -1572,6 +1577,12 @@ impl WaylandConnection {
                             for window in windows {
                                 window.set_button_layout();
                             }
+                        }
+                    }
+                    XDPEvent::TitlebarDoubleClick(action) => {
+                        if let Some(client) = client.0.upgrade() {
+                            let common = client.borrow().common.clone();
+                            common.borrow_mut().titlebar_double_click = action;
                         }
                     }
                     XDPEvent::CursorTheme(theme) => {
@@ -4795,6 +4806,60 @@ mod tests {
         for focused in ["window", "menu", "submenu"] {
             assert_eq!(outside_popups(focused, popup_parent), "window", "{focused}");
         }
+    }
+
+    #[test]
+    fn a_double_click_on_the_title_bar_follows_the_desktop() {
+        let client = TestClient::connect();
+        let window = client.open_window();
+        let toplevel = window.0.toplevel().expect("a toplevel").id().protocol_id();
+        let requests = || {
+            [
+                xdg_toplevel::REQ_SET_MAXIMIZED_OPCODE,
+                xdg_toplevel::REQ_SET_MINIMIZED_OPCODE,
+                xdg_toplevel::REQ_SHOW_WINDOW_MENU_OPCODE,
+            ]
+            .map(|opcode| client.requests(toplevel, opcode).len())
+        };
+        let set_action = |action| {
+            let common = client.state().common.clone();
+            common.borrow_mut().titlebar_double_click = action;
+        };
+
+        // The desktop hasn't answered yet.
+        window.titlebar_double_click(true, true);
+        assert_eq!(requests(), [1, 0, 0]);
+        window.titlebar_double_click(false, true);
+        assert_eq!(requests(), [1, 0, 0]);
+
+        set_action(TitlebarAction::Minimize);
+        window.titlebar_double_click(true, true);
+        window.titlebar_double_click(true, false);
+        assert_eq!(requests(), [1, 1, 0]);
+
+        set_action(TitlebarAction::ShowMenu);
+        window.titlebar_double_click(true, true);
+        assert_eq!(requests(), [1, 1, 1]);
+
+        set_action(TitlebarAction::Nothing);
+        window.titlebar_double_click(true, true);
+        assert_eq!(requests(), [1, 1, 1]);
+
+        set_action(TitlebarAction::ToggleMaximize);
+        window
+            .0
+            .handle_toplevel_event(xdg_toplevel::Event::Configure {
+                width: 1920,
+                height: 1080,
+                states: (xdg_toplevel::State::Fullscreen as u32)
+                    .to_ne_bytes()
+                    .into(),
+            });
+        window
+            .0
+            .handle_xdg_surface_event(xdg_surface::Event::Configure { serial: 1 });
+        window.titlebar_double_click(true, true);
+        assert_eq!(requests(), [1, 1, 1]);
     }
 
     #[test]

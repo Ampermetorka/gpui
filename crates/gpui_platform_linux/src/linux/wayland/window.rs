@@ -2365,6 +2365,11 @@ impl PlatformWindow for WaylandWindow {
         }
     }
 
+    fn titlebar_double_click(&self, is_resizable: bool, is_minimizable: bool) {
+        let action = self.borrow().client.titlebar_double_click();
+        action.perform(self, is_resizable, is_minimizable);
+    }
+
     fn start_window_move(&self) {
         let state = self.borrow();
         let serial = state.client.get_serial(SerialKind::MousePress);
