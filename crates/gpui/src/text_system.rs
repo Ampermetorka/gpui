@@ -1044,19 +1044,18 @@ impl WindowTextSystem {
         {
             for part in std::iter::once(first).chain(rest.split('\n')) {
                 let mut decoration_runs = SmallVec::new();
-                let font_run = if part.is_empty() {
-                    None
-                } else {
+                if !part.is_empty() {
                     decoration_runs.push(run.decoration(part.len()));
-                    Some(FontRun {
-                        len: part.len(),
-                        font_id: self.resolve_font(&run.font),
-                    })
+                }
+                // An empty line still has the ascent and descent of its font.
+                let font_run = FontRun {
+                    len: part.len(),
+                    font_id: self.resolve_font(&run.font),
                 };
                 let (layout, text) = self.line_layout_cache.layout_wrapped_line_and_text(
                     part,
                     font_size,
-                    font_run.as_slice(),
+                    &[font_run],
                     wrap_width,
                     remaining,
                     SharedString::clone,
@@ -1073,6 +1072,7 @@ impl WindowTextSystem {
             }
             return Ok(lines);
         }
+        let last_run = runs.last();
         let mut runs = runs.iter().filter(|run| run.len > 0);
         let mut current_run: Option<(&TextRun, usize)> = runs.next().map(|run| (run, run.len));
         let mut font_runs = self.font_runs_buffer.take();
@@ -1125,6 +1125,14 @@ impl WindowTextSystem {
                     current_run = runs.next().map(|next| (next, next.len));
                 }
                 run_start += run_len_within_line;
+            }
+            if line_start == line_end
+                && let Some(run) = current_run.map(|(run, _)| run).or(last_run)
+            {
+                font_runs.push(FontRun {
+                    len: 0,
+                    font_id: self.resolve_font(&run.font),
+                });
             }
 
             self.track_font_runs(font_runs.len());

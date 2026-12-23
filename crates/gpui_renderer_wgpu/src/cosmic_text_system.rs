@@ -6235,6 +6235,40 @@ mod tests {
     }
 
     #[test]
+    fn empty_hard_lines_have_the_ascent_of_their_font() -> Result<()> {
+        const VARIABLE_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestVariable.ttf");
+        let text_system = text_system()?;
+        text_system.add_fonts(vec![Cow::Borrowed(VARIABLE_FONT)])?;
+        let system = Arc::new(gpui::TextSystem::new(Arc::new(text_system)));
+        let window = gpui::WindowTextSystem::new(system);
+        let run = |len, family: &'static str| gpui::TextRun {
+            len,
+            font: gpui::font(family),
+            ..Default::default()
+        };
+        let ascents = |text: &'static str, runs: &[gpui::TextRun]| -> Result<Vec<Pixels>> {
+            let lines = window.shape_text(text.into(), gpui::px(16.), runs, None, None)?;
+            Ok(lines.iter().map(|line| line.ascent()).collect())
+        };
+        let (plex_run, variable_run) = (
+            |len| run(len, "IBM Plex Sans"),
+            |len| run(len, "GpuiTestVariable"),
+        );
+        let plex = ascents("a", &[plex_run(1)])?[0];
+        let variable = ascents("a", &[variable_run(1)])?[0];
+        assert!(plex > Pixels::ZERO && variable > Pixels::ZERO && plex != variable);
+
+        assert_eq!(ascents("", &[plex_run(0)])?, [plex]);
+        assert_eq!(ascents("", &[variable_run(0)])?, [variable]);
+        assert_eq!(ascents("\na\n", &[plex_run(3)])?, [plex; 3]);
+        assert_eq!(
+            ascents("a\n\n\na\n", &[plex_run(3), variable_run(3)])?,
+            [plex, plex, variable, variable, variable]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn layout_line_with_partial_font_runs_resolves_uncovered_tail() -> Result<()> {
         let mut system_db = cosmic_text::fontdb::Database::new();
         system_db.load_font_data(IBM_PLEX.to_vec());
