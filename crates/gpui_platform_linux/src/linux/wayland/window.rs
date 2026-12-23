@@ -29,9 +29,12 @@ use wayland_protocols::{
     wp::fractional_scale::v1::client::wp_fractional_scale_v1,
     xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1,
 };
-use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
+use wayland_protocols_plasma::{
+    appmenu::client::org_kde_kwin_appmenu, blur::client::org_kde_kwin_blur,
+};
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
+use crate::linux::app_menu::{AppMenu, AppMenuAddress, AppMenuWindow};
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{
     Globals, ImeInput, Output, PendingActivation, WaylandClientStatePtr, get_window,
@@ -120,6 +123,7 @@ pub(super) struct WaylandWindowState {
     app_id: Option<String>,
     appearance: WindowAppearance,
     kde_blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
+    app_menu: Option<AppMenuWindow>,
     background_effects: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
     viewport: Option<wp_viewport::WpViewport>,
     fractional_scale: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
@@ -710,6 +714,7 @@ impl WaylandWindowState {
             title: title.to_string(),
             app_id: options.app_id,
             kde_blur: None,
+            app_menu: None,
             background_effects: None,
             viewport,
             fractional_scale,
@@ -881,6 +886,23 @@ pub(crate) struct WaylandWindow(pub(super) WaylandWindowStatePtr);
 /// The protocol allows at most 4000 bytes.
 const SURROUNDING_TEXT_LIMIT: usize = 4000;
 
+/// The menus that the compositor knows for a toplevel.
+struct PublishedMenu(RefCell<Option<org_kde_kwin_appmenu::OrgKdeKwinAppmenu>>);
+
+impl PublishedMenu {
+    fn withdraw(&self) {
+        if let Some(menu) = self.0.take() {
+            menu.release();
+        }
+    }
+}
+
+impl Drop for PublishedMenu {
+    fn drop(&mut self) {
+        self.withdraw();
+    }
+}
+
 impl Drop for WaylandWindow {
     fn drop(&mut self) {
         self.0.frame_loop.set(FrameLoop::Parked);
@@ -897,7 +919,10 @@ impl Drop for WaylandWindow {
 
         state.renderer.take();
 
-        // Destroy blur first, this has no dependencies.
+        // Withdraw the menus, this has no dependencies.
+        state.app_menu.take();
+
+        // Destroy blur, this has no dependencies.
         if let Some(blur) = &state.kde_blur {
             blur.release();
         }
@@ -1786,11 +1811,35 @@ impl WaylandWindowStatePtr {
         }
     }
 
+    /// Lets the desktop show the app's menus for this toplevel, if the compositor passes them on.
+    pub(crate) fn show_app_menu(&self, menu: &AppMenu) {
+        let mut state = self.state.borrow_mut();
+        let Some(manager) = state.globals.kde_appmenu_manager.clone() else {
+            return;
+        };
+        let (surface, qh) = (state.surface.clone(), state.globals.qh.clone());
+        let published = PublishedMenu(RefCell::default());
+        let publish = move |address: Option<&AppMenuAddress>| {
+            published.withdraw();
+            if let Some(address) = address {
+                let menu = manager.create(&surface, &qh, ());
+                menu.set_address(address.service.clone(), address.path.to_owned());
+                published.0.replace(Some(menu));
+            }
+        };
+        state.app_menu = Some(menu.add_window(state.handle, None, Box::new(publish)));
+    }
+
     pub(crate) fn set_focused(&self, focus: bool) {
         if self.state.borrow().active == focus {
             return;
         }
-        self.state.borrow_mut().active = focus;
+        let mut state = self.state.borrow_mut();
+        state.active = focus;
+        if focus && let Some(app_menu) = &state.app_menu {
+            app_menu.focused();
+        }
+        drop(state);
         let callback = self.callbacks.borrow_mut().active_status_change.take();
         if let Some(mut fun) = callback {
             fun(focus);

@@ -2020,6 +2020,7 @@ impl X11Client {
         let appearance = state.common.borrow().appearance;
         let compositor_gpu = state.compositor_gpu;
         let supports_xinput_gestures = state.supports_xinput_gestures;
+        let is_popup = params.kind == gpui::WindowKind::PopUp;
         let is_bgr = state
             .resource_database
             .get_string("Xft.rgba", "Xft.Rgba")
@@ -2054,6 +2055,9 @@ impl X11Client {
             ),
         )
         .log_err();
+        if !is_popup {
+            window.0.show_app_menu(&state.common.borrow().app_menu);
+        }
         xcb_flush(&state.xcb_connection);
 
         let window_ref = WindowRef {

@@ -42,6 +42,7 @@ impl WaylandWindow {
             app_id: None,
             appearance: WindowAppearance::Light,
             kde_blur: None,
+            app_menu: None,
             background_effects: None,
             viewport: None,
             fractional_scale: None,

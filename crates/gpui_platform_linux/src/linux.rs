@@ -1,3 +1,5 @@
+#[cfg(any(feature = "wayland", feature = "x11"))]
+mod app_menu;
 mod dispatcher;
 mod display_connection;
 mod headless;
@@ -6,6 +8,8 @@ mod platform;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod power;
 mod system_notifications;
+#[cfg(all(test, any(feature = "wayland", feature = "x11")))]
+mod test_bus;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod text_system;
 #[cfg(feature = "wayland")]

@@ -1,6 +1,7 @@
 use anyhow::{Context as _, anyhow};
 use x11rb::connection::RequestConnection;
 
+use crate::linux::app_menu::{AppMenu, AppMenuAddress, AppMenuWindow};
 use crate::linux::{ImeInput, X11ClientStatePtr};
 use gpui::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DisplayId, ForegroundExecutor, GpuSpecs,
@@ -83,6 +84,8 @@ x11rb::atom_manager! {
         _GTK_SHOW_WINDOW_MENU,
         _GTK_FRAME_EXTENTS,
         _GTK_EDGE_CONSTRAINTS,
+        _KDE_NET_WM_APPMENU_SERVICE_NAME,
+        _KDE_NET_WM_APPMENU_OBJECT_PATH,
         _NET_CLIENT_LIST_STACKING,
     }
 }
@@ -412,6 +415,7 @@ pub(crate) struct X11WindowState {
     pub(super) handle: AnyWindowHandle,
     last_insets: [u32; 4],
     accesskit_adapter: Option<accesskit_unix::Adapter>,
+    app_menu: Option<AppMenuWindow>,
 }
 
 impl X11WindowState {
@@ -1001,6 +1005,7 @@ impl X11WindowState {
                 last_insets: [0, 0, 0, 0],
                 edge_constraints: None,
                 accesskit_adapter: None,
+                app_menu: None,
                 counter_id: sync_request_counter,
                 last_sync_counter: None,
             })
@@ -1031,6 +1036,8 @@ impl Drop for X11Window {
         if let Some(parent) = state.parent.as_ref() {
             parent.state.borrow_mut().children.remove(&self.0.x_window);
         }
+
+        state.app_menu.take();
 
         // The renderer's GPU objects use the X connection, and a display mode switch closes the
         // connection once no window is left in the client's window map, so both go now.
@@ -1495,11 +1502,46 @@ impl X11WindowStatePtr {
         }
     }
 
+    /// Lets the desktop show the app's menus for this window.
+    pub(crate) fn show_app_menu(&self, menu: &AppMenu) {
+        let mut state = self.state.borrow_mut();
+        let (xcb, x_window, atoms) = (self.xcb.clone(), self.x_window, state.atoms);
+        let publish = move |address: Option<&AppMenuAddress>| {
+            for (property, value) in [
+                (
+                    atoms._KDE_NET_WM_APPMENU_SERVICE_NAME,
+                    address.map(|address| address.service.as_str()),
+                ),
+                (
+                    atoms._KDE_NET_WM_APPMENU_OBJECT_PATH,
+                    address.map(|address| address.path),
+                ),
+            ] {
+                let cookie = match value {
+                    Some(value) => xcb.change_property8(
+                        xproto::PropMode::REPLACE,
+                        x_window,
+                        property,
+                        xproto::AtomEnum::STRING,
+                        value.as_bytes(),
+                    ),
+                    None => xcb.delete_property(x_window, property),
+                };
+                check_reply(|| "X11 failed to set the address of the menus.", cookie).log_err();
+            }
+            xcb_flush(&xcb);
+        };
+        state.app_menu = Some(menu.add_window(state.handle, Some(x_window), Box::new(publish)));
+    }
+
     pub(crate) fn set_active(&self, focus: bool) {
         self.state.borrow_mut().focused = focus;
         // The urgency hint has no withdrawal signal of its own; ICCCM leaves that to
         // the client, and focus is the conventional means for the user to zero it.
         if focus {
+            if let Some(app_menu) = &self.state.borrow().app_menu {
+                app_menu.focused();
+            }
             set_wm_hints_urgency(&self.xcb, self.x_window, false);
         }
         let callback = self.callbacks.borrow_mut().active_status_change.take();

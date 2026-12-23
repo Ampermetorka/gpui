@@ -18,6 +18,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "x11")]
+mod app_menu;
 mod compose;
 #[cfg(feature = "x11")]
 mod file_drop;
@@ -49,6 +51,7 @@ fn isolated_display_input_and_clipboard() {
     #[cfg(feature = "x11")]
     if std::env::var("GPUI_TEST_COMPOSITOR").as_deref() == Ok("X11") {
         check_refresh_rate_after_mode_change();
+        app_menu::check();
     }
 }
 

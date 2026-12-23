@@ -35,10 +35,17 @@ use url::Url;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use xkbcommon::xkb::{self, Keycode, Keysym, State};
 
+#[cfg(any(feature = "wayland", feature = "x11"))]
+use crate::linux::app_menu::AppMenu;
 use crate::linux::{
     Backend, DisplayConnection, HeadlessConnection, LinuxDispatcher, PriorityQueueCalloopReceiver,
     select_backend,
     system_notifications::{AppIdentity, SystemNotificationState},
+};
+#[cfg(any(feature = "wayland", feature = "x11"))]
+use gpui::{
+    Action, BackgroundExecutor, Keymap, Menu, MenuCommandState, MouseButton, Pixels, Point,
+    WindowId, px,
 };
 use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, CursorStyle,
@@ -46,8 +53,6 @@ use gpui::{
     PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, RunnableVariant,
     Task, WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
-#[cfg(any(feature = "wayland", feature = "x11"))]
-use gpui::{BackgroundExecutor, MouseButton, Pixels, Point, WindowId, px};
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const SCROLL_LINES: f32 = 3.0;
@@ -103,6 +108,8 @@ pub(crate) struct LinuxCommon {
     pub(crate) text_scale_factor: f32,
     pub(crate) callbacks: PlatformHandlers,
     pub(crate) signal: LoopSignal,
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    pub(crate) app_menu: AppMenu,
     app_identity: Option<AppIdentity>,
     system_notifications: SystemNotificationState,
     #[cfg_attr(
@@ -147,6 +154,8 @@ impl LinuxCommon {
         let foreground_executor = ForegroundExecutor::new(dispatcher);
 
         let common = LinuxCommon {
+            #[cfg(any(feature = "wayland", feature = "x11"))]
+            app_menu: AppMenu::new(foreground_executor.clone()),
             foreground_executor,
             text_system,
             appearance: WindowAppearance::Light,
@@ -796,7 +805,36 @@ impl Platform for LinuxPlatform {
     }
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
-        self.connection.borrow().active_window()
+        let active_window = self.connection.borrow().active_window();
+        // The desktop can have the focus while it shows the menu of a window.
+        #[cfg(any(feature = "wayland", feature = "x11"))]
+        let active_window =
+            active_window.or_else(|| self.with_common(|common| common.app_menu.target()));
+        active_window
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    fn install_menus(&self, menus: &[Menu], keymap: &Keymap) {
+        let app_menu = self.with_common(|common| common.app_menu.clone());
+        app_menu.install(menus, keymap);
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    fn on_app_menu_action(&self, callback: Box<dyn FnMut(&dyn Action)>) {
+        self.with_common(|common| common.app_menu.on_action(callback));
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    fn on_will_open_app_menu(&self, callback: Box<dyn FnMut()>) {
+        self.with_common(|common| common.app_menu.on_will_open(callback));
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    fn on_validate_app_menu_command(
+        &self,
+        callback: Box<dyn FnMut(&dyn Action) -> Option<MenuCommandState>>,
+    ) {
+        self.with_common(|common| common.app_menu.on_validate(callback));
     }
 
     fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {

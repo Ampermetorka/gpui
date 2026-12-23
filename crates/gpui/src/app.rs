@@ -3457,6 +3457,9 @@ impl App {
     }
 
     /// Sets the menu bar for this application. This will replace any existing menu bar.
+    ///
+    /// On Linux, only desktops with a global menu show it, such as KDE Plasma. The app can't tell
+    /// whether the desktop does.
     pub fn set_menus(&self, menus: impl IntoIterator<Item = Menu>) {
         let menus: Vec<Menu> = menus.into_iter().collect();
         self.platform.install_menus(&menus, &self.keymap.borrow());
