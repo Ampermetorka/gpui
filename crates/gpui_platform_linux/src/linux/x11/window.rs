@@ -28,7 +28,10 @@ use x11rb::{
     xcb_ffi::XCBConnection,
 };
 
-use std::{cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc};
+use std::{
+    cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, os::unix::ffi::OsStrExt as _,
+    ptr::NonNull, rc::Rc,
+};
 
 use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
 
@@ -59,6 +62,8 @@ x11rb::atom_manager! {
         WM_CHANGE_STATE,
         WM_TRANSIENT_FOR,
         _NET_WM_PID,
+        _NET_WM_PING,
+        WM_CLIENT_MACHINE,
         _NET_WM_USER_TIME,
         _NET_WM_NAME,
         _NET_WM_ICON,
@@ -703,6 +708,19 @@ impl X11WindowState {
                 ),
             )?;
 
+            // Window managers offer to kill a window that stops answering pings. They need its
+            // host to know that the process ID is one of theirs.
+            check_reply(
+                || "X11 ChangeProperty for WM_CLIENT_MACHINE failed.",
+                xcb.change_property8(
+                    xproto::PropMode::REPLACE,
+                    x_window,
+                    atoms.WM_CLIENT_MACHINE,
+                    xproto::AtomEnum::STRING,
+                    gethostname::gethostname().as_bytes(),
+                ),
+            )?;
+
             // A user time of zero asks the window manager not to focus the window when it
             // is mapped.
             if !params.focus {
@@ -832,7 +850,11 @@ impl X11WindowState {
                     x_window,
                     atoms.WM_PROTOCOLS,
                     xproto::AtomEnum::ATOM,
-                    &[atoms.WM_DELETE_WINDOW, atoms._NET_WM_SYNC_REQUEST],
+                    &[
+                        atoms.WM_DELETE_WINDOW,
+                        atoms._NET_WM_PING,
+                        atoms._NET_WM_SYNC_REQUEST,
+                    ],
                 ),
             )?;
 
@@ -1337,6 +1359,21 @@ impl X11WindowStatePtr {
         if let Some(fun) = callback {
             fun()
         }
+    }
+
+    /// Tells the window manager that this window still handles its events.
+    pub(crate) fn answer_ping(&self, ping: ClientMessageEvent) {
+        let root = self.state.borrow().x_root_window;
+        check_reply(
+            || "X11 SendEvent to answer a ping failed.",
+            self.xcb.send_event(
+                false,
+                root,
+                xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+                ClientMessageEvent::new(32, root, ping.type_, ping.data),
+            ),
+        )
+        .log_err();
     }
 
     pub(super) fn request_redraw(&self) {

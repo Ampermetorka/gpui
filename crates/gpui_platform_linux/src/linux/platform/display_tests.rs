@@ -246,6 +246,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         #[cfg(feature = "x11")]
         check_input_region(handle, cx);
         #[cfg(feature = "x11")]
+        check_ping(handle, cx).await;
+        #[cfg(feature = "x11")]
         check_display_resize(handle, cx);
         #[cfg(feature = "x11")]
         check_failed_dialog(handle, &mut received, cx).await;
@@ -300,6 +302,63 @@ fn needless_libraries() -> BTreeSet<String> {
         })
         .map(str::to_owned)
         .collect()
+}
+
+/// Asks the window whether it still responds, like a window manager.
+#[cfg(feature = "x11")]
+async fn check_ping(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
+    use x11rb::{
+        connection::Connection as _,
+        protocol::{
+            Event,
+            xproto::{
+                AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _,
+                EventMask,
+            },
+        },
+    };
+
+    let id = x11_window(handle, cx).parse().unwrap();
+    let (connection, screen) = x11rb::connect(None).unwrap();
+    let root = connection.setup().roots[screen].root;
+    let atom = |name: &str| {
+        let cookie = connection.intern_atom(false, name.as_bytes()).unwrap();
+        cookie.reply().unwrap().atom
+    };
+    let (protocols, ping) = (atom("WM_PROTOCOLS"), atom("_NET_WM_PING"));
+    let property = |name, kind: AtomEnum| {
+        let cookie = connection.get_property(false, id, name, kind, 0, 64);
+        cookie.unwrap().reply().unwrap()
+    };
+    let supported = property(protocols, AtomEnum::ATOM);
+    assert!(supported.value32().unwrap().any(|atom| atom == ping));
+    let host = property(AtomEnum::WM_CLIENT_MACHINE.into(), AtomEnum::STRING);
+    assert!(!host.value.is_empty());
+
+    let listen = ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY);
+    connection
+        .change_window_attributes(root, &listen)
+        .unwrap()
+        .check()
+        .unwrap();
+    let data = [ping, 1234, id, 0, 0];
+    let message = ClientMessageEvent::new(32, id, protocols, data);
+    connection
+        .send_event(false, id, EventMask::NO_EVENT, message)
+        .unwrap()
+        .check()
+        .unwrap();
+    let answer = cx.background_executor().spawn(async move {
+        loop {
+            if let Event::ClientMessage(event) = connection.wait_for_event().unwrap()
+                && event.window == root
+                && event.type_ == protocols
+            {
+                break event.data.as_data32();
+            }
+        }
+    });
+    assert_eq!(answer.await, data);
 }
 
 #[cfg(feature = "x11")]

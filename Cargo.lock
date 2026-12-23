@@ -2365,6 +2365,7 @@ dependencies = [
  "calloop-wayland-source",
  "filedescriptor",
  "futures",
+ "gethostname",
  "gpui",
  "gpui_http_client",
  "gpui_renderer_wgpu",

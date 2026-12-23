@@ -1214,6 +1214,11 @@ impl X11Client {
                     return Some(());
                 }
 
+                if source == self.0.borrow().atoms._NET_WM_PING {
+                    window.answer_ping(event);
+                    return Some(());
+                }
+
                 if source == self.0.borrow().atoms._NET_WM_SYNC_REQUEST {
                     window.state.borrow_mut().last_sync_counter =
                         Some(x11rb::protocol::sync::Int64 {
