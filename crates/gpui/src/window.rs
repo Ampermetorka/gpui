@@ -2097,6 +2097,7 @@ pub struct Window {
     window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
     touch_gestures: TouchGestureRecognizer,
+    touch_momentum_tick_scheduled: bool,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
@@ -3343,6 +3344,7 @@ impl Window {
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::with_clock(handle.window_id(), clock)?,
             last_input_modality: InputModality::Mouse,
+            touch_momentum_tick_scheduled: false,
             touch_gestures: TouchGestureRecognizer::new(
                 cx.platform
                     .gestures()
@@ -8539,7 +8541,12 @@ impl Window {
     }
 
     fn schedule_touch_momentum_tick(&mut self) {
+        // The tick of a fling that just ended may still be waiting for the frame.
+        if mem::replace(&mut self.touch_momentum_tick_scheduled, true) {
+            return;
+        }
         self.on_next_frame(|window, cx| {
+            window.touch_momentum_tick_scheduled = false;
             window.tick_touch_momentum(cx.background_executor().now(), cx);
             if window.touch_gestures.has_momentum() {
                 window.schedule_touch_momentum_tick();
@@ -16965,6 +16972,30 @@ mod tests {
             dispatch_touch(taps, cx, touch, TouchPhase::Ended, 10.);
         }
         assert_eq!(*click_counts.borrow(), [1, 1]);
+    }
+
+    #[gpui::test]
+    fn a_flick_that_replaces_a_fling_keeps_one_step_per_frame(cx: &mut TestAppContext) {
+        let (window, _) = fling_window(cx, false);
+        let frame = |cx: &mut TestAppContext| {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            window
+                .update(cx, |_, window, cx| window.simulate_next_frame(cx))
+                .unwrap()
+        };
+        fling_flick(window, cx, true);
+        assert_eq!(frame(cx), 1);
+
+        fling_flick(window, cx, true);
+        assert_eq!(frame(cx), 1);
+        assert_eq!(frame(cx), 1);
+        assert!(has_fling(window, cx));
+
+        cx.executor().advance_clock(Duration::from_secs(60));
+        assert_eq!(frame(cx), 1);
+        assert_eq!(frame(cx), 0);
+        fling_flick(window, cx, false);
+        assert_eq!(frame(cx), 1);
     }
 
     #[gpui::test]
