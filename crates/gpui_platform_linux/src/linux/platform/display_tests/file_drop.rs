@@ -149,7 +149,7 @@ fn connect_source() -> (RustConnection, u32) {
     (connection, source)
 }
 
-fn atom(connection: &RustConnection, name: &str) -> u32 {
+pub(super) fn atom(connection: &RustConnection, name: &str) -> u32 {
     connection
         .intern_atom(false, name.as_bytes())
         .unwrap()

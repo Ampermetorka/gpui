@@ -47,7 +47,7 @@ use gpui::{
     Task, WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use gpui::{BackgroundExecutor, MouseButton, Pixels, Point, WindowId, px};
+use gpui::{BackgroundExecutor, FileDragPaths, MouseButton, Pixels, Point, WindowId, px};
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const SCROLL_LINES: f32 = 3.0;
@@ -1592,6 +1592,20 @@ pub(super) fn paths_from_uri_list(uri_list: &str) -> SmallVec<[PathBuf; 2]> {
         .collect()
 }
 
+/// The `text/uri-list` that names the dragged paths.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) fn file_uri_list(paths: &FileDragPaths) -> String {
+    paths
+        .entries()
+        .iter()
+        .filter_map(|(path, _)| Url::from_file_path(path).ok())
+        .fold(String::new(), |mut list, url| {
+            list.push_str(url.as_str());
+            list.push_str("\r\n");
+            list
+        })
+}
+
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) const DEFAULT_CURSOR_ICON_NAME: &str = "left_ptr";
 
@@ -2576,6 +2590,26 @@ mod tests {
                 "{reported}, exists: {exists}"
             );
         }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn builds_terminated_uri_list_for_each_dragged_path() {
+        let paths = FileDragPaths::new([
+            (PathBuf::from("/tmp/first"), false),
+            (PathBuf::from("/tmp/nested directory"), true),
+        ]);
+
+        assert_eq!(
+            file_uri_list(&paths),
+            "file:///tmp/first\r\nfile:///tmp/nested%20directory\r\n"
+        );
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn builds_empty_uri_list_without_paths() {
+        assert!(file_uri_list(&FileDragPaths::default()).is_empty());
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
