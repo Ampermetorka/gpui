@@ -5289,6 +5289,9 @@ impl Window {
                 x1: (self.viewport_size.width.0 * scale) as f64,
                 y1: (self.viewport_size.height.0 * scale) as f64,
             });
+        } else {
+            // Those of the last active frame would keep what they captured.
+            self.a11y.action_listeners.clear();
         }
 
         let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
@@ -13794,6 +13797,17 @@ mod tests {
         }
 
         // Only this test and the view hold the value.
+        assert_eq!(Rc::strong_count(&captured), 2);
+
+        // A listener holds it while accessibility is on.
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        assert_eq!(Rc::strong_count(&captured), 3);
+        cx.platform_window().simulate_accessibility_deactivation();
+        cx.run_until_parked();
         assert_eq!(Rc::strong_count(&captured), 2);
     }
 

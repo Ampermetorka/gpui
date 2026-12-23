@@ -175,6 +175,15 @@ impl TestWindow {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn simulate_accessibility_deactivation(&self) {
+        let callbacks = self.0.lock().a11y_callbacks.take();
+        if let Some(callbacks) = callbacks {
+            (callbacks.deactivation)();
+            self.0.lock().a11y_callbacks = Some(callbacks);
+        }
+    }
+
     pub(crate) fn new(
         handle: AnyWindowHandle,
         params: WindowParams,
