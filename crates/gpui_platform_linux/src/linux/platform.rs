@@ -1124,8 +1124,22 @@ impl Platform for LinuxPlatform {
         self.with_common(|common| common.callbacks.text_scale_factor_change = Some(callback));
     }
 
-    fn register_url_scheme(&self, _: &str) -> Task<anyhow::Result<()>> {
-        Task::ready(Err(anyhow!("register_url_scheme unimplemented")))
+    fn register_url_scheme(&self, scheme: &str) -> Task<anyhow::Result<()>> {
+        let identifier = self.with_common(|common| {
+            let identity = common.app_identity.as_ref()?;
+            Some(identity.identifier.clone())
+        });
+        let Some(identifier) = identifier else {
+            return Task::ready(Err(anyhow!(
+                "Set the app's identity before registering URL schemes"
+            )));
+        };
+        let scheme = scheme.to_owned();
+        self.foreground_executor()
+            .background_executor()
+            .spawn(
+                async move { register_url_scheme(&format!("{identifier}.desktop"), &scheme).await },
+            )
     }
 
     fn write_to_primary(&self, item: ClipboardItem) {
@@ -1157,6 +1171,52 @@ impl Platform for LinuxPlatform {
     }
 
     fn add_recent_document(&self, _path: &Path) {}
+}
+
+/// Makes the program of `desktop_entry` the default one for URLs with `scheme`.
+async fn register_url_scheme(desktop_entry: &str, scheme: &str) -> Result<()> {
+    anyhow::ensure!(
+        scheme.starts_with(|char: char| char.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|char| char.is_ascii_alphanumeric() || "+-.".contains(char)),
+        "invalid URL scheme {scheme:?}"
+    );
+    // `xdg-mime` succeeds without the entry too, but then nothing opens the URLs.
+    anyhow::ensure!(
+        is_desktop_entry_installed(desktop_entry),
+        "{desktop_entry} is not installed, so it can't open URLs"
+    );
+    let mut command = new_std_command("xdg-mime");
+    command
+        .arg("default")
+        .arg(desktop_entry)
+        .arg(format!("x-scheme-handler/{}", scheme.to_ascii_lowercase()));
+    let output = async_process::Command::from(command)
+        .output()
+        .await
+        .context("invoking xdg-mime")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "xdg-mime failed with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+/// Looks in the data directories of the XDG Base Directory Specification.
+fn is_desktop_entry_installed(name: &str) -> bool {
+    let variable = |name| env::var_os(name).filter(|value| !value.is_empty());
+    let user_directory = variable("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(env::home_dir()?.join(".local/share")));
+    let system_directories =
+        variable("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    user_directory
+        .into_iter()
+        .chain(env::split_paths(&system_directories))
+        .any(|directory| directory.join("applications").join(name).is_file())
 }
 
 async fn write_keyring_credentials(
@@ -2320,6 +2380,93 @@ mod tests {
         if let Either::Right(_) = async_io::block_on(select(scenario, timeout)) {
             panic!("timed out waiting for xdg-open");
         }
+    }
+
+    const REGISTERED_ENV: &str = "GPUI_TEST_REGISTERED_SCHEMES";
+
+    /// `xdg-mime` and desktop entries are found in the environment, so this runs in a child
+    /// process that has its own.
+    #[test]
+    fn url_schemes_are_registered_for_the_desktop_entry_of_the_app() -> Result<()> {
+        use std::{fs, os::unix::fs::PermissionsExt as _};
+
+        if let Some(registered) = env::var_os(REGISTERED_ENV) {
+            check_url_scheme_registration(Path::new(&registered));
+            return Ok(());
+        }
+
+        let directory = env::temp_dir().join(format!("gpui-schemes-{}", std::process::id()));
+        fs::create_dir_all(directory.join("applications"))?;
+        fs::write(directory.join("applications/com.example.Chat.desktop"), "")?;
+        let registrar = directory.join("xdg-mime");
+        fs::write(
+            &registrar,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$3\" = x-scheme-handler/refused ]; then echo no space >&2; exit 4; fi\n\
+                 echo \"$@\" >>\"${REGISTERED_ENV}\"\n"
+            ),
+        )?;
+        fs::set_permissions(&registrar, fs::Permissions::from_mode(0o755))?;
+
+        let mut search_path = directory.clone().into_os_string();
+        search_path.push(":");
+        search_path.push(env::var_os("PATH").unwrap_or_default());
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, module)| module);
+        let test_name =
+            format!("{module}::url_schemes_are_registered_for_the_desktop_entry_of_the_app");
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the test thread has nothing else to do while the child runs"
+        )]
+        let output = new_std_command(env::current_exe()?)
+            .args(["--exact", &test_name, "--nocapture"])
+            .env(REGISTERED_ENV, directory.join("registered"))
+            .env("PATH", search_path)
+            .env("XDG_DATA_HOME", directory.join("empty"))
+            .env("XDG_DATA_DIRS", &directory)
+            .output()?;
+        fs::remove_dir_all(&directory)?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        Ok(())
+    }
+
+    fn check_url_scheme_registration(registered: &Path) {
+        let platform = LinuxPlatform::new(WindowingModes::HEADLESS);
+        let register = |scheme| {
+            let result = futures::executor::block_on(platform.register_url_scheme(scheme));
+            result.map_err(|error| error.to_string())
+        };
+        assert!(register("tg").is_err());
+
+        platform.set_app_identity("com.example.Missing", "Missing");
+        assert_eq!(
+            register("tg"),
+            Err("com.example.Missing.desktop is not installed, so it can't open URLs".into())
+        );
+
+        platform.set_app_identity("com.example.Chat", "Chat");
+        assert_eq!(register("Tg"), Ok(()));
+        assert_eq!(register("web+chat"), Ok(()));
+        for invalid in ["", "1a", "tg://", "a b"] {
+            assert!(register(invalid).is_err(), "{invalid:?}");
+        }
+        assert_eq!(
+            register("refused"),
+            Err("xdg-mime failed with exit status: 4: no space".into())
+        );
+        assert_eq!(
+            std::fs::read_to_string(registered).expect("read what xdg-mime got"),
+            "default com.example.Chat.desktop x-scheme-handler/tg\n\
+             default com.example.Chat.desktop x-scheme-handler/web+chat\n"
+        );
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
