@@ -124,6 +124,7 @@ gpui_util.workspace = true
 hdrhistogram = { workspace = true, optional = true }
 waker-fn = "1.2.0"
 lyon_path = "1.0.19"
+percent-encoding = "2.3"
 pin-project = "1.1.10"
 spin.workspace = true
 tiny-skia-path = "0.12"

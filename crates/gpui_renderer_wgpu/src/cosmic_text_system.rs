@@ -1235,6 +1235,16 @@ impl CosmicTextSystemState {
             }
             offs = run_end;
         }
+        // cosmic-text shapes an ellipsis for an empty text too, which panics when no font has been
+        // loaded yet.
+        if text.is_empty() {
+            return LineLayout {
+                font_size,
+                ascent: max_ascent.into(),
+                descent: max_descent.into(),
+                ..Default::default()
+            };
+        }
 
         let mut line = ShapeLine::new(
             &mut self.font_system,
@@ -2275,6 +2285,16 @@ mod tests {
             }]
         );
         assert!(clip_font_runs(&runs, 5..5).is_empty());
+    }
+
+    #[test]
+    fn an_empty_line_can_be_the_first_one_laid_out() {
+        let system = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
+
+        let layout = system.layout_line("", gpui::px(14.), &[]);
+
+        assert_eq!((layout.len, layout.width), (0, Pixels::ZERO));
+        assert!(layout.runs.is_empty());
     }
 
     #[test]

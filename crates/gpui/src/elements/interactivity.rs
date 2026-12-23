@@ -2318,7 +2318,7 @@ impl Interactivity {
             let mut scroll_offset = scroll_offset.borrow_mut();
 
             scroll_offset.x = scroll_offset.x.clamp(-scroll_max.x, PrecisePixels::ZERO);
-            if scroll_to_bottom {
+            if scroll_to_bottom && matches!(style.overflow.y, Overflow::Scroll | Overflow::Hidden) {
                 scroll_offset.y = -scroll_max.y;
             } else {
                 scroll_offset.y = scroll_offset.y.clamp(-scroll_max.y, PrecisePixels::ZERO);
@@ -4654,6 +4654,28 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             self.0.take().unwrap()
         }
+    }
+
+    #[gpui::test]
+    fn scroll_to_bottom_leaves_a_visible_overflow_alone(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| crate::Empty);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let mut offset = |scrollable: fn(Stateful<Div>) -> Stateful<Div>| {
+            let handle = ScrollHandle::new();
+            handle.scroll_to_bottom();
+            cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+                let strip = scrollable(div().id("strip").size_full())
+                    .track_scroll(&handle)
+                    .child(div().flex_none().size(px(300.)));
+                ScrollView::wrap(strip, cx)
+            });
+            handle.offset()
+        };
+        assert_eq!(offset(|strip| strip.overflow_x_scroll()), Point::default());
+        assert_eq!(
+            offset(|strip| strip.overflow_hidden()),
+            point(px(0.), px(-200.))
+        );
     }
 
     #[derive(Default)]

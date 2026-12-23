@@ -184,7 +184,7 @@ impl SvgRenderer {
                 if !Path::new(href).is_absolute() && url::Url::parse(href).is_ok() {
                     return None;
                 }
-                let path = directory.join(href);
+                let path = referenced_path(directory, href);
                 if !paths.contains(&path) {
                     paths.push(path);
                 }
@@ -217,7 +217,7 @@ impl SvgRenderer {
         self.parse_with_resolver(
             bytes,
             Box::new(|href, options, resolvers| {
-                let data = images.get(&directory.join(href))?;
+                let data = images.get(&referenced_path(directory, href))?;
                 // usvg's text/plain resolver sniffs raster formats and otherwise
                 // parses a nested SVG with external references disabled.
                 (resolvers.image_href.resolve_data)("text/plain", data.clone(), options, resolvers)
@@ -562,6 +562,15 @@ fn push_xml_escaped(xml: &mut String, text: &str) {
     }
 }
 
+/// The file that `href` of an SVG in `directory` names. Characters that a URL can't contain, such
+/// as spaces, are percent-encoded in it.
+fn referenced_path(directory: &Path, href: &str) -> std::path::PathBuf {
+    let path = percent_encoding::percent_decode_str(href)
+        .decode_utf8()
+        .unwrap_or(std::borrow::Cow::Borrowed(href));
+    directory.join(&*path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -752,6 +761,48 @@ mod tests {
 
         assert_eq!(raster_size, size);
         assert_eq!(&bytes[..4], [0, 0, 255, 255], "left half is red");
+        Ok(())
+    }
+
+    #[test]
+    fn referenced_image_paths_are_percent_decoded() -> Result<()> {
+        struct Files;
+
+        impl FileSystem for Files {
+            fn read<'a>(
+                &'a self,
+                path: &'a Path,
+                _: ReadLimit,
+            ) -> futures::future::BoxFuture<'a, std::io::Result<Vec<u8>>> {
+                const TILE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>"#;
+                let contents = if path == Path::new("art/icon.svg") {
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="10">
+                        <image href="my%20tile.svg" width="10" height="10"/>
+                        <image href="%D0%BF%D0%BB%D0%B8%D1%82%D0%BA%D0%B0.svg" x="10" width="10" height="10"/>
+                        <image href="100%.svg" x="20" width="10" height="10"/>
+                        <image href="%FF.svg" x="30" width="10" height="10"/>
+                    </svg>"#
+                } else if [
+                    "art/my tile.svg",
+                    "art/плитка.svg",
+                    "art/100%.svg",
+                    "art/%FF.svg",
+                ]
+                .iter()
+                .any(|tile| path == Path::new(tile))
+                {
+                    TILE
+                } else {
+                    return Box::pin(async { Err(std::io::ErrorKind::NotFound.into()) });
+                };
+                Box::pin(async move { Ok(contents.as_bytes().to_vec()) })
+            }
+        }
+
+        let renderer = test_renderer();
+        let svg =
+            futures::executor::block_on(renderer.load_svg(Path::new("art/icon.svg"), &Files))?;
+        assert_eq!(svg.tree.root().children().len(), 4);
         Ok(())
     }
 
