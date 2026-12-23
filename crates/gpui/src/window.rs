@@ -9506,6 +9506,8 @@ impl Window {
         let handle = PromptHandle::new(sender);
         let handle = (prompt_builder)(level, message, detail, answers, handle, self, cx);
         drop(self.prompt.replace(handle));
+        // Focusing the prompt only redraws if the focus moves.
+        self.refresh();
         receiver
     }
 

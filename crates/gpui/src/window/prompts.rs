@@ -652,6 +652,41 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_prompt_is_drawn_when_opening_it_does_not_move_the_focus(cx: &mut TestAppContext) {
+        struct Prompt(FocusHandle);
+
+        impl EventEmitter<PromptResponse> for Prompt {}
+
+        impl Focusable for Prompt {
+            fn focus_handle(&self, _: &App) -> FocusHandle {
+                self.0.clone()
+            }
+        }
+
+        impl Render for Prompt {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().debug_selector(|| "prompt".into()).size_full()
+            }
+        }
+
+        cx.update(|cx| {
+            cx.set_prompt_builder(|_, _, _, _, handle, window, cx| {
+                let prompt = cx.new(|cx| Prompt(cx.focus_handle()));
+                handle.with_view(prompt, window, cx)
+            });
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Empty);
+        cx.update(|window, cx| window.disable_focus(cx));
+        cx.run_until_parked();
+
+        let _answer =
+            cx.update(|window, cx| window.prompt(PromptLevel::Info, "message", None, &["Ok"], cx));
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("prompt").is_some());
+    }
+
+    #[gpui::test]
     fn custom_prompt_shows_the_preview_of_a_drag(cx: &mut TestAppContext) {
         use crate::MouseButton;
 
