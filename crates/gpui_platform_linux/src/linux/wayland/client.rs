@@ -525,6 +525,8 @@ pub(crate) struct WaylandClientState {
     held_buttons: HeldButtons,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
     keyboard_focused_window: Option<WaylandWindowStatePtr>,
+    /// The open toplevels that have had the keyboard focus, the last one at the end.
+    focused_toplevels: Vec<WaylandWindowStatePtr>,
     loop_handle: LoopHandle<'static, ()>,
     cursor_style: Option<CursorStyle>,
     cursor_hidden_window: Option<WaylandWindowStatePtr>,
@@ -1191,6 +1193,9 @@ impl WaylandClientStatePtr {
         {
             state.keyboard_focused_window = Some(window);
         }
+        state
+            .focused_toplevels
+            .retain(|window| !window.ptr_eq(&closed_window));
         if let Some(window) = state.cursor_hidden_window.take()
             && !window.ptr_eq(&closed_window)
         {
@@ -1522,6 +1527,7 @@ impl WaylandConnection {
             held_buttons: HeldButtons::default(),
             mouse_focused_window: None,
             keyboard_focused_window: None,
+            focused_toplevels: Vec::new(),
             loop_handle: handle.clone(),
             enter_token: None,
             cursor_style: None,
@@ -1927,6 +1933,22 @@ impl WaylandConnection {
             .keyboard_focused_window
             .as_ref()
             .map(|window| window.handle())
+    }
+
+    /// Activates the window that had the keyboard focus last, unless a window of the app has it.
+    ///
+    /// Wayland doesn't tell which of the app's windows is on top.
+    pub(crate) fn activate(&self) {
+        let window = {
+            let state = self.0.borrow();
+            if state.keyboard_focused_window.is_some() {
+                return;
+            }
+            state.focused_toplevels.last().cloned()
+        };
+        if let Some(window) = window {
+            window.activate();
+        }
     }
 
     pub(crate) fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
@@ -2577,6 +2599,16 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             }
             wl_keyboard::Event::Enter { surface, .. } => {
                 state.keyboard_focused_window = get_window(&mut state, &surface.id());
+                if let Some(window) = state
+                    .keyboard_focused_window
+                    .clone()
+                    .filter(|window| window.toplevel().is_some())
+                {
+                    state
+                        .focused_toplevels
+                        .retain(|toplevel| !toplevel.ptr_eq(&window));
+                    state.focused_toplevels.push(window);
+                }
                 state.enter_token = Some(());
             }
             wl_keyboard::Event::Leave { surface, .. } => {
@@ -4118,6 +4150,88 @@ mod tests {
         assert_eq!(client.wayland.active_window(), Some(second.0.handle()));
         assert!(!first.is_active());
         assert!(second.is_active());
+    }
+
+    #[test]
+    fn activating_the_app_activates_the_toplevel_that_had_the_focus_last() {
+        const GET_ACTIVATION_TOKEN: u16 = 1;
+        const ACTIVATE: u16 = 2;
+        const DONE: u16 = 0;
+        // The string "gpui" with its length, the terminating NUL and the padding.
+        let token_name = [5, u32::from_ne_bytes(*b"gpui"), 0];
+
+        let mut client =
+            TestClient::connect_with(&[RegistryEvent::Global(100, "xdg_activation_v1", 1)], &[]);
+        let activation = client
+            .state()
+            .globals
+            .activation
+            .as_ref()
+            .expect("xdg_activation_v1")
+            .id()
+            .protocol_id();
+        let first = client.open_window();
+        let second = client.open_window();
+        let popup = client.open_window_of_kind(
+            WindowKind::AnchoredPopup(gpui::popup::PopupOptions {
+                parent: first.0.handle(),
+                anchor_rect: Bounds::default(),
+                anchor: gpui::popup::PopupAnchor::BottomLeft,
+                gravity: gpui::popup::PopupGravity::BottomRight,
+                constraint_adjustment: Default::default(),
+                offset: Default::default(),
+                grab: false,
+            }),
+            Some(&first),
+        );
+        let keyboard = client.enable_keyboard();
+        let enter = |client: &TestClient, window: &WaylandWindow| {
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Enter {
+                    serial: 1,
+                    surface: window.0.surface(),
+                    keys: Vec::new(),
+                },
+            );
+        };
+        let leave = |client: &TestClient, window: &WaylandWindow| {
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Leave {
+                    serial: 2,
+                    surface: window.0.surface(),
+                },
+            );
+        };
+        // The surfaces that the compositor was asked to activate, answering every token.
+        let activated = |client: &mut TestClient| {
+            let tokens = client.requests(activation, GET_ACTIVATION_TOKEN).len();
+            client.wayland.activate();
+            for token in client
+                .requests(activation, GET_ACTIVATION_TOKEN)
+                .split_off(tokens)
+            {
+                client.emit(token[0], DONE, &token_name);
+            }
+            client
+                .requests(activation, ACTIVATE)
+                .into_iter()
+                .map(|arguments| arguments[token_name.len()])
+                .collect::<Vec<_>>()
+        };
+        let [first_surface, second_surface] =
+            [&first, &second].map(|window| window.0.surface().id().protocol_id());
+
+        assert!(activated(&mut client).is_empty(), "no window had the focus");
+        for window in [&first, &second, &popup] {
+            enter(&client, window);
+            assert!(activated(&mut client).is_empty(), "the app is active");
+            leave(&client, window);
+        }
+        assert_eq!(activated(&mut client), [second_surface]);
+        drop(second);
+        assert_eq!(activated(&mut client), [second_surface, first_surface]);
     }
 
     #[test]

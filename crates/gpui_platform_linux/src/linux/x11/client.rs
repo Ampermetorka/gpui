@@ -2210,6 +2210,29 @@ impl X11Client {
         })
     }
 
+    /// Activates the topmost window of the app, unless one of its windows has the focus.
+    pub(crate) fn activate(&self) {
+        if self.active_window().is_some() {
+            return;
+        }
+        let Some(topmost) = self
+            .window_stack()
+            .and_then(|windows| windows.into_iter().next())
+        else {
+            return;
+        };
+        let window = self
+            .0
+            .borrow()
+            .windows
+            .values()
+            .find(|window| window.handle() == topmost)
+            .map(|window| window.window.clone());
+        if let Some(window) = window {
+            window.activate();
+        }
+    }
+
     pub(crate) fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
         let state = self.0.borrow();
         let root = state.xcb_connection.setup().roots[state.x_root_index].root;

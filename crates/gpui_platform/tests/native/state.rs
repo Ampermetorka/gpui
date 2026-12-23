@@ -224,6 +224,28 @@ mod minimization {
     }
 
     #[test(window_manager)]
+    async fn activating_the_app_restores_its_topmost_window(cx: &mut AsyncApp) -> Completion {
+        // macOS and Windows have checks of their own for activating the app.
+        if cx.update(|cx| cx.compositor_name() != "X11") {
+            return Completion::ignored_with("requires the window stack of an X11 window manager");
+        }
+        let below = open_managed_window(cx).await;
+        let topmost = open_managed_window(cx).await;
+        for handle in [topmost, below] {
+            minimize(handle, cx).await;
+        }
+        cx.update(|cx| cx.activate(false));
+        wait_for_visibility(topmost, WindowVisibility::Visible, cx).await;
+        let below_is_visible = below
+            .update(cx, |_, window, _| {
+                window.visibility() == WindowVisibility::Visible
+            })
+            .unwrap();
+        assert!(!below_is_visible, "restored a window that was not on top");
+        Completion::Completed
+    }
+
+    #[test(window_manager)]
     async fn closing_a_minimized_window_releases_its_root(cx: &mut AsyncApp) -> Completion {
         if cx.update(|cx| cx.compositor_name() == "Wayland") {
             return Completion::ignored_with("Wayland has no minimized-state acknowledgement");

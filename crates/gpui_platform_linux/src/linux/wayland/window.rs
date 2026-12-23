@@ -1018,6 +1018,29 @@ impl WaylandWindow {
 }
 
 impl WaylandWindowStatePtr {
+    pub(crate) fn activate(&self) {
+        let state = self.state.borrow();
+        if let Some(activation) = &state.globals.activation {
+            let token = activation.get_activation_token(
+                &state.globals.qh,
+                PendingActivation::Window(state.surface.id()),
+            );
+            if let Some(app_id) = state.app_id.clone() {
+                token.set_app_id(wayland_string(&app_id));
+            }
+            // Without a recent press the compositor won't grant focus, but still request a
+            // token: KWin and Mutter mark the window as demanding attention and end their
+            // launch feedback once the token is passed to `activate`.
+            if let Some(context) = state.client.activation_context() {
+                token.set_serial(context.serial.as_raw(), &state.client.seat());
+                token.set_surface(&context.requesting_surface);
+            } else {
+                token.set_surface(&state.surface);
+            }
+            token.commit();
+        }
+    }
+
     pub(crate) fn handle(&self) -> AnyWindowHandle {
         self.state.borrow().handle
     }
@@ -2083,26 +2106,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn activate(&self) {
-        let state = self.borrow();
-        if let Some(activation) = &state.globals.activation {
-            let token = activation.get_activation_token(
-                &state.globals.qh,
-                PendingActivation::Window(state.surface.id()),
-            );
-            if let Some(app_id) = state.app_id.clone() {
-                token.set_app_id(wayland_string(&app_id));
-            }
-            // Without a recent press the compositor won't grant focus, but still request a
-            // token: KWin and Mutter mark the window as demanding attention and end their
-            // launch feedback once the token is passed to `activate`.
-            if let Some(context) = state.client.activation_context() {
-                token.set_serial(context.serial.as_raw(), &state.client.seat());
-                token.set_surface(&context.requesting_surface);
-            } else {
-                token.set_surface(&state.surface);
-            }
-            token.commit();
-        }
+        self.0.activate();
     }
 
     fn request_attention(&self) {

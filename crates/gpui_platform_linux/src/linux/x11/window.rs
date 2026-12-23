@@ -1211,6 +1211,34 @@ impl X11Window {
 }
 
 impl X11WindowStatePtr {
+    pub(crate) fn activate(&self) {
+        let show = std::mem::take(&mut self.state.borrow_mut().hidden_until_activated);
+        if show {
+            check_reply(
+                || "X11 MapWindow failed.",
+                self.xcb.map_window(self.x_window),
+            )
+            .log_err();
+        }
+
+        let data = [1, xproto::Time::CURRENT_TIME.into(), 0, 0, 0];
+        let message = xproto::ClientMessageEvent::new(
+            32,
+            self.x_window,
+            self.state.borrow().atoms._NET_ACTIVE_WINDOW,
+            data,
+        );
+        self.xcb
+            .send_event(
+                false,
+                self.state.borrow().x_root_window,
+                xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+                message,
+            )
+            .log_err();
+        xcb_flush(&self.xcb);
+    }
+
     pub(crate) fn should_close(&self) -> bool {
         let callback = self.callbacks.borrow_mut().should_close.take();
         if let Some(mut should_close) = callback {
@@ -1780,32 +1808,7 @@ impl PlatformWindow for X11Window {
     }
 
     fn activate(&self) {
-        let show = std::mem::take(&mut self.0.state.borrow_mut().hidden_until_activated);
-        if show {
-            check_reply(
-                || "X11 MapWindow failed.",
-                self.0.xcb.map_window(self.0.x_window),
-            )
-            .log_err();
-        }
-
-        let data = [1, xproto::Time::CURRENT_TIME.into(), 0, 0, 0];
-        let message = xproto::ClientMessageEvent::new(
-            32,
-            self.0.x_window,
-            self.0.state.borrow().atoms._NET_ACTIVE_WINDOW,
-            data,
-        );
-        self.0
-            .xcb
-            .send_event(
-                false,
-                self.0.state.borrow().x_root_window,
-                xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
-                message,
-            )
-            .log_err();
-        xcb_flush(&self.0.xcb);
+        self.0.activate();
     }
 
     fn request_attention(&self) {
