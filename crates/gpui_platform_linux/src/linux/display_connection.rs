@@ -154,6 +154,11 @@ impl DisplayConnection {
         dispatch!(self, connection => connection.window_stack(), headless => None)
     }
 
+    /// Applies [`super::LinuxCommon::window_appearance`] to the open windows.
+    pub(crate) fn update_appearance(&self) {
+        dispatch!(self, connection => connection.update_appearance(), headless => ())
+    }
+
     pub(crate) fn set_cursor_style(&self, style: CursorStyle) {
         dispatch!(self, connection => connection.set_cursor_style(style), headless => ())
     }

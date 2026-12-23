@@ -711,18 +711,8 @@ impl X11Client {
                     };
                     match event {
                         XDPEvent::WindowAppearance(appearance) => {
-                            client.with_common(|common| common.appearance = appearance);
-                            // Observers run inside the callback and can use the client.
-                            let windows = client
-                                .0
-                                .borrow()
-                                .windows
-                                .values()
-                                .map(|window| window.window.clone())
-                                .collect::<Vec<_>>();
-                            for mut window in windows {
-                                window.set_appearance(appearance);
-                            }
+                            client.with_common(|common| common.system_appearance = appearance);
+                            client.update_appearance();
                         }
                         XDPEvent::ButtonLayout(layout_str) => {
                             let layout = WindowButtonLayout::parse(&layout_str)
@@ -775,6 +765,23 @@ impl X11Client {
 
     pub(crate) fn has_windows(&self) -> bool {
         !self.0.borrow().windows.is_empty()
+    }
+
+    pub(crate) fn update_appearance(&self) {
+        // Observers run inside the callback and can use the client.
+        let (appearance, windows) = {
+            let state = self.0.borrow();
+            let appearance = state.common.borrow().window_appearance();
+            let windows = state
+                .windows
+                .values()
+                .map(|window| window.window.clone())
+                .collect::<Vec<_>>();
+            (appearance, windows)
+        };
+        for mut window in windows {
+            window.set_appearance(appearance);
+        }
     }
 
     pub(crate) fn graphical_environment(&self) -> GraphicalEnvironment {
@@ -2017,7 +2024,7 @@ impl X11Client {
         let x_root_index = state.x_root_index;
         let atoms = state.atoms;
         let scale_factor = state.scale_factor;
-        let appearance = state.common.borrow().appearance;
+        let appearance = state.common.borrow().window_appearance();
         let compositor_gpu = state.compositor_gpu;
         let supports_xinput_gestures = state.supports_xinput_gestures;
         let is_bgr = state

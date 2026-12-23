@@ -1544,9 +1544,11 @@ impl X11WindowStatePtr {
 
     pub(crate) fn set_appearance(&mut self, appearance: WindowAppearance) {
         let mut state = self.state.borrow_mut();
+        if state.appearance == appearance {
+            return;
+        }
         state.appearance = appearance;
         state.update_transparency();
-        state.appearance = appearance;
         drop(state);
         let callback = self.callbacks.borrow_mut().appearance_changed.take();
         if let Some(mut fun) = callback {
@@ -2418,6 +2420,15 @@ mod tests {
     use gpui::{point, size};
 
     fn x11_window() -> (Rc<dyn PlatformWindow>, X11WindowStatePtr) {
+        let (_client, window, state) = x11_client_and_window();
+        (window, state)
+    }
+
+    fn x11_client_and_window() -> (
+        crate::linux::X11Connection,
+        Rc<dyn PlatformWindow>,
+        X11WindowStatePtr,
+    ) {
         use crate::linux::{LinuxCommon, X11Connection};
         use gpui::{Empty, GraphicalEnvironment, WindowHandle};
 
@@ -2454,7 +2465,7 @@ mod tests {
             panic!("expected an XCB window");
         };
         let state = client.get_window(raw.window.get()).unwrap();
-        (window, state)
+        (client, window, state)
     }
 
     #[test]
@@ -2546,6 +2557,27 @@ mod tests {
             assert_eq!(window.is_hovered(), hovered);
         }
         assert_eq!(*notifications.borrow(), [true, false]);
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn appearance_override_applies_to_open_windows() {
+        let (client, window, _state) = x11_client_and_window();
+        let changes = Rc::new(std::cell::Cell::new(0));
+        window.on_appearance_changed(Box::new({
+            let changes = changes.clone();
+            move || changes.set(changes.get() + 1)
+        }));
+        for (appearance, expected) in [
+            (Some(WindowAppearance::Dark), WindowAppearance::Dark),
+            (None, WindowAppearance::Light),
+        ] {
+            client.with_common(|common| common.appearance_override = appearance);
+            client.update_appearance();
+            client.update_appearance();
+            assert_eq!(window.appearance(), expected);
+        }
+        assert_eq!(changes.get(), 2);
     }
 
     #[test]
