@@ -269,6 +269,7 @@ async fn exercise_display(cx: &mut AsyncApp) {
     handle
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
+    check_render_to_image(cx).await;
     compose::check(cx).await;
     check_shifted_digit_bindings(cx).await;
 }
@@ -1189,6 +1190,49 @@ impl Render for CountRenders {
         self.0.set(self.0.get() + 1);
         div().size_full()
     }
+}
+
+struct TwoColors;
+
+impl Render for TwoColors {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .child(div().h_full().flex_1().bg(gpui::rgb(0xff0000)))
+            .child(div().h_full().flex_1().bg(gpui::rgb(0x0000ff)))
+    }
+}
+
+/// A window can be read back as an image, and still draws its next frame.
+async fn check_render_to_image(cx: &mut AsyncApp) {
+    let handle = open_window(cx, point(px(440.), px(40.)), |_| TwoColors).await;
+    for _ in 0..2 {
+        let (send, next_frame) = oneshot::channel();
+        let image = handle
+            .update(cx, |_, window, cx| {
+                window.on_next_frame(move |_, _| {
+                    let _ = send.send(());
+                });
+                cx.notify();
+                let image = window.render_to_image().unwrap();
+                let size = window
+                    .viewport_size()
+                    .to_device_pixels(window.scale_factor());
+                assert_eq!(image.size(), size);
+                image
+            })
+            .unwrap();
+        let row_length = image.size().width.0 as usize;
+        for row in image.pixels().chunks_exact(row_length) {
+            assert_eq!(row.first(), Some(&[0, 0, 255, 255]));
+            assert_eq!(row.last(), Some(&[255, 0, 0, 255]));
+        }
+        next_frame.await.unwrap();
+    }
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
 }
 
 // Simulate a compositing window manager that keeps minimized windows mapped.

@@ -2512,6 +2512,15 @@ impl PlatformWindow for WaylandWindow {
         state.client.update_ime_position(bounds);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<gpui::BgraImage> {
+        self.borrow_mut()
+            .renderer
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("the window has no renderer"))?
+            .render_to_image(scene)
+    }
+
     fn supports_backdrop_effects(&self) -> bool {
         let state = self.borrow();
         state

@@ -20,7 +20,7 @@ doctest = false
 
 [features]
 default = ["wayland", "x11"]
-test-support = ["gpui/test-support"]
+test-support = ["gpui/test-support", "gpui_renderer_wgpu?/test-support"]
 wayland = [
     "dep:accesskit_unix",
     "gpui_renderer_wgpu",
@@ -135,3 +135,4 @@ gpui_renderer_wgpu = { workspace = true, optional = true, features = ["fontconfi
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
 async-io.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
+gpui_renderer_wgpu = { workspace = true, features = ["test-support"] }

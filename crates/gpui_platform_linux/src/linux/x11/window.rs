@@ -2320,6 +2320,17 @@ impl PlatformWindow for X11Window {
         client.update_ime_position(bounds);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<gpui::BgraImage> {
+        self.0
+            .state
+            .borrow_mut()
+            .renderer
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("the window has no renderer"))?
+            .render_to_image(scene)
+    }
+
     fn supports_backdrop_effects(&self) -> bool {
         let state = self.0.state.borrow();
         state
