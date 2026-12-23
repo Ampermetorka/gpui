@@ -4,7 +4,9 @@ use ashpd::zbus::{
     proxy::{Builder, CacheProperties},
 };
 use futures::{StreamExt as _, stream};
-use gpui::PowerMode;
+use gpui::{PowerMode, ThermalState};
+
+use crate::linux::platform::SystemPowerEvent;
 
 // The UPower namespace replaced net.hadess in v0.20; prefer it while retaining
 // compatibility with older daemons.
@@ -27,9 +29,22 @@ fn power_mode(profile: &str) -> PowerMode {
     }
 }
 
-pub(super) async fn monitor_power_mode(
+/// `degradation` says why the processor can't run at its full speed. It can hold several reasons.
+fn thermal_state(degradation: &str) -> ThermalState {
+    let reasons = degradation.split(',');
+    if reasons.clone().any(|it| it == "high-operating-temperature") {
+        ThermalState::Serious
+    } else if reasons.clone().any(|it| it == "lap-detected") {
+        ThermalState::Fair
+    } else {
+        ThermalState::Nominal
+    }
+}
+
+/// Reports changes of the power mode and of the thermal state.
+pub(super) async fn monitor_power_profiles(
     connection: &Connection,
-    mut on_change: impl FnMut(PowerMode) -> anyhow::Result<()>,
+    mut on_change: impl FnMut(SystemPowerEvent) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let mut proxies = Vec::new();
     let mut changes = Vec::new();
@@ -58,14 +73,19 @@ pub(super) async fn monitor_power_mode(
     }
     let mut changes = stream::select_all(changes);
     let mut previous_mode = None;
+    let mut previous_thermal_state = ThermalState::Nominal;
     loop {
         // Subscribe before reading, and bypass property caches so service loss
         // cannot leave us reporting the previous owner's profile.
         let mut mode = PowerMode::Unknown;
+        let mut state = ThermalState::Nominal;
         for proxy in &proxies {
             match proxy.get_property::<String>("ActiveProfile").await {
                 Ok(profile) => {
                     mode = power_mode(&profile);
+                    // Daemons older than v0.9 don't have this property.
+                    let degradation = proxy.get_property::<String>("PerformanceDegraded").await;
+                    state = degradation.map_or(state, |reasons| thermal_state(&reasons));
                     break;
                 }
                 Err(error) => log::debug!(
@@ -75,11 +95,16 @@ pub(super) async fn monitor_power_mode(
             }
         }
         if previous_mode != Some(mode) {
-            on_change(mode)?;
+            on_change(SystemPowerEvent::ModeChanged(mode))?;
             previous_mode = Some(mode);
         }
+        if previous_thermal_state != state {
+            on_change(SystemPowerEvent::ThermalStateChanged(state))?;
+            previous_thermal_state = state;
+        }
         if changes.next().await.is_none() {
-            on_change(PowerMode::Unknown)?;
+            on_change(SystemPowerEvent::ModeChanged(PowerMode::Unknown))?;
+            on_change(SystemPowerEvent::ThermalStateChanged(ThermalState::Nominal))?;
             anyhow::bail!("power profile notification streams closed");
         }
     }
@@ -167,13 +192,38 @@ mod tests {
     }
 
     #[test]
+    fn maps_every_reason_for_a_degraded_processor() {
+        for (degradation, expected) in [
+            ("", ThermalState::Nominal),
+            ("unknown", ThermalState::Nominal),
+            ("lap-detected", ThermalState::Fair),
+            ("high-operating-temperature", ThermalState::Serious),
+            (
+                "lap-detected,high-operating-temperature",
+                ThermalState::Serious,
+            ),
+        ] {
+            assert_eq!(thermal_state(degradation), expected, "{degradation}");
+        }
+    }
+
+    #[test]
+    fn monitors_profiles_and_service_restarts() -> anyhow::Result<()> {
+        run_with_timeout(check_service_lifecycle())
+    }
+
+    #[test]
+    fn monitors_the_temperature() -> anyhow::Result<()> {
+        run_with_timeout(check_temperature())
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "real D-Bus I/O requires a wall-clock timeout, not a GPUI scheduler timer"
     )]
-    fn monitors_profiles_and_service_restarts() -> anyhow::Result<()> {
+    fn run_with_timeout(check: impl Future<Output = anyhow::Result<()>>) -> anyhow::Result<()> {
         async_io::block_on(futures::future::select(
-            Box::pin(check_service_lifecycle()),
+            Box::pin(check),
             Box::pin(async {
                 async_io::Timer::after(Duration::from_secs(15)).await;
                 anyhow::bail!("timed out monitoring mock power profiles")
@@ -181,6 +231,64 @@ mod tests {
         ))
         .factor_first()
         .0
+    }
+
+    struct HotDaemon;
+
+    #[ashpd::zbus::interface(name = "org.freedesktop.UPower.PowerProfiles", crate = "ashpd::zbus")]
+    impl HotDaemon {
+        #[zbus(property)]
+        fn active_profile(&self) -> &str {
+            "performance"
+        }
+
+        #[zbus(property)]
+        fn performance_degraded(&self) -> &str {
+            "high-operating-temperature"
+        }
+    }
+
+    async fn check_temperature() -> anyhow::Result<()> {
+        let (_bus, address) = TestBus::start()?;
+        let (service, path) = POWER_PROFILES_SERVICES[0];
+        let server = ashpd::zbus::connection::Builder::address(address.as_str())
+            .serve_at(path, HotDaemon)
+            .build()
+            .await?;
+        let connection = ashpd::zbus::connection::Builder::address(address.as_str())
+            .build()
+            .await?;
+        let (sender, mut receiver) = mpsc::unbounded();
+        let monitor = pin!(monitor_power_profiles(&connection, |event| {
+            sender.unbounded_send(event)?;
+            Ok(())
+        }));
+        let assertions = pin!(async {
+            let unknown = SystemPowerEvent::ModeChanged(PowerMode::Unknown);
+            assert_eq!(receiver.next().await, Some(unknown));
+            server.request_name(service).await?;
+            for expected in [
+                SystemPowerEvent::ModeChanged(PowerMode::HighPower),
+                SystemPowerEvent::ThermalStateChanged(ThermalState::Serious),
+            ] {
+                assert_eq!(receiver.next().await, Some(expected));
+            }
+            server.release_name(service).await?;
+            for expected in [
+                unknown,
+                SystemPowerEvent::ThermalStateChanged(ThermalState::Nominal),
+            ] {
+                assert_eq!(receiver.next().await, Some(expected));
+            }
+            anyhow::Ok(())
+        });
+        match future::select(monitor, assertions).await {
+            Either::Left((result, _)) => {
+                result?;
+                anyhow::bail!("power profile monitor stopped early")
+            }
+            Either::Right((result, _)) => result,
+        }
     }
 
     async fn check_service_lifecycle() -> anyhow::Result<()> {
@@ -202,7 +310,10 @@ mod tests {
             .build()
             .await?;
         let (sender, mut receiver) = mpsc::unbounded();
-        let monitor = pin!(monitor_power_mode(&connection, |mode| {
+        let monitor = pin!(monitor_power_profiles(&connection, |event| {
+            let SystemPowerEvent::ModeChanged(mode) = event else {
+                anyhow::bail!("unexpected {event:?}");
+            };
             sender.unbounded_send(mode)?;
             Ok(())
         }));

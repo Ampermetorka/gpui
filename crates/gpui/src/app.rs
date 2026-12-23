@@ -2119,6 +2119,9 @@ impl App {
     }
 
     /// Returns the current thermal state of the system.
+    ///
+    /// On Linux it comes from power-profiles-daemon or a replacement such as tuned-ppd, and is
+    /// never [`ThermalState::Critical`].
     pub fn thermal_state(&self) -> ThermalState {
         self.platform.thermal_state()
     }

@@ -2,6 +2,7 @@ use std::{
     cell::RefCell,
     env,
     ffi::OsStr,
+    mem,
     os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
     rc::Rc,
@@ -44,7 +45,8 @@ use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, CursorStyle,
     ForegroundExecutor, GraphicalEnvironment, PathPromptOptions, Platform, PlatformDisplay,
     PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, RunnableVariant,
-    Task, WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
+    Task, ThermalState, WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes,
+    WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{BackgroundExecutor, MouseButton, Pixels, Point, WindowId, px};
@@ -74,6 +76,7 @@ pub(crate) struct PlatformHandlers {
     pub(crate) system_sleep: Option<Box<dyn FnMut()>>,
     pub(crate) system_wake: Option<Box<dyn FnMut()>>,
     pub(crate) power_mode_change: Option<Box<dyn FnMut()>>,
+    pub(crate) thermal_state_change: Option<Box<dyn FnMut()>>,
     pub(crate) displays_changed: Option<Box<dyn FnMut()>>,
 }
 
@@ -87,6 +90,7 @@ pub(crate) enum SystemPowerEvent {
     Sleep,
     Wake,
     ModeChanged(PowerMode),
+    ThermalStateChanged(ThermalState),
 }
 
 pub(crate) type LinuxTextSystem = cfg_select! {
@@ -114,8 +118,10 @@ pub(crate) struct LinuxCommon {
     #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
     power_event_listener: Option<Task<()>>,
     power_mode: PowerMode,
+    thermal_state: ThermalState,
+    /// Follows the power profiles once a power mode or thermal state callback is registered.
     #[cfg(any(feature = "wayland", feature = "x11"))]
-    power_mode_listener: Option<Task<()>>,
+    power_profile_listener: Option<Task<()>>,
     /// Runs after each foreground runnable registered by [`LinuxCommon::register_sources`].
     ///
     /// X11 uses this to handle events that a runnable's requests read into xcb's queue, where
@@ -161,8 +167,9 @@ impl LinuxCommon {
             #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
             power_event_listener: None,
             power_mode: PowerMode::Unknown,
+            thermal_state: ThermalState::Nominal,
             #[cfg(any(feature = "wayland", feature = "x11"))]
-            power_mode_listener: None,
+            power_profile_listener: None,
             after_runnable: None,
         };
 
@@ -227,15 +234,46 @@ impl LinuxCommon {
         Ok(())
     }
 
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    fn listen_for_power_profiles(&mut self) {
+        if self.power_profile_listener.is_some() {
+            return;
+        }
+        let sender = self.power_sender.clone();
+        let executor = self.foreground_executor.background_executor();
+        self.power_profile_listener = Some(executor.spawn(async move {
+            let result = async {
+                let connection = ashpd::zbus::Connection::system().await?;
+                crate::linux::power::monitor_power_profiles(&connection, |event| {
+                    sender.send(event)?;
+                    Ok(())
+                })
+                .await
+            }
+            .await;
+            if let Err(error) = result {
+                log::debug!("failed to monitor system power profiles: {error:?}");
+            }
+        }));
+    }
+
     /// Runs the app's power callback, without `common` borrowed, since the callback
     /// can call back into the platform.
     fn handle_system_power_event(common: &RefCell<Self>, event: SystemPowerEvent) {
-        if let SystemPowerEvent::ModeChanged(mode) = event {
+        {
             let mut common = common.borrow_mut();
-            if common.power_mode == mode {
+            let is_change = match event {
+                SystemPowerEvent::Sleep | SystemPowerEvent::Wake => true,
+                SystemPowerEvent::ModeChanged(mode) => {
+                    mem::replace(&mut common.power_mode, mode) != mode
+                }
+                SystemPowerEvent::ThermalStateChanged(state) => {
+                    mem::replace(&mut common.thermal_state, state) != state
+                }
+            };
+            if !is_change {
                 return;
             }
-            common.power_mode = mode;
         }
         fn slot(
             callbacks: &mut PlatformHandlers,
@@ -245,6 +283,7 @@ impl LinuxCommon {
                 SystemPowerEvent::Sleep => &mut callbacks.system_sleep,
                 SystemPowerEvent::Wake => &mut callbacks.system_wake,
                 SystemPowerEvent::ModeChanged(_) => &mut callbacks.power_mode_change,
+                SystemPowerEvent::ThermalStateChanged(_) => &mut callbacks.thermal_state_change,
             }
         }
         let callback = slot(&mut common.borrow_mut().callbacks, event).take();
@@ -629,24 +668,19 @@ impl Platform for LinuxPlatform {
         self.with_common(|common| {
             common.callbacks.power_mode_change = Some(callback);
             #[cfg(any(feature = "wayland", feature = "x11"))]
-            if common.power_mode_listener.is_none() {
-                let sender = common.power_sender.clone();
-                let executor = common.foreground_executor.background_executor();
-                common.power_mode_listener = Some(executor.spawn(async move {
-                    let result = async {
-                        let connection = ashpd::zbus::Connection::system().await?;
-                        crate::linux::power::monitor_power_mode(&connection, |mode| {
-                            sender.send(SystemPowerEvent::ModeChanged(mode))?;
-                            Ok(())
-                        })
-                        .await
-                    }
-                    .await;
-                    if let Err(error) = result {
-                        log::debug!("failed to monitor system power mode: {error:?}");
-                    }
-                }));
-            }
+            common.listen_for_power_profiles();
+        });
+    }
+
+    fn thermal_state(&self) -> ThermalState {
+        self.with_common(|common| common.thermal_state)
+    }
+
+    fn on_thermal_state_change(&self, callback: Box<dyn FnMut()>) {
+        self.with_common(|common| {
+            common.callbacks.thermal_state_change = Some(callback);
+            #[cfg(any(feature = "wayland", feature = "x11"))]
+            common.listen_for_power_profiles();
         });
     }
 
@@ -2130,6 +2164,36 @@ mod tests {
         assert_eq!(
             *calls.borrow(),
             [(PowerMode::LowPower, false), (PowerMode::Balanced, true)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn thermal_state_callback_runs_once_per_change() -> anyhow::Result<()> {
+        let event_loop = EventLoop::<()>::try_new()?;
+        let (common, _, _) = LinuxCommon::new(event_loop.get_signal());
+        let common = Rc::new(RefCell::new(common));
+        let states = Rc::new(RefCell::new(Vec::new()));
+        common.borrow_mut().callbacks.thermal_state_change = Some(Box::new({
+            let common = Rc::downgrade(&common);
+            let states = states.clone();
+            move || {
+                let common = common.upgrade().expect("common is alive");
+                states.borrow_mut().push(common.borrow().thermal_state);
+            }
+        }));
+        for state in [
+            ThermalState::Nominal,
+            ThermalState::Serious,
+            ThermalState::Serious,
+            ThermalState::Nominal,
+        ] {
+            let event = SystemPowerEvent::ThermalStateChanged(state);
+            LinuxCommon::handle_system_power_event(&common, event);
+        }
+        assert_eq!(
+            *states.borrow(),
+            [ThermalState::Serious, ThermalState::Nominal]
         );
         Ok(())
     }
