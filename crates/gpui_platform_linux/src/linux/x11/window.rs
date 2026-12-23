@@ -82,6 +82,7 @@ x11rb::atom_manager! {
         _MOTIF_WM_HINTS,
         _GTK_SHOW_WINDOW_MENU,
         _GTK_FRAME_EXTENTS,
+        _KDE_NET_WM_BLUR_BEHIND_REGION,
         _GTK_EDGE_CONSTRAINTS,
         _NET_CLIENT_LIST_STACKING,
     }
@@ -411,6 +412,8 @@ pub(crate) struct X11WindowState {
     edge_constraints: Option<EdgeConstraints>,
     pub(super) handle: AnyWindowHandle,
     last_insets: [u32; 4],
+    /// What `_KDE_NET_WM_BLUR_BEHIND_REGION` holds, or `None` without the property.
+    blur_region: Option<Vec<u32>>,
     accesskit_adapter: Option<accesskit_unix::Adapter>,
 }
 
@@ -999,6 +1002,7 @@ impl X11WindowState {
                 supports_net_moveresize_window,
                 decorations: WindowDecorations::Server,
                 last_insets: [0, 0, 0, 0],
+                blur_region: None,
                 edge_constraints: None,
                 accesskit_adapter: None,
                 counter_id: sync_request_counter,
@@ -1439,6 +1443,9 @@ impl X11WindowStatePtr {
             let is_resize = bounds.size != state.bounds.size;
             let did_move = bounds.origin != state.bounds.origin;
             state.bounds = bounds;
+            if is_resize {
+                self.update_blur_region(&mut state);
+            }
 
             if did_move || is_resize {
                 let wm_state = Self::read_wm_state(wm_state, &state.atoms)?;
@@ -1481,6 +1488,31 @@ impl X11WindowStatePtr {
         }
 
         Ok(())
+    }
+
+    /// Tells KWin where to blur what is behind the window.
+    fn update_blur_region(&self, state: &mut X11WindowState) {
+        let blurred = state.background_appearance == WindowBackgroundAppearance::Blurred;
+        let region = blurred.then(|| {
+            let size = state.bounds.size.to_device_pixels(state.scale_factor);
+            blur_region(size.map(|length| length.0 as u32), state.last_insets)
+        });
+        if state.blur_region == region {
+            return;
+        }
+        let property = state.atoms._KDE_NET_WM_BLUR_BEHIND_REGION;
+        let request = match &region {
+            Some(region) => self.xcb.change_property32(
+                xproto::PropMode::REPLACE,
+                self.x_window,
+                property,
+                xproto::AtomEnum::CARDINAL,
+                region,
+            ),
+            None => self.xcb.delete_property(self.x_window, property),
+        };
+        check_reply(|| "X11 update of the blur region failed.", request).log_err();
+        state.blur_region = region;
     }
 
     fn notify_resize(&self) {
@@ -1900,6 +1932,7 @@ impl PlatformWindow for X11Window {
         }
         state.background_appearance = background_appearance;
         state.update_transparency();
+        self.0.update_blur_region(&mut state);
         state.redraw_requested = true;
     }
 
@@ -2251,6 +2284,7 @@ impl PlatformWindow for X11Window {
                 ),
             )
             .log_err();
+            self.0.update_blur_region(&mut state);
         }
     }
 
@@ -2412,6 +2446,17 @@ impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
     }
 }
 
+/// The rectangle inside of the shadow that a window draws, given the insets `[left, right, top,
+/// bottom]`. Without a shadow it is empty, which stands for the whole window at any size.
+fn blur_region(size: Size<u32>, [left, right, top, bottom]: [u32; 4]) -> Vec<u32> {
+    if [left, right, top, bottom] == [0; 4] {
+        return Vec::new();
+    }
+    let width = size.width.saturating_sub(left + right);
+    let height = size.height.saturating_sub(top + bottom);
+    vec![left, top, width, height]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2455,6 +2500,16 @@ mod tests {
         };
         let state = client.get_window(raw.window.get()).unwrap();
         (window, state)
+    }
+
+    #[test]
+    fn blur_leaves_out_the_shadow() {
+        assert!(blur_region(size(800, 600), [0; 4]).is_empty());
+        assert_eq!(
+            blur_region(size(800, 600), [10, 20, 0, 40]),
+            [10, 0, 770, 560]
+        );
+        assert_eq!(blur_region(size(15, 15), [10; 4]), [10, 10, 0, 0]);
     }
 
     #[test]

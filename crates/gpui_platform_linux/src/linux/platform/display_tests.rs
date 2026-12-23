@@ -246,6 +246,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         #[cfg(feature = "x11")]
         check_input_region(handle, cx);
         #[cfg(feature = "x11")]
+        check_blur_region(handle, cx).await;
+        #[cfg(feature = "x11")]
         check_display_resize(handle, cx);
         #[cfg(feature = "x11")]
         check_failed_dialog(handle, &mut received, cx).await;
@@ -342,6 +344,77 @@ fn check_input_region(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
 }
 
 // A smaller mode, a rotation or another monitor resizes the X screen while the app runs.
+#[cfg(feature = "x11")]
+async fn check_blur_region(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
+    use gpui::{WindowBackgroundAppearance, size};
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+
+    let (connection, _) = x11rb::connect(None).unwrap();
+    let id = x11_window(handle, cx).parse().unwrap();
+    let property = connection
+        .intern_atom(false, b"_KDE_NET_WM_BLUR_BEHIND_REGION")
+        .unwrap()
+        .reply()
+        .unwrap()
+        .atom;
+    let region = || {
+        let reply = connection
+            .get_property(false, id, property, AtomEnum::CARDINAL, 0, 64)
+            .unwrap()
+            .reply()
+            .unwrap();
+        reply.value32().map(|values| values.collect::<Vec<_>>())
+    };
+    let inner = |window: &Window, inset| {
+        let size = window.bounds().size.to_device_pixels(window.scale_factor());
+        let inset = (f32::from(inset) * window.scale_factor()) as i32;
+        let size = size.map(|length| length.0 - 2 * inset);
+        Some(
+            [inset, inset, size.width, size.height]
+                .map(|value| value as u32)
+                .to_vec(),
+        )
+    };
+
+    assert_eq!(region(), None);
+    let resized = handle.update(cx, |_, window, _| {
+        window.set_background_appearance(WindowBackgroundAppearance::Blurred);
+        assert_eq!(region(), Some(Vec::new()));
+        window.set_client_inset(px(10.));
+        assert_eq!(region(), inner(window, px(10.)));
+        let original = window.bounds().size;
+        window.resize(original + size(px(20.), px(30.)));
+        original
+    });
+    let original = resized.unwrap();
+    let before = region();
+    while region() == before {
+        cx.background_executor()
+            .timer(Duration::from_millis(10))
+            .await;
+    }
+    handle
+        .update(cx, |_, window, _| {
+            assert_ne!(window.bounds().size, original);
+            assert_eq!(region(), inner(window, px(10.)));
+            window.set_client_inset(px(0.));
+            assert_eq!(region(), Some(Vec::new()));
+            window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+            assert_eq!(region(), None);
+            window.resize(original);
+        })
+        .unwrap();
+    while handle
+        .update(cx, |_, window, _| window.bounds().size)
+        .unwrap()
+        != original
+    {
+        cx.background_executor()
+            .timer(Duration::from_millis(10))
+            .await;
+    }
+}
+
 #[cfg(feature = "x11")]
 fn check_display_resize(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
     use x11rb::{
