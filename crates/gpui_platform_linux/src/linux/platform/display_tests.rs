@@ -21,6 +21,8 @@ use std::{
 mod compose;
 #[cfg(feature = "x11")]
 mod file_drop;
+#[cfg(feature = "x11")]
+mod popup;
 
 thread_local! {
     static NEEDLESS_LIBRARIES: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
@@ -265,6 +267,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         check_arrow_cursor(cx).await;
         #[cfg(feature = "x11")]
         file_drop::check(cx).await;
+        #[cfg(feature = "x11")]
+        popup::check(cx).await;
     }
     handle
         .update(cx, |_, window, _| window.remove_window())

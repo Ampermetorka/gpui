@@ -7,8 +7,7 @@ use gpui::{
     Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
     PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge,
     ScaledPixels, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowKind, WindowParams, WindowVisibility, popup::PopupNotSupportedError,
-    px,
+    WindowDecorations, WindowKind, WindowParams, WindowVisibility, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig};
 
@@ -30,7 +29,7 @@ use x11rb::{
 
 use std::{cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc};
 
-use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
+use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES, popup::Popup};
 
 x11rb::atom_manager! {
     #[cfg_attr(test, derive(Default))]
@@ -75,6 +74,8 @@ x11rb::atom_manager! {
         _NET_MOVERESIZE_WINDOW,
         _NET_WM_WINDOW_TYPE,
         _NET_WM_WINDOW_TYPE_NOTIFICATION,
+        _NET_WM_WINDOW_TYPE_POPUP_MENU,
+        _NET_WM_WINDOW_TYPE_TOOLTIP,
         _NET_WM_WINDOW_TYPE_DIALOG,
         _NET_WM_STATE_MODAL,
         _NET_WM_SYNC,
@@ -371,6 +372,10 @@ pub(crate) struct X11WindowState {
     title: String,
     parent: Option<X11WindowStatePtr>,
     children: FxHashSet<xproto::Window>,
+    /// The popups anchored to this window, which don't block it.
+    popups: FxHashSet<xproto::Window>,
+    /// Set if this window is a popup itself.
+    popup: Option<Popup>,
     client: X11ClientStatePtr,
     executor: ForegroundExecutor,
     atoms: XcbAtoms,
@@ -595,18 +600,22 @@ impl X11WindowState {
         scale_factor: f32,
         appearance: WindowAppearance,
         parent_window: Option<X11WindowStatePtr>,
+        monitors: &[Bounds<i32>],
         supports_xinput_gestures: bool,
         is_bgr: bool,
     ) -> anyhow::Result<Self> {
-        // Native popups are not implemented on X11 yet. Rejecting lets callers fall back to
-        // gpui's in-window popovers.
-        if let WindowKind::AnchoredPopup(_) = params.kind {
-            return Err(PopupNotSupportedError.into());
-        }
+        // The window manager leaves pop-ups alone.
+        let is_popup = matches!(
+            params.kind,
+            WindowKind::PopUp | WindowKind::AnchoredPopup(_)
+        );
 
-        let x_screen_index = params
-            .display_id
-            .map_or(x_main_screen_index, |did| u64::from(did) as usize);
+        let x_screen_index = match (&params.kind, &parent_window) {
+            (WindowKind::AnchoredPopup(_), Some(parent)) => parent.state.borrow().x_screen_index,
+            _ => params
+                .display_id
+                .map_or(x_main_screen_index, |did| u64::from(did) as usize),
+        };
 
         let visual_set = find_visuals(xcb, x_screen_index);
 
@@ -636,7 +645,7 @@ impl X11WindowState {
             // https://stackoverflow.com/questions/43218127/x11-xlib-xcb-creating-a-window-requires-border-pixel-if-specifying-colormap-wh
             .border_pixel(visual_set.black_pixel)
             .colormap(colormap)
-            .override_redirect((params.kind == WindowKind::PopUp) as u32)
+            .override_redirect(is_popup as u32)
             .event_mask(
                 xproto::EventMask::EXPOSURE
                     | xproto::EventMask::STRUCTURE_NOTIFY
@@ -660,6 +669,21 @@ impl X11WindowState {
             bounds.size.width = 800.into();
             bounds.size.height = 600.into();
         }
+        let popup = if let WindowKind::AnchoredPopup(options) = &params.kind {
+            let popup = Popup {
+                parent: parent_window
+                    .clone()
+                    .context("popup parent window not found")?,
+                options: options.clone(),
+                requested_size: bounds.size.map(|length| length.0),
+            };
+            bounds = popup
+                .place([0; 4], scale_factor, monitors)
+                .map(DevicePixels);
+            Some(popup)
+        } else {
+            None
+        };
 
         check_reply(
             || {
@@ -742,7 +766,16 @@ impl X11WindowState {
                 )?;
             }
 
-            if params.kind == WindowKind::PopUp {
+            let popup_type = if let WindowKind::AnchoredPopup(options) = &params.kind {
+                Some(if options.grab {
+                    atoms._NET_WM_WINDOW_TYPE_POPUP_MENU
+                } else {
+                    atoms._NET_WM_WINDOW_TYPE_TOOLTIP
+                })
+            } else {
+                (params.kind == WindowKind::PopUp).then_some(atoms._NET_WM_WINDOW_TYPE_NOTIFICATION)
+            };
+            if let Some(popup_type) = popup_type {
                 check_reply(
                     || "X11 ChangeProperty32 setting window type for pop-up failed.",
                     xcb.change_property32(
@@ -750,12 +783,15 @@ impl X11WindowState {
                         x_window,
                         atoms._NET_WM_WINDOW_TYPE,
                         xproto::AtomEnum::ATOM,
-                        &[atoms._NET_WM_WINDOW_TYPE_NOTIFICATION],
+                        &[popup_type],
                     ),
                 )?;
             }
 
-            if params.kind == WindowKind::Floating || params.kind == WindowKind::Dialog {
+            if matches!(
+                params.kind,
+                WindowKind::Floating | WindowKind::Dialog | WindowKind::AnchoredPopup(_)
+            ) {
                 if let Some(parent_window) = parent_window.as_ref().map(|w| w.x_window) {
                     // WM_TRANSIENT_FOR hint indicating the main application window. For floating windows, we set
                     // a parent window (WM_TRANSIENT_FOR) such that the window manager knows where to
@@ -799,7 +835,7 @@ impl X11WindowState {
 
             // Window managers ignore state requests for unmapped windows and read the property
             // when the window is mapped. They never manage override-redirect pop-ups.
-            if params.kind != WindowKind::PopUp {
+            if !is_popup {
                 match params.window_bounds {
                     WindowBounds::Windowed(_) => {}
                     WindowBounds::Maximized(_) => initial_state.extend([
@@ -961,7 +997,7 @@ impl X11WindowState {
             }
 
             let display = Rc::new(X11Display::new(xcb, scale_factor, x_screen_index)?);
-            let supports_net_moveresize_window = params.kind != WindowKind::PopUp
+            let supports_net_moveresize_window = !is_popup
                 && net_moveresize_supported_by_screen
                     .get(x_screen_index)
                     .copied()
@@ -971,6 +1007,8 @@ impl X11WindowState {
                 title: title.unwrap_or_default().to_string(),
                 parent,
                 children: FxHashSet::default(),
+                popups: FxHashSet::default(),
+                popup,
                 client,
                 executor,
                 display,
@@ -1031,6 +1069,9 @@ impl Drop for X11Window {
         if let Some(parent) = state.parent.as_ref() {
             parent.state.borrow_mut().children.remove(&self.0.x_window);
         }
+        if let Some(Popup { parent, .. }) = &state.popup {
+            parent.state.borrow_mut().popups.remove(&self.0.x_window);
+        }
 
         // The renderer's GPU objects use the X connection, and a display mode switch closes the
         // connection once no window is left in the client's window map, so both go now.
@@ -1089,6 +1130,7 @@ impl X11Window {
         scale_factor: f32,
         appearance: WindowAppearance,
         parent_window: Option<X11WindowStatePtr>,
+        monitors: &[Bounds<i32>],
         supports_xinput_gestures: bool,
         is_bgr: bool,
     ) -> anyhow::Result<Self> {
@@ -1109,6 +1151,7 @@ impl X11Window {
                 scale_factor,
                 appearance,
                 parent_window,
+                monitors,
                 supports_xinput_gestures,
                 is_bgr,
             )?)),
@@ -1123,6 +1166,9 @@ impl X11Window {
         // The parent ignores input while a dialog is open, so only add one that opened.
         if let Some(parent) = &ptr.state.borrow().parent {
             parent.add_child(x_window);
+        }
+        if let Some(Popup { parent, .. }) = &ptr.state.borrow().popup {
+            parent.state.borrow_mut().popups.insert(x_window);
         }
 
         Ok(Self(ptr))
@@ -1323,10 +1369,11 @@ impl X11WindowStatePtr {
         let state = self.state.borrow();
         let client = state.client.clone();
         let children = state.children.clone();
+        let popups = state.popups.clone();
         drop(state);
 
         if let Some(client) = client.get_client() {
-            for child in children {
+            for child in popups.into_iter().chain(children) {
                 if let Some(child_window) = client.get_window(child) {
                     child_window.close();
                 }
@@ -1337,6 +1384,75 @@ impl X11WindowStatePtr {
         if let Some(fun) = callback {
             fun()
         }
+    }
+
+    /// The window that this one is anchored to, if it is a popup.
+    fn popup_parent(&self) -> Option<Self> {
+        let state = self.state.borrow();
+        state.popup.as_ref().map(|popup| popup.parent.clone())
+    }
+
+    /// Follows this window out of the popups it is in. Closing a popup closes its children, so a
+    /// window opened while a menu has the keyboard belongs to the window below the menu.
+    pub(super) fn outside_popups(&self) -> Self {
+        let mut window = self.clone();
+        while let Some(parent) = window.popup_parent() {
+            window = parent;
+        }
+        window
+    }
+
+    /// Whether this is a popup that takes the pointer and the keyboard, such as a menu.
+    pub(super) fn is_grabbing_popup(&self) -> bool {
+        let state = self.state.borrow();
+        state.popup.as_ref().is_some_and(|popup| popup.options.grab)
+    }
+
+    /// Moves and resizes a popup to where its options put it now.
+    fn place_popup(&self) {
+        let state = self.state.borrow();
+        let Some((popup, client)) = state.popup.as_ref().zip(state.client.get_client()) else {
+            return;
+        };
+        let bounds = popup.place(state.last_insets, state.scale_factor, &client.monitors());
+        let request = xproto::ConfigureWindowAux::new()
+            .x(bounds.origin.x)
+            .y(bounds.origin.y)
+            .width(bounds.size.width as u32)
+            .height(bounds.size.height as u32);
+        check_reply(
+            || "X11 ConfigureWindow failed to place a popup.",
+            self.xcb.configure_window(self.x_window, &request),
+        )
+        .log_err();
+        xcb_flush(&self.xcb);
+    }
+
+    /// Keeps the popups of this window at their anchors after it moved.
+    fn place_anchored_popups(&self) {
+        let state = self.state.borrow();
+        let popups = state.popups.clone();
+        let client = state.client.get_client();
+        drop(state);
+        if let Some(client) = client {
+            let popups = popups
+                .into_iter()
+                .filter_map(|popup| client.get_window(popup));
+            popups.for_each(|popup| popup.place_popup());
+        }
+    }
+
+    /// Whether a position is on this window, not counting the shadow that it draws.
+    pub(super) fn contains(&self, position: Point<Pixels>) -> bool {
+        let state = self.state.borrow();
+        let insets = state.last_insets;
+        let [left, right, top, bottom] = insets.map(|inset| px(inset as f32 / state.scale_factor));
+        let Size { width, height } = state.bounds.size;
+        Bounds::from_corners(
+            Point::new(left, top),
+            Point::new(width - right, height - bottom),
+        )
+        .contains(&position)
     }
 
     pub(super) fn request_redraw(&self) {
@@ -1465,6 +1581,9 @@ impl X11WindowStatePtr {
             }
             result
         };
+        if did_move || is_resize {
+            self.place_anchored_popups();
+        }
 
         if is_resize {
             let callback = self.callbacks.borrow_mut().resize.take();
@@ -1622,8 +1741,14 @@ impl PlatformWindow for X11Window {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        let state = self.0.state.borrow();
+        let mut state = self.0.state.borrow_mut();
         let size = size.to_device_pixels(state.scale_factor);
+        if let Some(popup) = &mut state.popup {
+            popup.requested_size = size.map(|length| length.0.max(1));
+            drop(state);
+            self.0.place_popup();
+            return;
+        }
         let width = size.width.0 as u32;
         let height = size.height.0 as u32;
 
@@ -1648,6 +1773,11 @@ impl PlatformWindow for X11Window {
     fn set_bounds(&mut self, bounds: Bounds<Pixels>, _display_id: Option<DisplayId>) {
         let (x, y, width, height, use_ewmh, x_root_window, moveresize_atom) = {
             let state = self.0.state.borrow();
+            if state.popup.is_some() {
+                // Its options say where it is.
+                drop(state);
+                return self.resize(bounds.size);
+            }
             if state.wm_state.fullscreen || state.wm_state.is_maximized() {
                 return;
             }
@@ -2251,6 +2381,8 @@ impl PlatformWindow for X11Window {
                 ),
             )
             .log_err();
+            drop(state);
+            self.0.place_popup();
         }
     }
 

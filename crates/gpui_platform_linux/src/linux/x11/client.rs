@@ -67,7 +67,8 @@ use gpui::{
     AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, FileDropEvent, FrameRequestSource,
     Keystroke, Modifiers, ModifiersChangedEvent, Pixels, PlatformDisplay, PlatformFrameSignal,
     PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, RequestFrameOptions, ScrollDelta,
-    Size, TouchPhase, WindowButtonLayout, WindowParams, WindowVisibility, point, px, size,
+    Size, TouchPhase, WindowButtonLayout, WindowKind, WindowParams, WindowVisibility, point, px,
+    size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 
@@ -257,7 +258,12 @@ pub(crate) struct X11ClientState {
     pub(crate) atoms: XcbAtoms,
     pub(crate) windows: FxHashMap<xproto::Window, WindowRef>,
     pub(crate) mouse_focused_window: Option<xproto::Window>,
+    /// The window that handles keys: the innermost popup with a grab, or `x_focused_window`.
     pub(crate) keyboard_focused_window: Option<xproto::Window>,
+    /// The window that the X server sends keys to. The window manager gives popups no focus.
+    x_focused_window: Option<xproto::Window>,
+    /// The open popups that take the pointer and the keyboard, the innermost last.
+    popup_grabs: Vec<xproto::Window>,
     pub(crate) xkb: xkbc::State,
     keyboard_layout: LinuxKeyboardLayout,
     pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
@@ -318,6 +324,9 @@ impl X11ClientStatePtr {
         }
         if state.mouse_focused_window == Some(x_window) {
             state.mouse_focused_window = None;
+        }
+        if state.x_focused_window == Some(x_window) {
+            state.x_focused_window = None;
         }
         let had_focus = state.keyboard_focused_window == Some(x_window);
         if had_focus {
@@ -631,6 +640,8 @@ impl X11Connection {
                 windows: FxHashMap::default(),
                 mouse_focused_window: None,
                 keyboard_focused_window: None,
+                x_focused_window: None,
+                popup_grabs: Vec::new(),
                 xkb: xkb_state,
                 keyboard_layout,
                 ximc,
@@ -1192,6 +1203,15 @@ impl X11Client {
                     window_ref.is_mapped = true;
                 }
                 handle_visibility_changed(state, event.window);
+                if self
+                    .get_window(event.window)
+                    .is_some_and(|window| window.is_grabbing_popup())
+                {
+                    self.start_popup_grab(event.window);
+                }
+            }
+            Event::DestroyNotify(event) => {
+                self.end_popup_grab(event.window);
             }
             Event::VisibilityNotify(event) => {
                 let mut state = self.0.borrow_mut();
@@ -1386,37 +1406,20 @@ impl X11Client {
                 self.0.borrow_mut().held_key = None;
             }
             Event::FocusIn(event) => {
-                let window = self.get_window(event.event)?;
-                // Modifiers can change while no window has focus, and activation reads them.
                 let mut state = self.0.borrow_mut();
-                state.modifiers = modifiers_from_xkb(&state.xkb);
-                state.capslock = capslock_from_xkb(&state.xkb);
-                state.keyboard_focused_window = Some(event.event);
-                // A release that happened while unfocused never arrives.
-                state.held_key = None;
-                if let Some(handler) = state.xim_handler.as_mut() {
-                    if handler.window != event.event {
-                        handler.clear_preedit();
-                    }
-                    handler.window = event.event;
-                }
+                state.x_focused_window = Some(event.event);
+                let window = state.popup_grabs.last().copied().unwrap_or(event.event);
                 drop(state);
-                window.set_active(true);
-                self.enable_ime();
-                self.report_modifiers_change();
+                self.focus_window(window);
             }
             Event::FocusOut(event) => {
-                let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
-                // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
-                reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
-                state.keyboard_focused_window = None;
-                state.reset_compose();
-                state.restore_cursor_after_hide();
+                let window = state.key_window(event.event);
+                state.x_focused_window = None;
                 drop(state);
-                window.set_active(false);
-                self.reset_ime();
-                window.handle_ime(ImeInput::DeleteText);
+                self.unfocus_window(window);
+                // The user went to another application.
+                self.dismiss_popups();
             }
             Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
                 let mut state = self.0.borrow_mut();
@@ -1456,7 +1459,7 @@ impl X11Client {
                 }
             }
             Event::KeyPress(event) => {
-                let window = self.get_window(event.event)?;
+                let window = self.get_window(self.0.borrow().key_window(event.event))?;
                 let mut state = self.0.borrow_mut();
 
                 let modifiers = modifiers_from_state(event.state);
@@ -1501,7 +1504,7 @@ impl X11Client {
                 }));
             }
             Event::KeyRelease(event) => {
-                let window = self.get_window(event.event)?;
+                let window = self.get_window(self.0.borrow().key_window(event.event))?;
                 let mut state = self.0.borrow_mut();
 
                 let modifiers = modifiers_from_state(event.state);
@@ -1534,6 +1537,14 @@ impl X11Client {
                     xinput_event_position(event.event_x, event.event_y, state.scale_factor);
 
                 let button_or_scroll = button_or_scroll_from_event_detail(event.detail);
+                // The innermost popup with a grab hears of presses in other applications too.
+                if state.popup_grabs.last() == Some(&event.event) && !window.contains(position) {
+                    drop(state);
+                    if matches!(button_or_scroll, Some(ButtonOrScroll::Button(_))) {
+                        self.dismiss_popups();
+                    }
+                    return Some(());
+                }
                 // The wheel presses buttons too, but scrolling leaves a composition in place.
                 if matches!(button_or_scroll, Some(ButtonOrScroll::Button(_))) {
                     if state.composing && state.ximc.is_some() {
@@ -1648,6 +1659,13 @@ impl X11Client {
                     xinput_event_position(event.event_x, event.event_y, state.scale_factor);
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
+                // Moves in other applications matter only to a drag out of the popup.
+                if state.popup_grabs.last() == Some(&event.event)
+                    && pressed_button.is_none()
+                    && !window.contains(position)
+                {
+                    return Some(());
+                }
                 drop(state);
 
                 if event.valuator_mask[0] & 3 != 0 {
@@ -1777,6 +1795,117 @@ impl X11Client {
         };
 
         Some(())
+    }
+
+    /// Handles keys with `x_window` from now on.
+    fn focus_window(&self, x_window: xproto::Window) -> Option<()> {
+        let window = self.get_window(x_window)?;
+        // Modifiers can change while no window has focus, and activation reads them.
+        let mut state = self.0.borrow_mut();
+        state.modifiers = modifiers_from_xkb(&state.xkb);
+        state.capslock = capslock_from_xkb(&state.xkb);
+        state.keyboard_focused_window = Some(x_window);
+        // A release that happened while unfocused never arrives.
+        state.held_key = None;
+        if let Some(handler) = state.xim_handler.as_mut() {
+            if handler.window != x_window {
+                handler.clear_preedit();
+            }
+            handler.window = x_window;
+        }
+        drop(state);
+        window.set_active(true);
+        self.enable_ime();
+        self.report_modifiers_change();
+        Some(())
+    }
+
+    fn unfocus_window(&self, x_window: xproto::Window) -> Option<()> {
+        let window = self.get_window(x_window)?;
+        let mut state = self.0.borrow_mut();
+        // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
+        reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
+        state.keyboard_focused_window = None;
+        state.reset_compose();
+        state.restore_cursor_after_hide();
+        drop(state);
+        window.set_active(false);
+        self.reset_ime();
+        window.handle_ime(ImeInput::DeleteText);
+        Some(())
+    }
+
+    /// Gives the pointer and the keys to a popup that just appeared, like a menu. It closes
+    /// when the user clicks or goes elsewhere.
+    fn start_popup_grab(&self, popup: xproto::Window) {
+        let mut state = self.0.borrow_mut();
+        if state.popup_grabs.contains(&popup) {
+            return;
+        }
+        state.popup_grabs.push(popup);
+        state.grab_pointer(popup).log_err();
+        let focused = state.keyboard_focused_window;
+        drop(state);
+        if let Some(focused) = focused {
+            self.unfocus_window(focused);
+            self.focus_window(popup);
+        }
+    }
+
+    /// Gives the pointer and the keys back to the window or popup below a popup that is gone.
+    fn end_popup_grab(&self, popup: xproto::Window) -> Option<()> {
+        let mut state = self.0.borrow_mut();
+        let index = state
+            .popup_grabs
+            .iter()
+            .position(|&window| window == popup)?;
+        state.popup_grabs.remove(index);
+        let below = state.popup_grabs.last().copied();
+        if index < state.popup_grabs.len() {
+            // A popup further in still has the grab.
+            return Some(());
+        }
+        if let Some(below) = below {
+            state.grab_pointer(below).log_err();
+        }
+        let next = below.filter(|_| state.x_focused_window.is_some());
+        let next = next.or(state.x_focused_window)?;
+        drop(state);
+        self.focus_window(next)
+    }
+
+    /// Closes the popups with a grab, the innermost first.
+    fn dismiss_popups(&self) {
+        let mut state = self.0.borrow_mut();
+        let popups = std::mem::take(&mut state.popup_grabs);
+        if popups.is_empty() {
+            return;
+        }
+        check_reply(
+            || "X11 UngrabPointer of a popup failed.",
+            state.xcb_connection.ungrab_pointer(x11rb::CURRENT_TIME),
+        )
+        .log_err();
+        let focused = state.keyboard_focused_window;
+        let below = state.x_focused_window.filter(|_| focused.is_some());
+        drop(state);
+        // None of the popups gets the focus of another one on the way.
+        if let Some((focused, below)) = focused
+            .zip(below)
+            .filter(|(focused, below)| focused != below)
+        {
+            self.unfocus_window(focused);
+            self.focus_window(below);
+        }
+        for popup in popups.into_iter().rev() {
+            if let Some(popup) = self.get_window(popup) {
+                popup.close();
+            }
+        }
+    }
+
+    pub(super) fn monitors(&self) -> Vec<Bounds<i32>> {
+        self.0.borrow().monitors()
     }
 
     fn handle_pointer_leave(
@@ -2002,10 +2131,18 @@ impl X11Client {
         params: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
         let mut state = self.0.borrow_mut();
-        let parent_window = state
-            .keyboard_focused_window
-            .and_then(|focused_window| state.windows.get(&focused_window))
-            .map(|w| w.window.clone());
+        let parent_window = if let WindowKind::AnchoredPopup(options) = &params.kind {
+            let mut windows = state.windows.values().map(|w| &w.window);
+            windows
+                .find(|window| window.state.borrow().handle == options.parent)
+                .cloned()
+        } else {
+            state
+                .keyboard_focused_window
+                .and_then(|focused_window| state.windows.get(&focused_window))
+                .map(|w| w.window.outside_popups())
+        };
+        let monitors = state.monitors();
         let x_window = state
             .xcb_connection
             .generate_id()
@@ -2040,6 +2177,7 @@ impl X11Client {
             scale_factor,
             appearance,
             parent_window,
+            &monitors,
             supports_xinput_gestures,
             is_bgr,
         )?;
@@ -2257,13 +2395,59 @@ impl X11Client {
         state
             .keyboard_focused_window
             .and_then(|focused_window| state.windows.get(&focused_window))
-            .map(|window| window.window.x_window as u64)
+            .map(|window| window.window.outside_popups().x_window as u64)
             .map(|x_window| std::future::ready(Some(WindowIdentifier::from_xid(x_window))))
             .unwrap_or(std::future::ready(None))
     }
 }
 
 impl X11ClientState {
+    fn monitors(&self) -> Vec<Bounds<i32>> {
+        let monitors = self.monitor_refresh_rates.iter();
+        monitors.map(|(area, _)| *area).collect()
+    }
+
+    /// The window that handles a key which the X server sent to `x_window`.
+    fn key_window(&self, x_window: xproto::Window) -> xproto::Window {
+        self.keyboard_focused_window
+            .filter(|_| self.x_focused_window == Some(x_window))
+            .unwrap_or(x_window)
+    }
+
+    /// Reports what the pointer does outside of this application to `x_window`. The other
+    /// windows of this application still get their own events.
+    fn grab_pointer(&self, x_window: xproto::Window) -> anyhow::Result<()> {
+        let pointer = get_reply(
+            || "X11 XiGetClientPointer failed.",
+            self.xcb_connection
+                .xinput_xi_get_client_pointer(x11rb::NONE),
+        )?;
+        let events = xinput::XIEventMask::MOTION
+            | xinput::XIEventMask::BUTTON_PRESS
+            | xinput::XIEventMask::BUTTON_RELEASE
+            | xinput::XIEventMask::ENTER
+            | xinput::XIEventMask::LEAVE;
+        let grab = get_reply(
+            || "X11 XiGrabDevice failed.",
+            self.xcb_connection.xinput_xi_grab_device(
+                x_window,
+                x11rb::CURRENT_TIME,
+                x11rb::NONE,
+                pointer.deviceid,
+                xproto::GrabMode::ASYNC,
+                xproto::GrabMode::ASYNC,
+                xinput::GrabOwner::OWNER,
+                &[events.into()],
+            ),
+        )?;
+        let status = grab.status;
+        anyhow::ensure!(
+            status == xproto::GrabStatus::SUCCESS,
+            "The pointer grab of a popup failed: {status:?}"
+        );
+        Ok(())
+    }
+
     fn start_xdnd_request(&mut self, time: xproto::Timestamp) {
         let Some(mut drag) = self.xdnd_state.take() else {
             return;

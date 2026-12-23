@@ -90,7 +90,7 @@ async fn closing_one_window_keeps_the_other_usable(cx: &mut AsyncApp) {
 
 #[test]
 async fn closing_a_popup_closes_the_popups_anchored_to_it(cx: &mut AsyncApp) -> Completion {
-    if cx.update(|cx| cx.compositor_name()) != "Wayland" {
+    if !matches!(cx.update(|cx| cx.compositor_name()), "Wayland" | "X11") {
         return Completion::ignored_with("requires anchored popups");
     }
 
