@@ -84,6 +84,8 @@ x11rb::atom_manager! {
         _GTK_FRAME_EXTENTS,
         _GTK_EDGE_CONSTRAINTS,
         _NET_CLIENT_LIST_STACKING,
+        _NET_CURRENT_DESKTOP,
+        _NET_WORKAREA,
     }
 }
 
@@ -960,7 +962,7 @@ impl X11WindowState {
                 )?;
             }
 
-            let display = Rc::new(X11Display::new(xcb, scale_factor, x_screen_index)?);
+            let display = Rc::new(X11Display::new(xcb, atoms, scale_factor, x_screen_index)?);
             let supports_net_moveresize_window = params.kind != WindowKind::PopUp
                 && net_moveresize_supported_by_screen
                     .get(x_screen_index)

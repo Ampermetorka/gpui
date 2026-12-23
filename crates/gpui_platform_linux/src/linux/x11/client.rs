@@ -491,6 +491,15 @@ impl X11Connection {
                 xcb_connection.randr_select_input(screen.root, randr::NotifyMask::SCREEN_CHANGE),
             )
             .log_err();
+            // The window manager keeps the work area in properties of the root window.
+            check_reply(
+                || "Failed to select property events of the root window",
+                xcb_connection.change_window_attributes(
+                    screen.root,
+                    &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+                ),
+            )
+            .log_err();
         }
 
         let root = xcb_connection.setup().roots[0].root;
@@ -1352,20 +1361,15 @@ impl X11Client {
                 for window in windows {
                     state.follow_monitor_refresh_rate(window);
                 }
-                let common = state.common.clone();
-                // GPUI reads the displays while it handles this.
                 drop(state);
-                let callback = common.borrow_mut().callbacks.displays_changed.take();
-                if let Some(mut callback) = callback {
-                    callback();
-                    common
-                        .borrow_mut()
-                        .callbacks
-                        .displays_changed
-                        .get_or_insert(callback);
-                }
+                self.report_displays_change();
             }
             Event::PropertyNotify(event) => {
+                let atoms = self.0.borrow().atoms;
+                if event.atom == atoms._NET_WORKAREA || event.atom == atoms._NET_CURRENT_DESKTOP {
+                    self.report_displays_change();
+                    return Some(());
+                }
                 if event.state == xproto::Property::NEW_VALUE {
                     self.read_xdnd_data(event.window, event.atom, None);
                 }
@@ -1909,6 +1913,20 @@ impl X11Client {
         Some(())
     }
 
+    /// GPUI reads the displays while it handles this, so the state must not be borrowed.
+    fn report_displays_change(&self) {
+        let common = self.0.borrow().common.clone();
+        let callback = common.borrow_mut().callbacks.displays_changed.take();
+        if let Some(mut callback) = callback {
+            callback();
+            common
+                .borrow_mut()
+                .callbacks
+                .displays_changed
+                .get_or_insert(callback);
+        }
+    }
+
     /// Tells the focused window about modifiers that changed since the last report.
     fn report_modifiers_change(&self) -> Option<()> {
         let mut state = self.0.borrow_mut();
@@ -1979,7 +1997,13 @@ impl X11Client {
             .enumerate()
             .filter_map(|(root_id, _)| {
                 Some(Rc::new(
-                    X11Display::new(&state.xcb_connection, state.scale_factor, root_id).ok()?,
+                    X11Display::new(
+                        &state.xcb_connection,
+                        &state.atoms,
+                        state.scale_factor,
+                        root_id,
+                    )
+                    .ok()?,
                 ) as Rc<dyn PlatformDisplay>)
             })
             .collect()
@@ -1989,6 +2013,7 @@ impl X11Client {
         let state = self.0.borrow();
         X11Display::new(
             &state.xcb_connection,
+            &state.atoms,
             state.scale_factor,
             state.x_root_index,
         )

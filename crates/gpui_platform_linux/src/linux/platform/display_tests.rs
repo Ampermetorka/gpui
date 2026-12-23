@@ -248,6 +248,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         #[cfg(feature = "x11")]
         check_display_resize(handle, cx);
         #[cfg(feature = "x11")]
+        check_work_area(handle, cx).await;
+        #[cfg(feature = "x11")]
         check_failed_dialog(handle, &mut received, cx).await;
         #[cfg(feature = "x11")]
         check_held_key(handle, &mut received, cx).await;
@@ -342,6 +344,83 @@ fn check_input_region(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
 }
 
 // A smaller mode, a rotation or another monitor resizes the X screen while the app runs.
+/// Sets the properties that a window manager with a panel sets.
+#[cfg(feature = "x11")]
+async fn check_work_area(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
+    use x11rb::{
+        connection::Connection as _,
+        protocol::xproto::{AtomEnum, ConnectionExt as _, PropMode},
+        wrapper::ConnectionExt as _,
+    };
+
+    let (connection, screen) = x11rb::connect(None).unwrap();
+    let screen = &connection.setup().roots[screen];
+    let (width, height) = (
+        u32::from(screen.width_in_pixels),
+        u32::from(screen.height_in_pixels),
+    );
+    let atom = |name: &str| {
+        let cookie = connection.intern_atom(false, name.as_bytes()).unwrap();
+        cookie.reply().unwrap().atom
+    };
+    let (work_area, desktop) = (atom("_NET_WORKAREA"), atom("_NET_CURRENT_DESKTOP"));
+    let set = |property, values: &[u32]| {
+        connection
+            .change_property32(
+                PropMode::REPLACE,
+                screen.root,
+                property,
+                AtomEnum::CARDINAL,
+                values,
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+    };
+    let reported = |cx: &mut AsyncApp| {
+        let area = handle.update(cx, |_, window, cx| {
+            let area = window.display(cx).unwrap().visible_bounds();
+            area.to_device_pixels(window.scale_factor())
+        });
+        let area = area.unwrap();
+        [
+            area.origin.x,
+            area.origin.y,
+            area.size.width,
+            area.size.height,
+        ]
+        .map(|value| value.0 as u32)
+    };
+    let (changes, mut changed) = mpsc::unbounded();
+    let _subscription = cx.update(|cx| {
+        cx.observe_displays(move |_, _| {
+            let _ = changes.unbounded_send(());
+        })
+    });
+
+    assert_eq!(reported(cx), [0, 0, width, height]);
+    set(desktop, &[1]);
+    let below_a_panel = [0, 32, width, height - 32];
+    set(
+        work_area,
+        &[&[0, 0, width, height][..], &below_a_panel].concat(),
+    );
+    changed.next().await.unwrap();
+    assert_eq!(reported(cx), below_a_panel);
+
+    set(desktop, &[0]);
+    changed.next().await.unwrap();
+    assert_eq!(reported(cx), [0, 0, width, height]);
+
+    for property in [desktop, work_area] {
+        connection
+            .delete_property(screen.root, property)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+}
+
 #[cfg(feature = "x11")]
 fn check_display_resize(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
     use x11rb::{
