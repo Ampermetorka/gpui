@@ -1601,6 +1601,12 @@ impl WaylandConnection {
                             }
                         }
                     }
+                    XDPEvent::LowMemory => {
+                        if let Some(client) = client.0.upgrade() {
+                            let common = client.borrow().common.clone();
+                            LinuxCommon::report_low_memory(&common);
+                        }
+                    }
                     XDPEvent::TextScaleFactor(scale) => {
                         if let Some(client) = client.0.upgrade() {
                             let common = client.borrow().common.clone();

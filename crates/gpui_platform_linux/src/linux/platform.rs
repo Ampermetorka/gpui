@@ -75,6 +75,7 @@ pub(crate) struct PlatformHandlers {
     pub(crate) system_wake: Option<Box<dyn FnMut()>>,
     pub(crate) power_mode_change: Option<Box<dyn FnMut()>>,
     pub(crate) displays_changed: Option<Box<dyn FnMut()>>,
+    pub(crate) memory_warning: Option<Box<dyn FnMut()>>,
 }
 
 /// A system power change, forwarded from D-Bus to the client's event loop.
@@ -256,6 +257,21 @@ impl LinuxCommon {
             if slot.is_none() {
                 *slot = Some(callback);
             }
+        }
+    }
+
+    /// Runs the app's memory callback, without `common` borrowed, since the callback
+    /// can call back into the platform.
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    pub(crate) fn report_low_memory(common: &RefCell<Self>) {
+        let callback = common.borrow_mut().callbacks.memory_warning.take();
+        if let Some(mut callback) = callback {
+            callback();
+            common
+                .borrow_mut()
+                .callbacks
+                .memory_warning
+                .get_or_insert(callback);
         }
     }
 }
@@ -999,6 +1015,10 @@ impl Platform for LinuxPlatform {
             common.callbacks.system_wake = Some(callback);
             common.start_power_listener();
         });
+    }
+
+    fn on_memory_warning(&self, callback: Box<dyn FnMut()>) {
+        self.with_common(|common| common.callbacks.memory_warning = Some(callback));
     }
 
     fn set_app_identity(&self, identifier: &str, name: &str) {
@@ -2398,6 +2418,29 @@ mod tests {
         if let Either::Right(_) = async_io::block_on(select(task, timeout)) {
             panic!("the open programs occupy every background thread");
         }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn memory_warning_callbacks_can_use_and_replace_themselves() {
+        let platform = Rc::new(LinuxPlatform::new(WindowingModes::HEADLESS));
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        platform.on_memory_warning(Box::new({
+            let platform = Rc::downgrade(&platform);
+            let calls = calls.clone();
+            move || {
+                let platform = platform.upgrade().expect("platform is alive");
+                calls.borrow_mut().push("first");
+                platform.on_memory_warning(Box::new({
+                    let calls = calls.clone();
+                    move || calls.borrow_mut().push("second")
+                }));
+            }
+        }));
+        for _ in 0..3 {
+            LinuxCommon::report_low_memory(&platform.common);
+        }
+        assert_eq!(*calls.borrow(), ["first", "second", "second"]);
     }
 
     #[test]

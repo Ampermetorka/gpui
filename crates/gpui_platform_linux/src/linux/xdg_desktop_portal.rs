@@ -2,7 +2,10 @@
 //!
 //! This module uses the [ashpd] crate
 
-use ashpd::desktop::settings::{ColorScheme, Settings};
+use ashpd::desktop::{
+    memory_monitor::MemoryMonitor,
+    settings::{ColorScheme, Settings},
+};
 use calloop::channel::{Channel, Sender};
 use calloop::{EventSource, Poll, PostAction, Readiness, Token, TokenFactory};
 use futures::StreamExt;
@@ -22,6 +25,7 @@ pub(super) enum Event {
     #[cfg_attr(feature = "x11", allow(dead_code))]
     TextScaleFactor(f32),
     TextRenderingMode(SystemTextRenderingMode),
+    LowMemory,
 }
 
 const GNOME_INTERFACE: &str = "org.gnome.desktop.interface";
@@ -191,6 +195,19 @@ async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
         if let Some(scale) = text_scale_factor(initial_scale) {
             sender.send(Event::TextScaleFactor(scale))?;
         }
+    }
+
+    let memory_monitor = MemoryMonitor::new().await;
+    if let Ok(memory_monitor) = &memory_monitor {
+        // `receive_low_memory_warning` expects a level of another type than the portal sends, and
+        // drops every warning.
+        let mut warnings = memory_monitor.receive_signal("LowMemoryWarning").await?;
+        listeners.push(Box::pin(async move {
+            while warnings.next().await.is_some() {
+                sender.send(Event::LowMemory)?;
+            }
+            anyhow::Ok(())
+        }));
     }
 
     for result in futures::future::join_all(listeners).await {
@@ -450,17 +467,17 @@ mod tests {
 
     const PRIVATE_BUS_ENV: &str = "GPUI_TEST_SETTINGS_BUS";
 
-    /// The portal is found on the session bus, so this runs in a child process with a private one.
-    #[test]
-    fn settings_changed_during_the_first_read_are_not_missed() {
+    /// The portal is found on the session bus, so `check` runs in a child process with a private
+    /// one, which runs only the test called `name`.
+    fn run_on_a_private_bus(name: &str, check: fn()) {
         if std::env::var_os(PRIVATE_BUS_ENV).is_some() {
-            check_settings_changed_during_the_first_read();
+            check();
             return;
         }
         let module = module_path!()
             .split_once("::")
             .map_or(module_path!(), |(_, module)| module);
-        let test_name = format!("{module}::settings_changed_during_the_first_read_are_not_missed");
+        let test_name = format!("{module}::{name}");
         #[allow(
             clippy::disallowed_methods,
             reason = "the test thread has nothing else to do while the child runs"
@@ -477,6 +494,22 @@ mod tests {
             output.status.success() && stdout.contains("1 passed"),
             "stdout:\n{stdout}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[test]
+    fn settings_changed_during_the_first_read_are_not_missed() {
+        run_on_a_private_bus(
+            "settings_changed_during_the_first_read_are_not_missed",
+            check_settings_changed_during_the_first_read,
+        );
+    }
+
+    #[test]
+    fn low_memory_warnings_are_forwarded() {
+        run_on_a_private_bus(
+            "low_memory_warnings_are_forwarded",
+            check_low_memory_warnings,
         );
     }
 
@@ -545,6 +578,7 @@ mod tests {
                     Event::ButtonLayout(layout) => ("button layout", layout),
                     Event::TextScaleFactor(scale) => ("text scale", scale.to_string()),
                     Event::TextRenderingMode(mode) => ("text rendering", format!("{mode:?}")),
+                    Event::LowMemory => ("memory", "low".to_owned()),
                 };
                 settings.insert(name, value);
             })
@@ -570,5 +604,57 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(settings, latest);
+    }
+
+    struct MemoryMonitorPortal;
+
+    #[ashpd::zbus::interface(name = "org.freedesktop.portal.MemoryMonitor", crate = "ashpd::zbus")]
+    impl MemoryMonitorPortal {
+        #[zbus(property, name = "version")]
+        fn version(&self) -> u32 {
+            1
+        }
+    }
+
+    fn check_low_memory_warnings() {
+        let portal = async_io::block_on(
+            ashpd::zbus::connection::Builder::session()
+                .serve_at(PORTAL_PATH, ChangingPortal)
+                .serve_at(PORTAL_PATH, MemoryMonitorPortal)
+                .name("org.freedesktop.portal.Desktop")
+                .build(),
+        )
+        .expect("serve the portal");
+
+        let mut event_loop = calloop::EventLoop::<bool>::try_new().unwrap();
+        let (common, _main, _power) = crate::linux::LinuxCommon::new(event_loop.get_signal());
+        let source = XDPEventSource::new(&common.foreground_executor.background_executor());
+        event_loop
+            .handle()
+            .insert_source(source, |event, _, warned| {
+                *warned |= matches!(event, Event::LowMemory);
+            })
+            .unwrap();
+
+        let mut warned = false;
+        for _ in 0..1000 {
+            // Repeated until the listener has subscribed.
+            let level = 100u8;
+            async_io::block_on(portal.emit_signal(
+                None::<&str>,
+                PORTAL_PATH,
+                "org.freedesktop.portal.MemoryMonitor",
+                "LowMemoryWarning",
+                &level,
+            ))
+            .expect("warn about low memory");
+            event_loop
+                .dispatch(Some(Duration::from_millis(10)), &mut warned)
+                .unwrap();
+            if warned {
+                break;
+            }
+        }
+        assert!(warned);
     }
 }

@@ -753,6 +753,10 @@ impl X11Client {
                                 }
                             }
                         }
+                        XDPEvent::LowMemory => {
+                            let common = client.0.borrow().common.clone();
+                            LinuxCommon::report_low_memory(&common);
+                        }
                         XDPEvent::TextScaleFactor(_) => {
                             // noop, the desktop already folds this into `Xft.dpi`, which
                             // the scale factor comes from.
