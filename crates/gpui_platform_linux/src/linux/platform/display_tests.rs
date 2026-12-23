@@ -21,6 +21,8 @@ use std::{
 mod compose;
 #[cfg(feature = "x11")]
 mod file_drop;
+#[cfg(feature = "x11")]
+mod touch;
 
 thread_local! {
     static NEEDLESS_LIBRARIES: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
@@ -49,34 +51,30 @@ fn isolated_display_input_and_clipboard() {
     #[cfg(feature = "x11")]
     if std::env::var("GPUI_TEST_COMPOSITOR").as_deref() == Ok("X11") {
         check_refresh_rate_after_mode_change();
+        touch::check();
     }
 }
 
-// The monitor's refresh rate changes in its settings, or a laptop is docked.
 #[cfg(feature = "x11")]
-fn check_refresh_rate_after_mode_change() {
-    use crate::linux::{LinuxCommon, X11Connection};
-    use gpui::{Bounds, Empty, GraphicalEnvironment, WindowBounds, WindowKind, WindowParams, size};
-    use x11rb::{
-        connection::Connection as _,
-        protocol::randr::{ConnectionExt as _, ModeInfo, SetConfig},
-    };
-
-    let mut event_loop = calloop::EventLoop::try_new().unwrap();
-    let (common, _main, _power) = LinuxCommon::new(event_loop.get_signal());
-    let client = X11Connection::attach(
+fn x11_client(event_loop: &calloop::EventLoop<'static, ()>) -> crate::linux::X11Connection {
+    let (common, _main, _power) = crate::linux::LinuxCommon::new(event_loop.get_signal());
+    crate::linux::X11Connection::attach(
         event_loop.handle(),
         Rc::new(RefCell::new(common)),
-        &GraphicalEnvironment::detect(),
+        &gpui::GraphicalEnvironment::detect(),
     )
-    .unwrap();
-    let params = WindowParams {
-        window_bounds: WindowBounds::Windowed(Bounds::new(
+    .unwrap()
+}
+
+#[cfg(feature = "x11")]
+fn small_window(kind: gpui::WindowKind) -> gpui::WindowParams {
+    gpui::WindowParams {
+        window_bounds: gpui::WindowBounds::Windowed(gpui::Bounds::new(
             Point::default(),
-            size(px(100.), px(100.)),
+            gpui::size(px(100.), px(100.)),
         )),
         titlebar: None,
-        kind: WindowKind::Normal,
+        kind,
         is_movable: true,
         app_owns_titlebar_drag: false,
         is_resizable: true,
@@ -87,8 +85,22 @@ fn check_refresh_rate_after_mode_change() {
         display_id: None,
         app_id: None,
         window_min_size: None,
+    }
+}
+
+// The monitor's refresh rate changes in its settings, or a laptop is docked.
+#[cfg(feature = "x11")]
+fn check_refresh_rate_after_mode_change() {
+    use gpui::{Empty, WindowKind};
+    use x11rb::{
+        connection::Connection as _,
+        protocol::randr::{ConnectionExt as _, ModeInfo, SetConfig},
     };
+
+    let mut event_loop = calloop::EventLoop::try_new().unwrap();
+    let client = x11_client(&event_loop);
     let handle = WindowHandle::<Empty>::new(1.into());
+    let params = small_window(WindowKind::Normal);
     let mut window = client.open_window(handle.into(), params).unwrap();
     window.map_window().unwrap();
     let RawWindowHandle::Xcb(raw) = window.window_handle().unwrap().as_raw() else {

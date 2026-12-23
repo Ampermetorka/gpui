@@ -47,7 +47,9 @@ use super::{
     XimHandler, button_or_scroll_from_event_detail, check_reply,
     clipboard::{self, Clipboard},
     get_reply, get_valuator_axis_index, handle_connection_error, modifiers_from_state,
-    pressed_button_from_mask, xcb_flush,
+    pressed_button_from_mask,
+    touch::Touches,
+    xcb_flush,
 };
 
 use crate::linux::{
@@ -206,10 +208,11 @@ struct XdndIncremental {
     bytes: Vec<u8>,
 }
 
-#[derive(Debug)]
-struct PointerDeviceState {
+#[derive(Debug, Default)]
+pub(crate) struct PointerDeviceState {
     horizontal: ScrollAxisState,
     vertical: ScrollAxisState,
+    pub(crate) is_touchscreen: bool,
 }
 
 #[derive(Debug, Default)]
@@ -284,8 +287,10 @@ pub(crate) struct X11ClientState {
     pub(crate) invisible_cursor_cache: Option<xproto::Cursor>,
     pub(crate) cursor_hidden_window: Option<xproto::Window>,
 
-    pointer_device_states: BTreeMap<xinput::DeviceId, PointerDeviceState>,
+    pub(crate) pointer_device_states: BTreeMap<xinput::DeviceId, PointerDeviceState>,
+    pub(super) touches: Touches,
 
+    pub(crate) supports_xinput_touches: bool,
     pub(crate) supports_xinput_gestures: bool,
 
     pub(crate) common: Rc<RefCell<LinuxCommon>>,
@@ -329,6 +334,7 @@ impl X11ClientStatePtr {
             state.cursor_hidden_window = None;
         }
         state.cursor_styles.remove(&x_window);
+        state.touches.forget_window(x_window);
 
         let cancel_drag = state
             .xdnd_state
@@ -467,12 +473,16 @@ impl X11Connection {
             xinput_version.major_version >= 2,
             "XInput version >= 2 required."
         );
-        let supports_xinput_gestures = xinput_version.major_version > 2
-            || (xinput_version.major_version == 2 && xinput_version.minor_version >= 4);
+        let supports_xinput = |minor_version| {
+            (xinput_version.major_version, xinput_version.minor_version) >= (2, minor_version)
+        };
+        let supports_xinput_touches = supports_xinput(2);
+        let supports_xinput_gestures = supports_xinput(4);
         log::info!(
-            "XInput version: {}.{}, gesture support: {}",
+            "XInput version: {}.{}, touch support: {}, gesture support: {}",
             xinput_version.major_version,
             xinput_version.minor_version,
+            supports_xinput_touches,
             supports_xinput_gestures,
         );
 
@@ -650,7 +660,9 @@ impl X11Connection {
                 invisible_cursor_cache: None,
 
                 pointer_device_states,
+                touches: Touches::default(),
 
+                supports_xinput_touches,
                 supports_xinput_gestures,
 
                 clipboard,
@@ -1177,7 +1189,7 @@ impl X11Client {
         Some(())
     }
 
-    fn handle_event(&self, event: Event) -> Option<()> {
+    pub(crate) fn handle_event(&self, event: Event) -> Option<()> {
         match event {
             Event::UnmapNotify(event) => {
                 let mut state = self.0.borrow_mut();
@@ -1536,22 +1548,13 @@ impl X11Client {
                 let button_or_scroll = button_or_scroll_from_event_detail(event.detail);
                 // The wheel presses buttons too, but scrolling leaves a composition in place.
                 if matches!(button_or_scroll, Some(ButtonOrScroll::Button(_))) {
-                    if state.composing && state.ximc.is_some() {
-                        drop(state);
-                        self.reset_ime();
-                        window.handle_ime(ImeInput::UnmarkText);
-                        state = self.0.borrow_mut();
-                    } else if let Some(text) = state.pre_edit_text.take() {
-                        if let Some(compose_state) = state.compose_state.as_mut() {
-                            compose_state.reset();
-                        }
-                        drop(state);
-                        window.handle_ime(ImeInput::CommitOnPointerPress(text));
-                        state = self.0.borrow_mut();
-                    }
+                    drop(state);
+                    self.end_composition(&window);
+                    state = self.0.borrow_mut();
                 }
                 match button_or_scroll {
                     Some(ButtonOrScroll::Button(button)) => {
+                        state.touches.are_last_press = false;
                         let window_id = window.state.borrow().handle.window_id();
                         let click_count =
                             state
@@ -1650,7 +1653,12 @@ impl X11Client {
                 state.modifiers = modifiers;
                 drop(state);
 
-                if event.valuator_mask[0] & 3 != 0 {
+                // The server moves the pointer to a finger too, which is no motion of a mouse.
+                let is_mouse_motion = event.valuator_mask[0] & 3 != 0
+                    && !event
+                        .flags
+                        .contains(xinput::PointerEventFlags::POINTER_EMULATED);
+                if is_mouse_motion {
                     window.handle_input(PlatformInput::MouseMove(gpui::MouseMoveEvent {
                         position,
                         pressed_button,
@@ -1670,6 +1678,15 @@ impl X11Client {
                         )));
                     }
                 }
+            }
+            Event::XinputTouchBegin(event) => {
+                self.handle_touch(&event, TouchPhase::Started)?;
+            }
+            Event::XinputTouchUpdate(event) => {
+                self.handle_touch(&event, TouchPhase::Moved)?;
+            }
+            Event::XinputTouchEnd(event) => {
+                self.handle_touch(&event, TouchPhase::Ended)?;
             }
             Event::XinputEnter(event) => {
                 let is_inside =
@@ -1777,6 +1794,22 @@ impl X11Client {
         };
 
         Some(())
+    }
+
+    /// Ends the composition before a press, which can move the caret.
+    pub(super) fn end_composition(&self, window: &X11WindowStatePtr) {
+        let mut state = self.0.borrow_mut();
+        if state.composing && state.ximc.is_some() {
+            drop(state);
+            self.reset_ime();
+            window.handle_ime(ImeInput::UnmarkText);
+        } else if let Some(text) = state.pre_edit_text.take() {
+            if let Some(compose_state) = state.compose_state.as_mut() {
+                compose_state.reset();
+            }
+            drop(state);
+            window.handle_ime(ImeInput::CommitOnPointerPress(text));
+        }
     }
 
     fn handle_pointer_leave(
@@ -2019,6 +2052,7 @@ impl X11Client {
         let scale_factor = state.scale_factor;
         let appearance = state.common.borrow().appearance;
         let compositor_gpu = state.compositor_gpu;
+        let supports_xinput_touches = state.supports_xinput_touches;
         let supports_xinput_gestures = state.supports_xinput_gestures;
         let is_bgr = state
             .resource_database
@@ -2040,6 +2074,7 @@ impl X11Client {
             scale_factor,
             appearance,
             parent_window,
+            supports_xinput_touches,
             supports_xinput_gestures,
             is_bgr,
         )?;
@@ -2813,7 +2848,11 @@ fn pinch_end_phase(flags: xinput::GesturePinchEventFlags) -> gpui::TouchPhase {
     }
 }
 
-fn xinput_event_position(x: xinput::Fp1616, y: xinput::Fp1616, scale_factor: f32) -> Point<Pixels> {
+pub(super) fn xinput_event_position(
+    x: xinput::Fp1616,
+    y: xinput::Fp1616,
+    scale_factor: f32,
+) -> Point<Pixels> {
     const FP1616_DIVISOR: f32 = (1_u32 << 16) as f32;
     point(
         px(x as f32 / FP1616_DIVISOR / scale_factor),
@@ -3034,7 +3073,12 @@ fn current_pointer_device_states(
                     .iter()
                     .find(|data| data.scroll_type == xinput::ScrollType::VERTICAL)
                     .map(|data| scroll_data_to_axis_state(data, old_vertical));
-                if horizontal.is_none() && vertical.is_none() {
+                let is_touchscreen = info
+                    .classes
+                    .iter()
+                    .filter_map(|class| class.data.as_touch())
+                    .any(|touch| touch.mode == xinput::TouchMode::DIRECT);
+                if horizontal.is_none() && vertical.is_none() && !is_touchscreen {
                     None
                 } else {
                     Some((
@@ -3042,6 +3086,7 @@ fn current_pointer_device_states(
                         PointerDeviceState {
                             horizontal: horizontal.unwrap_or_else(Default::default),
                             vertical: vertical.unwrap_or_else(Default::default),
+                            is_touchscreen,
                         },
                     ))
                 }
@@ -3564,6 +3609,7 @@ mod tests {
             let mut pointer = PointerDeviceState {
                 horizontal: ScrollAxisState::default(),
                 vertical: scroll_data_to_axis_state(&scroll_class, None),
+                is_touchscreen: false,
             };
             let mut scroll_to = |step: f64| {
                 let event = xinput::MotionEvent {
@@ -3598,6 +3644,7 @@ mod tests {
             PointerDeviceState {
                 horizontal: ScrollAxisState::default(),
                 vertical: scroll_data_to_axis_state(&scroll_class, None),
+                is_touchscreen: false,
             },
         )]);
         let scroll_to = |devices: &mut BTreeMap<_, PointerDeviceState>, value| {

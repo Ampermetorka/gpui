@@ -6,9 +6,9 @@ use gpui::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DisplayId, ForegroundExecutor, GpuSpecs,
     Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
     PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge,
-    ScaledPixels, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowKind, WindowParams, WindowVisibility, popup::PopupNotSupportedError,
-    px,
+    ScaledPixels, Scene, Size, Tiling, TouchPhase, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
+    popup::PopupNotSupportedError, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig};
 
@@ -595,6 +595,7 @@ impl X11WindowState {
         scale_factor: f32,
         appearance: WindowAppearance,
         parent_window: Option<X11WindowStatePtr>,
+        supports_xinput_touches: bool,
         supports_xinput_gestures: bool,
         is_bgr: bool,
     ) -> anyhow::Result<Self> {
@@ -862,6 +863,12 @@ impl X11WindowState {
                 | xinput::XIEventMask::BUTTON_RELEASE
                 | xinput::XIEventMask::ENTER
                 | xinput::XIEventMask::LEAVE;
+            if supports_xinput_touches {
+                // The server stops pressing the pointer's button for these.
+                xi_event_mask |= xinput::XIEventMask::TOUCH_BEGIN
+                    | xinput::XIEventMask::TOUCH_UPDATE
+                    | xinput::XIEventMask::TOUCH_END;
+            }
             if supports_xinput_gestures {
                 // x11rb 0.13 doesn't define XIEventMask constants for gesture
                 // events, so we construct them from the event opcodes (each
@@ -1089,6 +1096,7 @@ impl X11Window {
         scale_factor: f32,
         appearance: WindowAppearance,
         parent_window: Option<X11WindowStatePtr>,
+        supports_xinput_touches: bool,
         supports_xinput_gestures: bool,
         is_bgr: bool,
     ) -> anyhow::Result<Self> {
@@ -1109,6 +1117,7 @@ impl X11Window {
                 scale_factor,
                 appearance,
                 parent_window,
+                supports_xinput_touches,
                 supports_xinput_gestures,
                 is_bgr,
             )?)),
@@ -1173,6 +1182,11 @@ impl X11Window {
 
     fn send_moveresize(&self, flag: u32) -> anyhow::Result<()> {
         let state = self.0.state.borrow();
+        if let Some(client) = state.client.get_client()
+            && !client.hand_over_pointer(self.0.x_window)
+        {
+            return Ok(());
+        }
 
         check_reply(
             || "X11 UngrabPointer before move/resize of window failed.",
@@ -1363,7 +1377,13 @@ impl X11WindowStatePtr {
 
     pub(crate) fn handle_input(&self, input: PlatformInput) {
         // The pointer can still leave a blocked window, which has to end its hover.
-        if self.is_blocked() && !matches!(input, PlatformInput::MouseExited(_)) {
+        // So can a finger, which GPUI would wait for otherwise.
+        let ends_input = match &input {
+            PlatformInput::MouseExited(_) => true,
+            PlatformInput::Touch(touch) => touch.phase == TouchPhase::Cancelled,
+            _ => false,
+        };
+        if self.is_blocked() && !ends_input {
             return;
         }
         let callback = self.callbacks.borrow_mut().input.take();
