@@ -494,7 +494,7 @@ impl WgpuContext {
         let required_limits = required_limits(base_limits, &adapter.limits());
 
         let (device, queue) = adapter
-            .request_device(&with_small_memory_blocks(wgpu::DeviceDescriptor {
+            .request_device(&wgpu::DeviceDescriptor {
                 label: Some("gpui_device"),
                 required_features,
                 required_limits,
@@ -502,7 +502,7 @@ impl WgpuContext {
                 trace: wgpu::Trace::Off,
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 default_queue: wgpu::QueueDescriptor::default(),
-            }))
+            })
             .await
             .map_err(|e| anyhow::anyhow!("Failed to create wgpu device: {e}"))?;
 
@@ -514,9 +514,14 @@ impl WgpuContext {
         ))
     }
 
+    /// The sizes of the blocks of memory that wgpu puts textures into.
+    ///
+    /// A block is freed when its last texture goes, so one small texture that outlives a gallery
+    /// keeps all of its block. Blocks under 16 MiB would leave less behind, but atlas pages and
+    /// large pictures would then need a new block from the driver much more often.
     pub(crate) fn device_memory_hints() -> wgpu::MemoryHints {
         wgpu::MemoryHints::Manual {
-            suballocated_device_memory_block_size: (4 * 1024 * 1024)..(64 * 1024 * 1024),
+            suballocated_device_memory_block_size: (4 * 1024 * 1024)..(16 * 1024 * 1024),
         }
     }
 
@@ -949,20 +954,6 @@ fn gl_supports_instance_buffers(flags: wgpu::DownlevelFlags) -> bool {
     )
 }
 
-/// Limits the blocks of memory that wgpu puts textures into, which otherwise double up to 64 MiB.
-///
-/// A block is freed when its last texture goes, so one small texture that outlives a gallery keeps
-/// all of its block. Blocks under 16 MiB would leave less behind, but atlas pages and large pictures
-/// would then need a new block from the driver much more often.
-fn with_small_memory_blocks(descriptor: wgpu::DeviceDescriptor<'_>) -> wgpu::DeviceDescriptor<'_> {
-    wgpu::DeviceDescriptor {
-        memory_hints: wgpu::MemoryHints::Manual {
-            suballocated_device_memory_block_size: (4 * 1024 * 1024)..(16 * 1024 * 1024),
-        },
-        ..descriptor
-    }
-}
-
 #[cfg(not(target_family = "wasm"))]
 fn parse_pci_id(id: &str) -> anyhow::Result<u32> {
     let mut id = id.trim();
@@ -1390,7 +1381,7 @@ mod tests {
         assert_eq!(
             super::WgpuContext::device_memory_hints(),
             wgpu::MemoryHints::Manual {
-                suballocated_device_memory_block_size: (4 * 1024 * 1024)..(64 * 1024 * 1024),
+                suballocated_device_memory_block_size: (4 * 1024 * 1024)..(16 * 1024 * 1024),
             }
         );
         #[cfg(not(target_family = "wasm"))]

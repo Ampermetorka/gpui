@@ -244,7 +244,7 @@ impl WaylandSurfaceState {
                 return Err(anyhow::anyhow!("popup parent window not found"));
             };
 
-            let size = params.window_bounds.get_bounds().size;
+            let size = whole_surface_size(params.window_bounds.get_bounds().size);
             let positioner =
                 build_popup_positioner(globals, options, size, parent.window_geometry());
 

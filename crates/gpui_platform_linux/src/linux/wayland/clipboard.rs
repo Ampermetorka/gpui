@@ -369,8 +369,7 @@ impl Clipboard {
             && let Some(text) = contents.text()
         {
             self.send_bytes(fd, text.into_bytes());
-        } else if let Some((_, files)) = self
-            .files()
+        } else if let Some((_, files)) = crate::linux::platform::clipboard_files(contents)
             .into_iter()
             .flatten()
             .find(|&(files_type, _)| files_type == mime_type)
@@ -765,21 +764,25 @@ mod tests {
         let offer = WlDataOffer::inert(connection.backend().downgrade());
         let mut event_loop = calloop::EventLoop::try_new().expect("event loop");
         let mut clipboard = Clipboard::new(connection, event_loop.handle());
-        clipboard.set(ClipboardItem::new_string("one".into()));
+        let files = |path: &str| {
+            let paths = gpui::ExternalPaths([path.into()].into_iter().collect());
+            ClipboardItem::from(gpui::ClipboardEntry::ExternalPaths(paths))
+        };
+        clipboard.set(files("/one"));
         clipboard.bind_source(first_source.clone(), &queue.handle());
         let mut accepted = DataOffer::new(offer);
         accepted.add_mime_type(clipboard.source_mime(&first_source));
         clipboard.set_offer(Some(accepted.clone()));
         clipboard.set_offer(None);
-        let second_item = ClipboardItem::new_string("two".into());
+        let second_item = files("/two");
         clipboard.set(second_item.clone());
         clipboard.bind_source(second_source.clone(), &queue.handle());
         clipboard.retire_source(&first_source);
 
-        let mut receive = |id| {
+        let mut receive = |id, mime_type: &str| {
             let (writer, mut reader) = UnixStream::pair().expect("paste pipe");
             reader.set_nonblocking(true).expect("nonblocking reads");
-            clipboard.send(id, "UTF8_STRING".into(), writer.into());
+            clipboard.send(id, mime_type.into(), writer.into());
             event_loop
                 .dispatch(std::time::Duration::ZERO, &mut ())
                 .expect("write");
@@ -787,8 +790,11 @@ mod tests {
             std::io::Read::read_to_string(&mut reader, &mut text).expect("text");
             text
         };
-        assert_eq!(receive(&first_source), "one");
-        assert_eq!(receive(&second_source), "two");
+        for (source, path) in [(&first_source, "/one"), (&second_source, "/two")] {
+            assert_eq!(receive(source, "UTF8_STRING"), path);
+            let uri_list = format!("file://{path}\r\n");
+            assert_eq!(receive(source, "text/uri-list"), uri_list);
+        }
         clipboard.cancel_source(&first_source);
         assert_eq!(clipboard.source_contents(&first_source), None);
         accepted.add_mime_type("text/plain".into());

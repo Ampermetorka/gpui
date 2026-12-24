@@ -40,6 +40,8 @@ impl XimHandler {
     /// Switches to a new input context and returns the one the server can destroy.
     fn replace_input_context(&mut self, input_context_id: u16) -> Option<u16> {
         self.clear_preedit();
+        // The server can give the ID of a destroyed context to the new one.
+        self.focused_ic = None;
         let had_context = std::mem::replace(&mut self.connected, true);
         let previous = std::mem::replace(&mut self.ic_id, input_context_id);
         had_context.then_some(previous)

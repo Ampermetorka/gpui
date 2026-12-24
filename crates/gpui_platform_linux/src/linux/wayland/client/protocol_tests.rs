@@ -3,8 +3,8 @@ use super::WaylandConnection;
 use crate::linux::{LinuxCommon, wayland::clipboard::TEXT_MIME_TYPES};
 use gpui::{
     Bounds, ClipboardEntry, ClipboardItem, Empty, ExternalDragPayload, ExternalPaths,
-    FileDragPaths, GraphicalEnvironment, PlatformWindow, Point, WindowBounds, WindowHandle,
-    WindowKind, WindowParams, point, popup::PopupOptions, px, size,
+    FileDragPaths, GraphicalEnvironment, Pixels, PlatformWindow, Point, Size, WindowBounds,
+    WindowHandle, WindowKind, WindowParams, point, popup::PopupOptions, px, size,
 };
 use std::{
     any::Any,
@@ -95,11 +95,17 @@ impl Session {
     }
 
     fn open_window(&self, id: u64, kind: WindowKind) -> Box<dyn PlatformWindow> {
+        self.open_window_of_size(id, kind, size(px(800.), px(600.)))
+    }
+
+    fn open_window_of_size(
+        &self,
+        id: u64,
+        kind: WindowKind,
+        window_size: Size<Pixels>,
+    ) -> Box<dyn PlatformWindow> {
         let params = WindowParams {
-            window_bounds: WindowBounds::Windowed(Bounds::new(
-                Point::default(),
-                size(px(800.), px(600.)),
-            )),
+            window_bounds: WindowBounds::Windowed(Bounds::new(Point::default(), window_size)),
             titlebar: None,
             kind,
             is_movable: true,
@@ -375,7 +381,8 @@ fn a_popup_opens_at_the_size_that_its_first_draw_asks_for() {
     ] {
         let mut session = Session::connect(&[]);
         let _parent = session.open_window(1, WindowKind::Normal);
-        let mut popup = session.open_window(
+        // Surfaces have whole sizes, so the fraction isn't a change either.
+        let mut popup = session.open_window_of_size(
             2,
             WindowKind::AnchoredPopup(PopupOptions {
                 parent: WindowHandle::<Empty>::new(1.into()).into(),
@@ -386,6 +393,7 @@ fn a_popup_opens_at_the_size_that_its_first_draw_asks_for() {
                 offset: Default::default(),
                 grab: false,
             }),
+            size(px(800.4), px(600.)),
         );
         popup.set_client_inset(px(inset));
         if let Some((width, height)) = resize {

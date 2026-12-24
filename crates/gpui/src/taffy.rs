@@ -846,6 +846,9 @@ impl TaffyLayoutEngine {
         available_width: f32,
         scale_factor: f32,
     ) {
+        if self.taffy.parent(id.0).is_some() {
+            return;
+        }
         let style = self.taffy.style(id.0).expect(EXPECT_MESSAGE);
         // Taffy does resolve the margins of absolute roots.
         if !style.margin.left.is_auto() || style.position == taffy::style::Position::Absolute {
@@ -2118,10 +2121,15 @@ mod tests {
         let cx = cx.add_empty_window();
         let viewport = size(px(200.), px(200.));
         cx.draw(point(px(0.), px(0.)), viewport, |window, cx| {
-            for attach_first in [false, true] {
+            for (attach_first, has_auto_margin) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
                 let mut style = Style::default();
                 style.size.width = relative(1.).into();
                 style.size.height = px(20.).into();
+                if has_auto_margin {
+                    style.margin.left = Length::Auto;
+                }
                 let leaf = window.request_layout(style.clone(), [], cx);
                 let subtree = window.request_layout(style, [leaf], cx);
                 let attach = |window: &mut Window, cx: &mut App| {
@@ -2139,7 +2147,7 @@ mod tests {
                 assert_eq!(
                     window.layout_bounds(leaf),
                     Bounds::new(point(px(10.), px(10.)), size(px(100.), px(20.))),
-                    "attach_first = {attach_first}"
+                    "attach_first = {attach_first}, has_auto_margin = {has_auto_margin}"
                 );
             }
             div()
