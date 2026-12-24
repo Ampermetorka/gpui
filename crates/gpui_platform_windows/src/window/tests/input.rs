@@ -1,12 +1,16 @@
 use super::{
     super::WindowsDragDropHandler, drop_files_global, inspect_window_on, with_custom_title_bar,
 };
-use crate::{WindowsPlatform, system_settings::WheelScrollAmount, window::WindowsWindowInner};
+use crate::{
+    WindowsPlatform,
+    system_settings::WheelScrollAmount,
+    window::{WindowsWindow, WindowsWindowInner},
+};
 use futures::{FutureExt, StreamExt, channel::mpsc};
 use gpui::{
     App, Bounds, DispatchEventResult, FileDragPaths, FileDropEvent, InputHandler, MouseButton,
-    Pixels, PlatformInput, PlatformInputHandler, Point, ScrollDelta, ScrollSource, UTF16Selection,
-    Window, WindowBounds, point, px,
+    Pixels, PlatformInput, PlatformInputHandler, PlatformWindow as _, Point, ScrollDelta,
+    ScrollSource, UTF16Selection, Window, WindowBounds, point, px,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -1317,6 +1321,53 @@ fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
         },
     )?;
     assert_eq!(text.as_deref(), Some("é"));
+    Ok(())
+}
+
+#[test]
+fn character_after_focus_change_during_input() -> anyhow::Result<()> {
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let received = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            // The real window closes when it is dropped, not this second handle to it.
+            let mut window = ManuallyDrop::new(WindowsWindow {
+                inner: inner.clone(),
+            });
+            let mut received = Vec::new();
+            for blur in [false, true] {
+                let (first, mut old) = mpsc::unbounded();
+                let (second, mut new) = mpsc::unbounded();
+                let field = |send| PlatformInputHandler::new(cx.clone(), Box::new(Commit(send)));
+                window.set_input_handler(field(first));
+                inner.with_input_handler(|handler| {
+                    handler.replace_text_in_range(None, "a");
+                    if blur {
+                        window.text_input_state_changed(gpui::TextInputStateChange::FocusLost);
+                    } else {
+                        window.set_input_handler(field(second));
+                    }
+                });
+                inner.handle_msg(hwnd, WM_CHAR, WPARAM('b' as usize), LPARAM(1));
+                received.push((
+                    old.try_recv().ok(),
+                    old.try_recv().ok(),
+                    new.try_recv().ok(),
+                ));
+            }
+            received
+        },
+    )?;
+    assert_eq!(
+        received,
+        [
+            (Some("a".to_owned()), None, Some("b".to_owned())),
+            (Some("a".to_owned()), None, None),
+        ]
+    );
     Ok(())
 }
 

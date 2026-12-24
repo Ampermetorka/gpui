@@ -1236,6 +1236,7 @@ impl Platform for LinuxPlatform {
         self.connection
             .borrow()
             .read_clipboard(kind, &self.clipboard_image_preferences.borrow())
+            .map(normalize_clipboard_text)
     }
 
     fn add_recent_document(&self, _path: &Path) {}
@@ -1683,6 +1684,18 @@ fn quoted_value_eq_ignore_ascii_case(raw_value: &str, expected: &str) -> bool {
         }
     }
     !escaped && expected_bytes.next().is_none()
+}
+
+/// Removes the byte order mark that some applications put before plain text. Metadata refers to the
+/// text as it is, so text with metadata keeps it.
+fn normalize_clipboard_text(mut item: ClipboardItem) -> ClipboardItem {
+    if let [gpui::ClipboardEntry::String(text)] = item.entries.as_mut_slice()
+        && text.metadata.is_none()
+        && text.text.starts_with('\u{feff}')
+    {
+        text.text.remove(0);
+    }
+    item
 }
 
 #[cfg(any(feature = "x11", feature = "wayland"))]
@@ -3458,6 +3471,24 @@ mod tests {
             let bytes = read_fd_with_timeout(pipe.read, PIPE_READ_TIMEOUT).unwrap();
             writer.join().unwrap();
             assert_eq!(bytes, payload);
+        }
+    }
+
+    #[test]
+    fn clipboard_text_strips_only_the_initial_byte_order_mark() {
+        for (received, expected) in [
+            ("\u{feff}https://t.me/telegram", "https://t.me/telegram"),
+            ("\u{feff}\u{feff}ёж", "\u{feff}ёж"),
+            ("a\u{feff}b", "a\u{feff}b"),
+            ("", ""),
+        ] {
+            let plain = ClipboardItem::new_string(received.into());
+            assert_eq!(
+                normalize_clipboard_text(plain),
+                ClipboardItem::new_string(expected.into())
+            );
+            let tagged = ClipboardItem::new_string_with_json_metadata(received.into(), vec![3]);
+            assert_eq!(normalize_clipboard_text(tagged.clone()), tagged);
         }
     }
 }
