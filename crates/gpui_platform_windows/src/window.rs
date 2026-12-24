@@ -3056,6 +3056,7 @@ pub(crate) mod tests {
                 };
                 let options = WindowOptions {
                     show: false,
+                    inactive_frame_interval: None,
                     ..Default::default()
                 };
                 let handle = cx.open_window(options, |_, cx| cx.new(|_| glass)).await?;
