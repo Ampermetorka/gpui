@@ -34,6 +34,20 @@ pub struct EffectShader {
     pub half_source: Option<&'static str>,
 }
 
+/// The functions of an [`EffectShader`] that a step runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EffectEntryPoints {
+    /// The functions of an [`EffectStep::Draw`].
+    Draw {
+        /// The vertex entry point.
+        vertex: &'static str,
+        /// The fragment entry point.
+        fragment: &'static str,
+    },
+    /// The function of an [`EffectStep::Compute`].
+    Compute(&'static str),
+}
+
 /// The format of an [`EffectTexture`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EffectFormat {

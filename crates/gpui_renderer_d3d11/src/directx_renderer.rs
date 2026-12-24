@@ -1,3 +1,6 @@
+mod effect;
+mod effect_shaders;
+
 use std::{
     ops::Range,
     rc::Rc,
@@ -10,11 +13,11 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, CornerCurve, Corners, Damage, DamageRegion, DevicePixels, Edges, FrameDamage,
-    FrameTarget, GpuSpecs, Hsla, MAX_DAMAGE_REGIONS, MonochromeSprite, PaintSurface, PaintedFrame,
-    PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch,
-    Quad, Rgba, Scene, Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance,
-    quad_depth, quad_depth_scale,
+    AtlasTextureId, CornerCurve, Corners, Damage, DamageRegion, DevicePixels, Edges,
+    EffectEntryPoints, EffectShader, FrameDamage, FrameTarget, GpuSpecs, Hsla, MAX_DAMAGE_REGIONS,
+    MonochromeSprite, PaintSurface, PaintedFrame, PaintedPath, PathCurve, PathPaint, PathTile,
+    PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Rgba, Scene, Shadow, Size,
+    SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -139,6 +142,11 @@ pub struct D3D11Renderer {
     skip_draws: bool,
 
     damage: FrameDamage,
+
+    effects: effect::Effects,
+
+    /// Whether the last frame was held back, because effects that its scene relies on can't be drawn yet.
+    holds_frame: bool,
 
     /// What the swap chain last presented, unless the next frame has to be presented anyway.
     presented: Option<(WindowBackgroundAppearance, PaintedFrame)>,
@@ -427,9 +435,13 @@ impl D3D11Renderer {
             .context("Creating DirectX render pipelines")?;
         let direct_composition = create_direct_composition(&devices, &resources, target)?;
 
+        let waits_for_shaders = !matches!(target, RenderTargetKind::Window { .. });
+
         Ok(Self {
             target,
             atlas,
+            effects: effect::Effects::new(&devices.device, waits_for_shaders),
+            holds_frame: false,
             devices: Some(devices),
             resources: Some(resources),
             globals,
@@ -492,7 +504,7 @@ impl D3D11Renderer {
         let raw = WindowBackgroundAppearance::Opaque;
         self.pre_draw(&[0.0; 4], scale, None)?;
         self.upload_scene_buffers(scene)?;
-        self.draw_opaque_quads(&scene.quads, true)?;
+        self.draw_opaque_quads(&scene.quads, 0..scene.quads.len(), true)?;
         let opaque = self.read_render_target(raw)?;
         self.pre_draw(&[0.0; 4], scale, None)?;
         self.draw_quads(0, count)?;
@@ -510,11 +522,11 @@ impl D3D11Renderer {
         let raw = WindowBackgroundAppearance::Opaque;
         self.pre_draw(&[0.0; 4], scale, None)?;
         self.upload_scene_buffers(scene)?;
-        self.clear_opaque_quads(&scene.quads, scale, None)?;
+        self.clear_opaque_quads(&scene.quads, 0..count, scale, None)?;
         self.draw_quads(0, count)?;
         let cleared = self.read_render_target(raw)?;
         self.pre_draw(&[0.0; 4], scale, None)?;
-        self.draw_opaque_quads(&scene.quads, true)?;
+        self.draw_opaque_quads(&scene.quads, 0..scene.quads.len(), true)?;
         self.draw_quads(0, count)?;
         Ok((cleared, self.read_render_target(raw)?))
     }
@@ -617,12 +629,23 @@ impl D3D11Renderer {
                 device_context.ClearRenderTargetView(render_target_view, clear_color);
                 device_context.ClearDepthStencilView(depth_view, D3D11_CLEAR_DEPTH.0, 0.0, 0);
             }
+        }
+        self.bind_frame(&scissor)
+    }
+
+    /// Binds the render target and everything else that the passes of a frame share.
+    fn bind_frame(&self, scissor: &RECT) -> Result<()> {
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let device_context = &devices.device_context;
+        // SAFETY: everything belongs to this device and outlives the calls.
+        unsafe {
             device_context.OMSetRenderTargets(
                 Some(slice::from_ref(&resources.render_target_view)),
                 resources.depth_stencil_view.as_ref(),
             );
             device_context.RSSetState(&self.globals.rasterizer);
-            device_context.RSSetScissorRects(Some(slice::from_ref(&scissor)));
+            device_context.RSSetScissorRects(Some(slice::from_ref(scissor)));
             device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
             device_context
                 .VSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
@@ -699,6 +722,7 @@ impl D3D11Renderer {
                 .log_err();
         }
 
+        self.effects.release();
         self.resources.take();
         self.direct_composition.take();
         self.devices.take();
@@ -734,6 +758,7 @@ impl D3D11Renderer {
                 resources.depth_stencil_view.as_ref(),
             );
         }
+        self.effects.recreate(&devices.device);
         self.devices = Some(devices);
         self.resources = Some(resources);
         self.globals = globals;
@@ -751,6 +776,7 @@ impl D3D11Renderer {
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
+        self.holds_frame = false;
         if self.skip_draws {
             // skip drawing this frame, we just recovered from a device lost event
             // and so likely do not have the textures anymore that are required for drawing
@@ -762,12 +788,37 @@ impl D3D11Renderer {
             .map(|(_, painted)| painted)
             .unwrap_or_default();
         self.render(scene, clear_color(background_appearance))?;
+        if self.holds_frame {
+            return Ok(());
+        }
         // The frame shows the tiles as they are now. Without a GPU, `render` already took these.
         self.atlas.take_changes();
-        if self.present()? && painted.record(scene) {
+        if self.present()? && !self.effects.incomplete() && painted.record(scene) {
             self.presented = Some((background_appearance, painted));
         }
         Ok(())
+    }
+
+    /// Whether the last scene wasn't presented, because it relies on backdrop effects whose shaders aren't ready. The
+    /// app has to draw another one, for which [`Self::supports_backdrop_effects`] is false.
+    pub fn holds_frame(&self) -> bool {
+        self.holds_frame
+    }
+
+    /// Whether the next scene's backdrop effects will be drawn. This can change with every frame: it is false while
+    /// the first shaders are being compiled, and if they can't be.
+    pub fn supports_backdrop_effects(&self) -> bool {
+        self.effects.supported()
+    }
+
+    /// Compiles a shader on another thread before an effect needs it.
+    pub fn prepare_effect_shader(&self, shader: EffectShader, entry_points: EffectEntryPoints) {
+        self.effects.prepare_shader(&shader, entry_points);
+    }
+
+    /// Calls `callback` on another thread when shaders are ready that a frame lacked. The app has to draw again then.
+    pub fn on_effects_ready(&mut self, callback: Arc<dyn Fn() + Send + Sync>) {
+        self.effects.on_ready(callback);
     }
 
     /// Whether the window already shows `scene`, so that presenting it would change nothing.
@@ -832,7 +883,8 @@ impl D3D11Renderer {
             return Ok(());
         }
         let result = self.render_region(scene, clear_color, Some(&damage));
-        if result.is_err() {
+        if result.is_err() || self.holds_frame || self.effects.incomplete() {
+            // The target doesn't show the scene that the next one is compared with.
             self.damage.reset();
         }
         result
@@ -846,6 +898,60 @@ impl D3D11Renderer {
         clear_color: [f32; 4],
         damage: Option<&Damage>,
     ) -> Result<()> {
+        let whole_target = DamageRegion {
+            left: 0,
+            top: 0,
+            right: self.width as i32,
+            bottom: self.height as i32,
+        };
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let (device, context) = (devices.device.clone(), devices.device_context.clone());
+        // Clearing part of a target takes Direct3D 11.1.
+        let damage = damage.filter(|_| devices.device_context1.is_some());
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let render_target = resources
+            .render_target
+            .clone()
+            .context("render target missing")?;
+        let render_target_view = resources.render_target_view.clone();
+        let size = [self.width, self.height];
+        let frame = effect::Frame {
+            texture: &render_target,
+            view: &render_target_view,
+            size,
+            region: damage.map_or(whole_target, |damage| {
+                effect::cover_reads(scene, damage.bounds, size)
+            }),
+        };
+        let (runs_effect, wants_another_scene) =
+            self.effects.begin_frame(&device, scene, &frame)?;
+        self.holds_frame = wants_another_scene;
+        if wants_another_scene {
+            return Ok(());
+        }
+        let runs_effect = |index: usize| runs_effect.get(index).is_some_and(|runs| *runs);
+        let mut covered = Damage::default();
+        let damage = damage.map(|damage| {
+            if damage.bounds == frame.region && !(0..scene.customs.len()).any(runs_effect) {
+                return damage;
+            }
+            covered.bounds = frame.region;
+            &covered
+        });
+        // Only the opaque quads below an effect are drawn before it, so that it doesn't see one that belongs above.
+        // These are the ends of those ranges.
+        let mut effect_quads = scene
+            .customs
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| runs_effect(*index))
+            .map(|(_, custom)| {
+                scene
+                    .quads
+                    .partition_point(|quad| quad.order <= custom.order)
+            });
+        let mut painted = effect_quads.next().unwrap_or(scene.quads.len());
+
         let depth_scale = quad_depth_scale(scene.quads.len());
         self.use_depth_format(scene_depth_format(depth_scale))?;
         self.pre_draw(&clear_color, depth_scale, damage)?;
@@ -864,11 +970,7 @@ impl D3D11Renderer {
                     HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
                 )
             });
-            if self.supports_sparse_damage() {
-                self.clear_opaque_quads(&scene.quads, depth_scale, damage)?;
-            } else {
-                self.draw_opaque_quads(&scene.quads, true)?;
-            }
+            self.paint_opaque_quads(&scene.quads, 0..painted, depth_scale, damage)?;
         }
 
         let mut quad_cursor: u32 = 0;
@@ -911,8 +1013,34 @@ impl D3D11Renderer {
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
-                // Custom passes have no D3D11 renderer yet.
-                PrimitiveBatch::Customs(_) => Ok(()),
+                // Custom passes other than effects have no D3D11 renderer yet.
+                PrimitiveBatch::Customs(range) => {
+                    let mut frame_is_bound = true;
+                    for index in range.filter(|index| runs_effect(*index)) {
+                        if let Some(placed) = scene.customs[index].effect() {
+                            self.effects.run(&device, &context, &frame, placed);
+                            frame_is_bound = false;
+                        }
+                        let start = painted;
+                        painted = effect_quads.next().unwrap_or(scene.quads.len());
+                        if start < painted {
+                            self.bind_frame(&rect(frame.region))?;
+                            self.bind_paths(scene)?;
+                            frame_is_bound = true;
+                            self.paint_opaque_quads(
+                                &scene.quads,
+                                start..painted,
+                                depth_scale,
+                                damage,
+                            )?;
+                        }
+                    }
+                    if !frame_is_bound {
+                        self.bind_frame(&rect(frame.region))?;
+                        self.bind_paths(scene)?;
+                    }
+                    Ok(())
+                }
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
@@ -954,7 +1082,11 @@ impl D3D11Renderer {
             !self.skip_draws,
             "render_to_image unavailable while recovering from a lost device"
         );
-        self.render(scene, clear_color(background_appearance))?;
+        // An image is taken once, so it can't lack what comes a moment later.
+        let waited = std::mem::replace(&mut self.effects.waits_for_shaders, true);
+        let result = self.render(scene, clear_color(background_appearance));
+        self.effects.waits_for_shaders = waited;
+        result?;
         // Without a present, the next frame draws into this buffer again.
         self.damage.reset();
         self.presented = None;
@@ -1041,11 +1173,27 @@ impl D3D11Renderer {
         Ok(())
     }
 
+    /// Draws the opaque ones of `quads[range]` ahead of everything else in the range.
+    fn paint_opaque_quads(
+        &self,
+        quads: &[Quad],
+        range: Range<usize>,
+        depth_scale: f32,
+        damage: Option<&Damage>,
+    ) -> Result<()> {
+        if self.supports_sparse_damage() {
+            self.clear_opaque_quads(quads, range, depth_scale, damage)
+        } else {
+            self.draw_opaque_quads(quads, range, true)
+        }
+    }
+
     /// Has the same result as [`draw_opaque_quads`](Self::draw_opaque_quads), but clears the
     /// color and depth of solid quads instead of drawing them, which is much cheaper on WARP.
     fn clear_opaque_quads(
         &self,
         quads: &[Quad],
+        range: Range<usize>,
         depth_scale: f32,
         damage: Option<&Damage>,
     ) -> Result<()> {
@@ -1077,7 +1225,7 @@ impl D3D11Renderer {
         };
 
         let mut draw_solid = false;
-        for (quad_id, quad) in quads.iter().enumerate() {
+        for (quad_id, quad) in range.clone().zip(&quads[range.clone()]) {
             let (region, color) = match solid_fill(quad) {
                 SolidFill::None => continue,
                 SolidFill::Uncertain => {
@@ -1113,10 +1261,15 @@ impl D3D11Renderer {
             }
         }
         // The depth test skips the pixels that were cleared.
-        self.draw_opaque_quads(quads, draw_solid)
+        self.draw_opaque_quads(quads, range, draw_solid)
     }
 
-    fn draw_opaque_quads(&self, quads: &[Quad], draw_solid: bool) -> Result<()> {
+    fn draw_opaque_quads(
+        &self,
+        quads: &[Quad],
+        range: Range<usize>,
+        draw_solid: bool,
+    ) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.opaque_quad_pipeline.draw(
             &devices.device_context,
@@ -1126,6 +1279,7 @@ impl D3D11Renderer {
                 .as_ref()
                 .context("batch params buffer missing")?,
             quads,
+            range,
             draw_solid,
         )
     }
@@ -1284,6 +1438,11 @@ impl D3D11Renderer {
             }
         }
 
+        self.bind_paths(scene)
+    }
+
+    fn bind_paths(&self, scene: &Scene) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
         if !scene.paths.is_empty() {
             let buffers = [
                 self.pipelines.path_curves.view.clone(),
@@ -1983,7 +2142,7 @@ impl OpaqueQuadPipeline {
         })
     }
 
-    /// Draws every quad, last first. The vertex shader keeps only opaque
+    /// Draws every quad of `quads[range]`, last first. The vertex shader keeps only opaque
     /// interiors, leaving borders and rounded corners to the quad pass.
     fn draw(
         &self,
@@ -1991,8 +2150,11 @@ impl OpaqueQuadPipeline {
         quad_pipeline: &PipelineState<Quad>,
         batch_params_buffer: &ID3D11Buffer,
         quads: &[Quad],
+        range: Range<usize>,
         draw_solid: bool,
     ) -> Result<()> {
+        let first_quad = range.start as u32;
+        let quads = &quads[range];
         let draw_gradients = quads
             .iter()
             .any(|quad| quad.background.as_solid().is_none());
@@ -2000,10 +2162,14 @@ impl OpaqueQuadPipeline {
             return Ok(());
         }
         let quad_count = quads.len() as u32;
-        quad_pipeline.ensure_range(0, quad_count)?;
+        quad_pipeline.ensure_range(first_quad, quad_count)?;
         // Drawing front to back lets the depth test skip pixels that a later
         // quad already covers.
-        update_batch_start(device_context, batch_params_buffer, quad_count - 1)?;
+        update_batch_start(
+            device_context,
+            batch_params_buffer,
+            first_quad + quad_count - 1,
+        )?;
         set_pipeline_state(
             device_context,
             slice::from_ref(&quad_pipeline.instances.view),
@@ -2566,7 +2732,7 @@ mod tests {
 
     const TEST_CLEAR_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
-    fn test_renderer(width: i32, height: i32) -> Result<D3D11Renderer> {
+    pub(super) fn test_renderer(width: i32, height: i32) -> Result<D3D11Renderer> {
         let devices = DirectXDevices::new()?;
         let font_params = FontRenderingParams {
             gamma_ratios: gpui::get_gamma_correction_ratios(1.8),

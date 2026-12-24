@@ -1,7 +1,10 @@
-use std::{rc::Rc, thread::JoinHandle};
+use std::{rc::Rc, sync::Arc, thread::JoinHandle};
 
 use anyhow::{Context as _, Result};
-use gpui::{DevicePixels, GpuSpecs, PlatformAtlas, Scene, Size, WindowBackgroundAppearance};
+use gpui::{
+    DevicePixels, EffectEntryPoints, EffectShader, GpuSpecs, PlatformAtlas, Scene, Size,
+    WindowBackgroundAppearance,
+};
 use windows::Win32::Foundation::HWND;
 
 pub(crate) const WINDOWING_REQUIRES_D3D11: &str = "Windows windowing requires the `d3d11` feature";
@@ -183,13 +186,44 @@ impl GraphicsRenderer {
         }
     }
 
+    pub(crate) fn prepare_effect_shader(
+        &self,
+        shader: EffectShader,
+        entry_points: EffectEntryPoints,
+    ) {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref renderer) => renderer.prepare_effect_shader(shader, entry_points),
+            #[cfg(test)]
+            Self::Unrendered => _ = (shader, entry_points),
+        }
+    }
+
     pub(crate) fn supports_backdrop_effects(&self) -> bool {
         match *self {
-            // The Direct3D renderer doesn't draw them yet.
             #[cfg(feature = "d3d11")]
-            Self::D3D11(_) => false,
+            Self::D3D11(ref renderer) => renderer.supports_backdrop_effects(),
             #[cfg(test)]
             Self::Unrendered => false,
+        }
+    }
+
+    /// Whether the last frame wasn't presented, because the app has to draw it without backdrop effects.
+    pub(crate) fn holds_frame(&self) -> bool {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref renderer) => renderer.holds_frame(),
+            #[cfg(test)]
+            Self::Unrendered => false,
+        }
+    }
+
+    pub(crate) fn on_effects_ready(&mut self, _callback: Arc<dyn Fn() + Send + Sync>) {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.on_effects_ready(_callback),
+            #[cfg(test)]
+            Self::Unrendered => {}
         }
     }
 

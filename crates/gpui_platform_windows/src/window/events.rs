@@ -1889,6 +1889,7 @@ impl WindowsWindowInner {
             signal_at,
             signal_source,
         });
+        self.redraw_held_frame(&mut request_frame);
 
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);

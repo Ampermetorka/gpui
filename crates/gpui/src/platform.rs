@@ -70,10 +70,11 @@ mod visual_test;
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, AtlasTextureId, AtlasTextureKind, AtlasTile,
     BackgroundExecutor, Bounds, Corners, DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult,
-    Edges, ExternalDragPayload, Font, FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId,
-    GpuSpecs, Hsla, Image, Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures,
-    PlatformInput, Point, Priority, RenderGlyphParams, RenderImageParams, RenderSvgParams, Scene,
-    ShapedGlyph, ShapedRun, SharedString, Size, Task, TileId, Window, point, px, size,
+    Edges, EffectEntryPoints, EffectShader, ExternalDragPayload, Font, FontId, FontMetrics,
+    FontRun, ForegroundExecutor, GlyphId, GpuSpecs, Hsla, Image, Keymap, LineLayout,
+    MissingGlyphSink, Pixels, PlatformGestures, PlatformInput, Point, Priority, RenderGlyphParams,
+    RenderImageParams, RenderSvgParams, Scene, ShapedGlyph, ShapedRun, SharedString, Size, Task,
+    TileId, Window, point, px, size,
 };
 #[cfg(test)]
 use anyhow::Context as _;
@@ -1478,8 +1479,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn is_subpixel_rendering_supported(&self) -> bool;
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 
-    /// Whether the window's renderer draws [`crate::BackdropEffect`]s.
+    /// Whether the window's renderer draws [`crate::BackdropEffect`]s. If that changes, the window has to be drawn
+    /// again with [`RequestFrameOptions::force_render`].
     fn supports_backdrop_effects(&self) -> bool;
+
+    /// Compiles a shader of [`crate::BackdropEffect`]s before one needs it, without blocking. Renderers that don't
+    /// compile in the background ignore it.
+    fn prepare_effect_shader(&self, _shader: EffectShader, _entry_points: EffectEntryPoints) {}
 
     fn show_window_menu(&self, _position: Point<Pixels>) {}
     fn window_controls(&self) -> WindowControls {

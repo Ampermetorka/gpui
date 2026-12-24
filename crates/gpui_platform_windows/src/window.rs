@@ -43,7 +43,8 @@ use crate::display::{
 use crate::graphics::{GraphicsRenderer, WindowGraphics};
 use crate::keyboard::{current_capslock, current_modifiers};
 use crate::messages::{
-    WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG, WM_GPUI_START_WINDOW_DRAG,
+    WM_GPUI_FORCE_UPDATE_WINDOW, WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG,
+    WM_GPUI_START_WINDOW_DRAG,
 };
 use crate::platform::WindowsPlatformInner;
 use crate::system_settings::WindowsSystemSettings;
@@ -602,6 +603,24 @@ impl WindowsWindowInner {
             context.appearance,
             context.border_offset.clone(),
         )?;
+        let target = crate::wrapper::SafeHwnd::from(hwnd);
+        let validation_number = context.resources.validation_number;
+        state
+            .renderer
+            .borrow_mut()
+            .on_effects_ready(Arc::new(move || {
+                // SAFETY: the message carries only the number that tells it from other programs' messages. If the
+                // window is gone, posting fails.
+                unsafe {
+                    PostMessageW(
+                        Some(target.as_raw()),
+                        WM_GPUI_FORCE_UPDATE_WINDOW,
+                        WPARAM(validation_number),
+                        LPARAM(0),
+                    )
+                }
+                .ok();
+            }));
 
         Ok(Rc::new(Self {
             hwnd,
@@ -839,12 +858,24 @@ impl WindowsWindowInner {
                 require_presentation: true,
                 ..Default::default()
             });
+            self.redraw_held_frame(&mut request_frame);
             self.state.callbacks.request_frame.set(Some(request_frame));
         }
         if !self.is_registered() {
             return;
         }
         self.show_window(show);
+    }
+
+    /// Draws again at once if the frame wasn't presented, so that the window doesn't miss a frame.
+    fn redraw_held_frame(&self, request_frame: &mut dyn FnMut(RequestFrameOptions)) {
+        if self.state.renderer.borrow().holds_frame() && self.state.force_render_pending.take() {
+            request_frame(RequestFrameOptions {
+                require_presentation: true,
+                force_render: true,
+                ..Default::default()
+            });
+        }
     }
 
     fn show_window(&self, show: SHOW_WINDOW_CMD) {
@@ -1596,6 +1627,10 @@ impl PlatformWindow for WindowsWindow {
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get())
             .log_err();
+        if self.state.renderer.borrow().holds_frame() {
+            // GPUI may have drawn on its own, so leave the redraw to the next frame at the latest.
+            self.state.force_render_pending.set(true);
+        }
         // As with the display link on macOS, the window goes idle only after a
         // frame that neither presents nor asks for another. This keeps the
         // presentation GPUI sustains after high-rate input going.
@@ -1634,6 +1669,13 @@ impl PlatformWindow for WindowsWindow {
 
     fn supports_backdrop_effects(&self) -> bool {
         self.state.renderer.borrow().supports_backdrop_effects()
+    }
+
+    fn prepare_effect_shader(&self, shader: EffectShader, entry_points: EffectEntryPoints) {
+        self.state
+            .renderer
+            .borrow()
+            .prepare_effect_shader(shader, entry_points);
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
@@ -2928,6 +2970,126 @@ pub(crate) mod tests {
                 ensure!(window.draw_if_changed(&scene) == Presented);
                 window.state.renderer.borrow_mut().mark_drawable();
                 shown(&scene).context("recovered device")
+            },
+        )?
+    }
+
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn a_window_draws_something_else_until_its_effect_can_be_drawn() -> anyhow::Result<()> {
+        use crate::messages::WM_GPUI_FORCE_UPDATE_WINDOW;
+        use anyhow::ensure;
+        use gpui::{
+            AppContext, BackdropEffect, EffectBinding, EffectBlend, EffectShader, EffectStep,
+            EffectTarget, IntoElement, Styled, WindowBounds, WindowOptions, canvas,
+        };
+        use std::{cell::RefCell, rc::Rc, time::Duration};
+        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+        /// Paints an effect if it can, and notes whether it could.
+        struct Glass {
+            shader: EffectShader,
+            painted: Rc<RefCell<Vec<bool>>>,
+        }
+
+        impl gpui::Render for Glass {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let (shader, painted) = (self.shader, self.painted.clone());
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let supported = window.supports_backdrop_effects();
+                        painted.borrow_mut().push(supported);
+                        if !supported {
+                            return;
+                        }
+                        let bounds = bounds.scale(window.scale_factor());
+                        window.paint_backdrop_effect(Rc::new(BackdropEffect {
+                            bounds,
+                            textures: Vec::new(),
+                            steps: vec![EffectStep::Draw {
+                                shader,
+                                vertex: "vertex",
+                                fragment: "fragment",
+                                bindings: vec![EffectBinding::Frame],
+                                target: EffectTarget::Frame,
+                                blend: EffectBlend::Replace,
+                                vertices: 0..3,
+                                area: Some(bounds),
+                            }],
+                        }));
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        // Compiled shaders are found by the address of their source, so nothing compiled this one before.
+        let source = "
+            @group(0) @binding(0) var frame: texture_2d<f32>;
+            @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                return vec4f(f32(i & 1u) * 4. - 1., f32(i >> 1u) * 4. - 1., 0., 1.);
+            }
+            @fragment fn fragment(@builtin(position) at: vec4f) -> @location(0) vec4f {
+                return vec4f(1.) - textureLoad(frame, vec2i(at.xy), 0);
+            }
+        ";
+        let shader = EffectShader {
+            label: "test_glass",
+            source: Box::leak(source.to_owned().into()),
+            half_source: None,
+        };
+        let platform = Rc::new(crate::WindowsPlatform::new(false)?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let painted = Rc::new(RefCell::new(Vec::new()));
+                let glass = Glass {
+                    shader,
+                    painted: painted.clone(),
+                };
+                let options = WindowOptions {
+                    show: false,
+                    ..Default::default()
+                };
+                let handle = cx.open_window(options, |_, cx| cx.new(|_| glass)).await?;
+                let hwnd = handle.update(cx, |_, window, _| window_hwnd(window))?;
+                let window = platform.window_for_test(hwnd).context("missing window")?;
+                // SAFETY: The test owns this live HWND, and the message carries no pointers.
+                unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_GPUI_FORCE_UPDATE_WINDOW,
+                        Some(super::WPARAM(window.resources.validation_number)),
+                        None,
+                    );
+                }
+                ensure!(
+                    painted.borrow().contains(&false),
+                    "the held frame was not replaced at once: {painted:?}"
+                );
+                ensure!(!window.state.renderer.borrow().holds_frame());
+                for _ in 0..3000 {
+                    if painted.borrow().last() == Some(&true) {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(10))
+                        .await;
+                }
+                ensure!(
+                    painted.borrow().last() == Some(&true),
+                    "the window did not draw again when the shader was ready: {painted:?}"
+                );
+                ensure!(!window.state.renderer.borrow().holds_frame());
+                ensure!(window.state.renderer.borrow().supports_backdrop_effects());
+                Ok(())
             },
         )?
     }

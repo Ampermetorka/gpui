@@ -248,8 +248,9 @@ pub struct GroupStyle {
 ))]
 pub use effect::test_effects;
 pub use effect::{
-    BackdropEffect, EffectBinding, EffectBlend, EffectContents, EffectFormat, EffectImage,
-    EffectShader, EffectStep, EffectTarget, EffectTexture, PlacedEffect, effect_scissor,
+    BackdropEffect, EffectBinding, EffectBlend, EffectContents, EffectEntryPoints, EffectFormat,
+    EffectImage, EffectShader, EffectStep, EffectTarget, EffectTexture, PlacedEffect,
+    effect_scissor,
 };
 pub use interactive::{
     BackGestureEvent, BackGesturePhase, ClickEvent, ExternalDragPayload, ExternalPaths,
