@@ -1,0 +1,1 @@
+gpui_platform_linux: On Wayland, a popup that opens without a size no longer ends the app if the compositor sends its scale before the popup's size. ([#2401](https://github.com/TelegramMessenger/gpui/pull/2401))

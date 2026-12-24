@@ -25,7 +25,11 @@ use wayland_client::{
     },
 };
 use wayland_protocols::{
-    wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1,
+    wp::{
+        fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1},
+        linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1,
+        viewporter::client::{wp_viewport, wp_viewporter},
+    },
     xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_wm_base},
 };
 
@@ -444,4 +448,36 @@ fn a_popup_opens_at_the_size_that_its_first_draw_asks_for() {
         let count = repositions(&session).len();
         assert_eq!(count, expected_repositions, "{inset} {resize:?}");
     }
+}
+
+// The scale can arrive before the size that the popup's first draw asks for.
+#[test]
+fn a_popup_without_a_size_has_a_valid_viewport() {
+    let mut session =
+        Session::connect(&[("wp_viewporter", 1), ("wp_fractional_scale_manager_v1", 1)]);
+    let _parent = session.open_window(1, WindowKind::Normal);
+    let _popup = session.open_window_of_size(
+        2,
+        WindowKind::AnchoredPopup(PopupOptions {
+            parent: WindowHandle::<Empty>::new(1.into()).into(),
+            anchor_rect: Bounds::new(point(px(200.), px(140.)), size(px(1.), px(1.))),
+            anchor: Default::default(),
+            gravity: Default::default(),
+            constraint_adjustment: Default::default(),
+            offset: Default::default(),
+            grab: false,
+        }),
+        Size::default(),
+    );
+    let manager = session.bound("wp_fractional_scale_manager_v1");
+    let get_scale = wp_fractional_scale_manager_v1::REQ_GET_FRACTIONAL_SCALE_OPCODE;
+    let scale = session.last_request(manager, get_scale)[0];
+    let viewporter = session.bound("wp_viewporter");
+    let viewport = session.last_request(viewporter, wp_viewporter::REQ_GET_VIEWPORT_OPCODE)[0];
+
+    let preferred_scale = wp_fractional_scale_v1::EVT_PREFERRED_SCALE_OPCODE;
+    session.emit(scale, preferred_scale, &[180]);
+
+    let set_destination = wp_viewport::REQ_SET_DESTINATION_OPCODE;
+    assert_eq!(session.last_request(viewport, set_destination), [1, 1]);
 }

@@ -1913,7 +1913,9 @@ impl WaylandWindowStatePtr {
 
         let state = self.state.borrow_mut();
         if let Some(viewport) = &state.viewport {
-            viewport.set_destination(f32::from(size.width) as i32, f32::from(size.height) as i32);
+            // A zero or negative size is a protocol error.
+            let size = size.map(|length| (f32::from(length) as i32).max(1));
+            viewport.set_destination(size.width, size.height);
         }
         update_window(state);
     }

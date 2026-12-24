@@ -2849,7 +2849,7 @@ impl X11ClientState {
                     }
                 }
             }
-            if errors.is_empty() {
+            if !errors.is_empty() {
                 Err(anyhow!(
                     "errors while loading cursor icons {:?}:\n{}",
                     cursor_icon_names,
