@@ -186,6 +186,7 @@ struct WindowsWindowState {
     last_reported_capslock: Cell<Option<Capslock>>,
     mouse_exit_sent: Cell<bool>,
     hovered: Cell<bool>,
+    nc_button_pressed: Cell<bool>,
     mouse_tracking: Cell<Option<TRACKMOUSEEVENT_FLAGS>>,
     last_visibility: Cell<Option<WindowVisibility>>,
     direct_manipulation: DirectManipulationHandler,
@@ -296,6 +297,7 @@ impl WindowsWindowState {
             last_reported_capslock: Cell::new(last_reported_capslock),
             mouse_exit_sent: Cell::new(false),
             hovered: Cell::new(hovered),
+            nc_button_pressed: Cell::new(false),
             mouse_tracking: Cell::new(None),
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
@@ -1539,6 +1541,9 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn zoom(&self) {
+        if !self.is_resizable {
+            return;
+        }
         // A window maximized while fullscreen stays maximized after leaving fullscreen.
         if self.state.is_fullscreen() {
             return;
@@ -5840,6 +5845,43 @@ pub(crate) mod tests {
             })??;
         }
         Ok(())
+    }
+
+    #[test]
+    fn zoom_is_ignored_for_a_fixed_size_window() -> anyhow::Result<()> {
+        use anyhow::ensure;
+        use gpui::{AppContext, Empty, WindowBounds, WindowOptions};
+
+        let _desktop = private_desktop()?;
+        inspect_window(WindowBounds::Windowed, None, async |cx, _, initial| {
+            for (is_resizable, visible) in
+                [(true, true), (true, false), (false, true), (false, false)]
+            {
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(initial)),
+                    is_resizable,
+                    show: false,
+                    ..Default::default()
+                };
+                let window = cx.open_window(options, |_, cx| cx.new(|_| Empty)).await?;
+                let mut cx = window.update(cx, |_, window, cx| window.to_async(cx))?;
+                let hwnd = cx.update(|window, _| window_hwnd(window))?;
+                if visible {
+                    update_and_wait(&mut cx, |window| window.activate_window()).await;
+                }
+                update_and_wait(&mut cx, |window| window.zoom_window()).await;
+                if !visible {
+                    update_and_wait(&mut cx, |window| window.activate_window()).await;
+                }
+                minimized_after_pending_shows(hwnd);
+                let maximized = cx.update(|window, _| window.is_maximized())?;
+                ensure!(
+                    maximized == is_resizable,
+                    "resizable: {is_resizable}, visible: {visible}, maximized: {maximized}"
+                );
+            }
+            Ok(())
+        })?
     }
 
     #[test]

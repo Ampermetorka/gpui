@@ -277,7 +277,18 @@ pub(crate) fn read_from_clipboard(
         log_unsupported_clipboard_formats();
         return None;
     }
-    Some(ClipboardItem { entries })
+    Some(ClipboardItem {
+        entries: without_empty_text(entries),
+    })
+}
+
+fn without_empty_text(mut entries: Vec<ClipboardEntry>) -> Vec<ClipboardEntry> {
+    if entries.len() > 1 {
+        entries.retain(|entry| {
+            !matches!(entry, ClipboardEntry::String(text) if text.text.is_empty() && text.metadata.is_none())
+        });
+    }
+    entries
 }
 
 fn order_images(
@@ -639,6 +650,9 @@ impl Drop for LockedGlobal {
         unsafe { GlobalUnlock(self.global).ok() };
     }
 }
+
+#[cfg(test)]
+mod empty_text_tests;
 
 #[cfg(test)]
 mod tests {

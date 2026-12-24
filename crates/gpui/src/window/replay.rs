@@ -29,6 +29,7 @@ struct ViewRecording {
     deferred_parent_depth: Option<u32>,
     /// Reads from both phases, restored during prepaint replay so the window stays subscribed.
     accessed_entities: AccessRecording,
+    corner_curve: crate::CornerCurve,
 }
 
 #[derive(PartialEq)]
@@ -172,6 +173,7 @@ impl Window {
                         > first_draw)
                         .then(|| window.rendered_frame.records.depth() as u32),
                     accessed_entities,
+                    corner_curve: window.corner_curve,
                 });
                 PrepaintedView {
                     element: Some(element),
@@ -210,6 +212,10 @@ impl Window {
                         .as_ref()
                         .and_then(|recording| recording.cache_key.as_ref())
                         .is_none_or(|key| key.opacity_bits != window.element_opacity().to_bits());
+                    let corner_curve = window.corner_curve;
+                    let curve_changed = recording
+                        .as_ref()
+                        .is_some_and(|recording| recording.corner_curve != corner_curve);
                     if let Some(element) = element {
                         window.record_paint(record, |window| {
                             let paint = |cx: &mut App| element.paint(window, cx);
@@ -220,13 +226,16 @@ impl Window {
                                 None => cx.detect_accessed_entities(paint).0,
                             }
                         });
-                        if opacity_changed && let Some(recording) = recording {
-                            recording.cache_key = None;
+                        if let Some(recording) = recording {
+                            recording.corner_curve = corner_curve;
+                            if opacity_changed {
+                                recording.cache_key = None;
+                            }
                         }
                     } else {
                         window.reuse_paint_record(record);
                         window.rebind_reused_outer_groups(record, cx);
-                        if opacity_changed {
+                        if opacity_changed || curve_changed {
                             window.request_animation_frame();
                         }
                     }
@@ -235,6 +244,9 @@ impl Window {
         });
     }
 }
+
+#[cfg(test)]
+mod corner_curve_tests;
 
 #[cfg(test)]
 #[gpui::test]

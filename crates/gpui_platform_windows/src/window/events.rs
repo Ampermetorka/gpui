@@ -1530,8 +1530,8 @@ impl WindowsWindowInner {
     }
 
     fn handle_nc_mouse_move_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+        let was_hovered = self.state.hovered.get();
         self.start_tracking_mouse(handle, TME_LEAVE | TME_NONCLIENT);
-        self.restore_cursor_after_hide();
 
         let scale_factor = self.state.scale_factor.get();
 
@@ -1541,12 +1541,21 @@ impl WindowsWindowInner {
         };
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         let position = logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor);
+        let pressed_button = current_mouse_button();
+        if pressed_button.is_none()
+            && !self.state.nc_button_pressed.take()
+            && was_hovered
+            && position == self.state.mouse_position.get()
+        {
+            return None;
+        }
+        self.restore_cursor_after_hide();
         self.state.mouse_position.set(position);
 
         let mut func = self.state.callbacks.input.take()?;
         let input = PlatformInput::MouseMove(MouseMoveEvent {
             position,
-            pressed_button: current_mouse_button(),
+            pressed_button,
             modifiers: current_modifiers(),
         });
         let handled = !func(input).propagate;
@@ -1614,6 +1623,7 @@ impl WindowsWindowInner {
         lparam: LPARAM,
     ) -> Option<isize> {
         self.state.pending_caption_cancel.set(None);
+        self.state.nc_button_pressed.set(true);
         // Only app-drawn caption buttons are ours to end. With the OS title bar
         // `DefWindowProc` owns the press, its capture and the action.
         let captured = if button == MouseButton::Left

@@ -384,6 +384,44 @@ fn returning_to_the_same_position_delivers_one_mouse_move() -> anyhow::Result<()
 }
 
 #[test]
+fn a_repeated_title_bar_move_is_ignored_unless_a_press_came_before() -> anyhow::Result<()> {
+    use gpui::Platform as _;
+
+    let steps = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let moves = Rc::new(Cell::new(0));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let moves = moves.clone();
+            move |event| {
+                if matches!(event, PlatformInput::MouseMove(_)) {
+                    moves.set(moves.get() + 1);
+                }
+                DispatchEventResult {
+                    propagate: true,
+                    default_prevented: false,
+                }
+            }
+        })));
+        let send = |message, x: isize| {
+            let position = LPARAM(x | (16 << 16));
+            inner.handle_msg(hwnd, message, WPARAM(HTCAPTION as usize), position)
+        };
+        send(WM_NCMOUSEMOVE, 16);
+        [(false, 16), (false, 17), (true, 17)].map(|(press, x)| {
+            if press {
+                assert_eq!(send(WM_NCLBUTTONDOWN, x), None);
+            }
+            platform.hide_cursor_until_mouse_moves();
+            moves.set(0);
+            send(WM_NCMOUSEMOVE, x);
+            (moves.get(), platform.is_cursor_visible())
+        })
+    })?;
+    assert_eq!(steps, [(0, false), (1, true), (1, true)]);
+    Ok(())
+}
+
+#[test]
 fn title_bar_tab_drag_holds_the_capture_until_release() -> anyhow::Result<()> {
     use gpui::{
         AppContext, Context, Empty, InteractiveElement, IntoElement, ParentElement, Render,
