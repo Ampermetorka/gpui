@@ -1,2 +1,2 @@
-gpui_platform_linux: На Wayland обновления и завершение жеста масштабирования
-получает исходное окно, даже если указатель покинул его.
+gpui_platform_linux: On Wayland, a pinch gesture reaches the window it began in
+until it ends, even after the pointer has left that window.

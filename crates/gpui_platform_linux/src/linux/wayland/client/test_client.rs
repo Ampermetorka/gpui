@@ -307,3 +307,264 @@ fn send_event(
     message.extend(arguments);
     socket.write_all(&message)
 }
+
+mod pinch_target_wire {
+    use super::{Rc, RefCell, RegistryEvent, TestClient, WEnum, WaylandWindow, wl_seat};
+    use gpui::{
+        DispatchEventResult, Pixels, PlatformInput, PlatformWindow as _, Point, TouchPhase, point,
+        px,
+    };
+    use wayland_client::protocol::wl_pointer;
+    use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1 as pinch;
+
+    struct PinchTargetTest {
+        client: TestClient,
+        pointer: wl_pointer::WlPointer,
+        pinch: pinch::ZwpPointerGesturePinchV1,
+    }
+
+    impl PinchTargetTest {
+        fn connect() -> Self {
+            const GESTURES: RegistryEvent = RegistryEvent::Global(6, "zwp_pointer_gestures_v1", 3);
+            let client = TestClient::connect_with(&[GESTURES], &[]);
+            let seat = client.state().wl_seat.clone();
+            client.send(
+                &seat,
+                wl_seat::Event::Capabilities {
+                    capabilities: WEnum::Value(wl_seat::Capability::Pointer),
+                },
+            );
+            let (pointer, pinch) = {
+                let state = client.state();
+                (
+                    state.wl_pointer.clone().expect("the seat has a pointer"),
+                    state
+                        .pinch_gesture
+                        .clone()
+                        .expect("the seat has a pinch gesture"),
+                )
+            };
+            Self {
+                client,
+                pointer,
+                pinch,
+            }
+        }
+
+        fn enter(&self, window: &WaylandWindow, serial: u32, surface_x: f64, surface_y: f64) {
+            self.client.send(
+                &self.pointer,
+                wl_pointer::Event::Enter {
+                    serial,
+                    surface: window.0.surface(),
+                    surface_x,
+                    surface_y,
+                },
+            );
+        }
+
+        fn leave(&self, window: &WaylandWindow, serial: u32) {
+            self.client.send(
+                &self.pointer,
+                wl_pointer::Event::Leave {
+                    serial,
+                    surface: window.0.surface(),
+                },
+            );
+        }
+
+        fn begin(&self, window: &WaylandWindow, serial: u32) {
+            self.client.send(
+                &self.pinch,
+                pinch::Event::Begin {
+                    serial,
+                    time: serial,
+                    surface: window.0.surface(),
+                    fingers: 2,
+                },
+            );
+        }
+
+        fn update(&self, time: u32, scale: f64) {
+            self.client.send(
+                &self.pinch,
+                pinch::Event::Update {
+                    time,
+                    dx: 0.0,
+                    dy: 0.0,
+                    scale,
+                    rotation: 0.0,
+                },
+            );
+        }
+
+        fn end(&self, serial: u32, phase: TouchPhase) {
+            self.client.send(
+                &self.pinch,
+                pinch::Event::End {
+                    serial,
+                    time: serial,
+                    cancelled: i32::from(phase == TouchPhase::Cancelled),
+                },
+            );
+        }
+    }
+
+    type PinchSample = (TouchPhase, Point<Pixels>, f32);
+
+    fn record_pinches(window: &WaylandWindow) -> Rc<RefCell<Vec<PinchSample>>> {
+        let pinches = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let pinches = pinches.clone();
+            move |input| {
+                if let PlatformInput::Pinch(event) = input {
+                    pinches
+                        .borrow_mut()
+                        .push((event.phase, event.position, event.delta));
+                }
+                DispatchEventResult::default()
+            }
+        }));
+        pinches
+    }
+
+    #[test]
+    fn keeps_delivering_to_the_begin_surface_after_pointer_focus_changes() {
+        use TouchPhase::{Cancelled, Ended, Moved, Started};
+
+        let test = PinchTargetTest::connect();
+        let window_a = test.client.open_window();
+        let window_b = test.client.open_window();
+        let pinches_a = record_pinches(&window_a);
+        let pinches_b = record_pinches(&window_b);
+
+        test.enter(&window_a, 1, 20.0, 35.0);
+        test.begin(&window_a, 2);
+        test.leave(&window_a, 3);
+        test.enter(&window_b, 4, 90.0, 120.0);
+        test.update(5, 1.5);
+        test.end(6, Ended);
+
+        let first_center = point(px(20.0), px(35.0));
+        assert_eq!(
+            &*pinches_a.borrow(),
+            &[
+                (Started, first_center, 0.0),
+                (Moved, first_center, 0.5),
+                (Ended, first_center, 0.0),
+            ]
+        );
+        assert_eq!(&*pinches_b.borrow(), &[]);
+
+        test.leave(&window_b, 7);
+        test.enter(&window_a, 8, 25.0, 40.0);
+        test.begin(&window_a, 9);
+        test.leave(&window_a, 10);
+        test.update(11, 1.25);
+        test.end(12, Cancelled);
+
+        let cancelled_center = point(px(25.0), px(40.0));
+        assert_eq!(
+            &pinches_a.borrow()[3..],
+            &[
+                (Started, cancelled_center, 0.0),
+                (Moved, cancelled_center, 0.25),
+                (Cancelled, cancelled_center, 0.0),
+            ]
+        );
+        assert_eq!(&*pinches_b.borrow(), &[]);
+
+        test.enter(&window_b, 13, 100.0, 130.0);
+        test.begin(&window_b, 14);
+        test.update(15, 0.75);
+        test.end(16, Ended);
+
+        let next_center = point(px(100.0), px(130.0));
+        assert_eq!(
+            &*pinches_b.borrow(),
+            &[
+                (Started, next_center, 0.0),
+                (Moved, next_center, -0.25),
+                (Ended, next_center, 0.0),
+            ]
+        );
+        assert_eq!(pinches_a.borrow().len(), 6);
+    }
+
+    #[test]
+    fn keeps_the_last_position_of_the_original_window_when_focus_is_lost() {
+        let test = PinchTargetTest::connect();
+        let window = test.client.open_window();
+        let events = record_pinches(&window);
+        test.enter(&window, 1, 15.0, 25.0);
+        test.begin(&window, 2);
+        test.client.send(
+            &test.pointer,
+            wl_pointer::Event::Motion {
+                time: 3,
+                surface_x: 30.0,
+                surface_y: 40.0,
+            },
+        );
+        test.leave(&window, 4);
+        test.end(5, TouchPhase::Cancelled);
+        assert_eq!(
+            &*events.borrow(),
+            &[
+                (TouchPhase::Started, point(px(15.0), px(25.0)), 0.0),
+                (TouchPhase::Cancelled, point(px(30.0), px(40.0)), 0.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn uses_the_original_windows_new_position_on_reentry() {
+        let test = PinchTargetTest::connect();
+        let window = test.client.open_window();
+        let other = test.client.open_window();
+        let events = record_pinches(&window);
+        let unrelated = record_pinches(&other);
+        test.enter(&window, 1, 16.0, 24.0);
+        test.begin(&window, 2);
+        test.leave(&window, 3);
+        test.enter(&other, 4, 80.0, 90.0);
+        test.leave(&other, 5);
+        test.enter(&window, 6, 12.0, 18.0);
+        test.update(7, 1.5);
+        test.leave(&window, 8);
+        test.end(9, TouchPhase::Ended);
+        let new_position = point(px(12.0), px(18.0));
+        assert_eq!(
+            &*events.borrow(),
+            &[
+                (TouchPhase::Started, point(px(16.0), px(24.0)), 0.0),
+                (TouchPhase::Moved, new_position, 0.5),
+                (TouchPhase::Ended, new_position, 0.0),
+            ]
+        );
+        assert!(unrelated.borrow().is_empty());
+    }
+
+    #[test]
+    fn does_not_retarget_the_remaining_events_when_the_begin_surface_closes() {
+        let test = PinchTargetTest::connect();
+        let window_a = test.client.open_window();
+        let window_b = test.client.open_window();
+        let pinches_a = record_pinches(&window_a);
+        let pinches_b = record_pinches(&window_b);
+
+        test.enter(&window_a, 1, 20.0, 35.0);
+        test.begin(&window_a, 2);
+        test.leave(&window_a, 3);
+        test.enter(&window_b, 4, 90.0, 120.0);
+        assert_eq!(
+            &*pinches_a.borrow(),
+            &[(TouchPhase::Started, point(px(20.0), px(35.0)), 0.0)]
+        );
+        drop(window_a);
+        test.update(5, 1.5);
+        test.end(6, TouchPhase::Ended);
+
+        assert_eq!(&*pinches_b.borrow(), &[]);
+    }
+}

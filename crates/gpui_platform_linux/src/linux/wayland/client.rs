@@ -3136,7 +3136,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
             }
             wl_pointer::Event::Leave { surface, .. } => {
-                // Жест может завершиться уже после ухода указателя с исходной поверхности.
+                // The gesture can end after the pointer has left the surface it began on.
                 if let Some(position) = state.mouse_location
                     && let Some((target, last_position)) = &mut state.pinch_target
                     && *target == surface.id()
