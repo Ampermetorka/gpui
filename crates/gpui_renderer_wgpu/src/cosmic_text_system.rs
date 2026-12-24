@@ -2341,6 +2341,31 @@ impl CosmicTextSystemState {
         None
     }
 
+    /// The font that draws an emoji of text in `font_id` in color. Returns `None` if there is none,
+    /// or if `font_id` itself is used.
+    fn emoji_fallback(
+        &mut self,
+        font_id: FontId,
+        properties: &FontMatchProperties,
+        character: char,
+    ) -> Option<(FontId, SharedString)> {
+        if self.font_handles_emoji(font_id, &properties.primary_family_name, character) {
+            return None;
+        }
+        for candidate in &*properties.fallback_chain {
+            if !self.user_fallback_covers_char(candidate, character) {
+                continue;
+            }
+            let raw_id = candidate.loaded_font_id.load(Ordering::Relaxed);
+            if raw_id < UNAVAILABLE_FALLBACK
+                && self.font_handles_emoji(FontId(raw_id), &candidate.family, character)
+            {
+                return Some((FontId(raw_id), candidate.family.clone()));
+            }
+        }
+        self.find_color_emoji_font(character)
+    }
+
     /// Gives the emoji of a run a font that draws them in color, if there is one. The first font
     /// that has an emoji is often a text font, which draws it as a black outline.
     fn add_emoji_spans(
@@ -2363,23 +2388,7 @@ impl CosmicTextSystemState {
             if !has_emoji_presentation(grapheme) {
                 continue;
             }
-            if self.font_handles_emoji(run.font_id, &properties.primary_family_name, character) {
-                continue;
-            }
-            let mut fallback = None;
-            for candidate in &*properties.fallback_chain {
-                if !self.user_fallback_covers_char(candidate, character) {
-                    continue;
-                }
-                let raw_id = candidate.loaded_font_id.load(Ordering::Relaxed);
-                if raw_id < UNAVAILABLE_FALLBACK
-                    && self.font_handles_emoji(FontId(raw_id), &candidate.family, character)
-                {
-                    fallback = Some((FontId(raw_id), candidate.family.clone()));
-                    break;
-                }
-            }
-            let fallback = fallback.or_else(|| self.find_color_emoji_font(character));
+            let fallback = self.emoji_fallback(run.font_id, properties, character);
             if let Some((font_id, family)) = fallback {
                 let start = run_start + offset;
                 attrs_list.add_span(

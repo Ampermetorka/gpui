@@ -6,6 +6,7 @@ use std::borrow::Cow;
 const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
 const IBM_PLEX: &[u8] =
     include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+const TEST_EMOJI: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestEmoji.ttf");
 const NOTO_HEBREW: &[u8] =
     include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansHebrew-Regular.ttf");
 
@@ -51,7 +52,11 @@ fn code_text() -> String {
 fn bench_layout_line(c: &mut Criterion) {
     let system = CosmicTextSystem::new_without_system_fonts("Lilex");
     system
-        .add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(IBM_PLEX)])
+        .add_fonts(vec![
+            Cow::Borrowed(LILEX),
+            Cow::Borrowed(IBM_PLEX),
+            Cow::Borrowed(TEST_EMOJI),
+        ])
         .unwrap();
 
     let font_id_no_fallback = system.font_id(&font("Lilex")).unwrap();
@@ -76,6 +81,12 @@ fn bench_layout_line(c: &mut Criterion) {
     let runs_cyrillic = vec![FontRun {
         len: text_cyrillic.len(),
         font_id: system.font_id(&font("IBM Plex Sans")).unwrap(),
+    }];
+
+    let text_emoji = "Привет 👋🏽 как дела? 😀 Встречаемся завтра в семь у метро 😀😀";
+    let runs_emoji = vec![FontRun {
+        len: text_emoji.len(),
+        font_id: runs_cyrillic[0].font_id,
     }];
 
     let runs_no_fallback = vec![FontRun {
@@ -103,6 +114,10 @@ fn bench_layout_line(c: &mut Criterion) {
 
     group.bench_function("cyrillic", |b| {
         b.iter(|| system.layout_line(&text_cyrillic, px(14.0), &runs_cyrillic))
+    });
+
+    group.bench_function("message_with_emoji", |b| {
+        b.iter(|| system.layout_line(text_emoji, px(14.0), &runs_emoji))
     });
 
     group.bench_function("mixed_direction_paragraphs", |b| {

@@ -3,18 +3,20 @@
 //! cosmic-text 0.19 also caches shaped words, but looks each one up by its text and all attributes
 //! of its font. Before that, it resolves the direction of every character, and it shapes each pair
 //! of punctuation where a line can break to see whether the font joins the two. Simple text needs
-//! none of it. Words are still shaped and broken as cosmic-text does it, so both paths lay out
-//! the same glyphs at the same positions.
+//! none of it, and neither do emoji, apart from a font of their own. Words are still shaped and
+//! broken as cosmic-text does it, so both paths lay out the same glyphs at the same positions.
 
-use std::{iter::Peekable, mem, slice};
+use std::{iter::Peekable, mem, ops::Range, slice};
 
-use super::{CosmicTextSystemState, LoadedFont, charmap_covers};
-use cosmic_text::{AttrsList, ShapeWord, Shaping};
+use super::{CosmicTextSystemState, LoadedFont, charmap_covers, has_emoji_presentation};
+use cosmic_text::{Attrs, AttrsList, ShapeWord, Shaping};
 use gpui::{
     FontId, FontRun, GlyphId, LineLayout, Pixels, ShapedGlyph, ShapedGlyphs, ShapedRun, point,
 };
 use gpui_util::collections::FxHashMap;
 use unicode_linebreak::linebreaks;
+use unicode_properties::UnicodeEmoji as _;
+use unicode_segmentation::UnicodeSegmentation as _;
 
 /// The words of simple lines that were shaped so far.
 #[derive(Default)]
@@ -22,8 +24,20 @@ pub(super) struct SimpleWords {
     fonts: FxHashMap<FontId, FontWords>,
     /// Glyphs of the current run. Kept to reuse the allocation.
     glyphs: Vec<ShapedGlyph>,
+    /// Emoji of the current line. Kept to reuse the allocation.
+    emoji: Vec<Emoji>,
 }
 
+/// An emoji in a line.
+struct Emoji {
+    range: Range<usize>,
+    /// Whether its font run starts with it.
+    starts_run: bool,
+    /// Whether its font run ends with it.
+    ends_run: bool,
+}
+
+/// The words and emoji of text in a font.
 #[derive(Default)]
 struct FontWords {
     words: FxHashMap<Box<str>, SimpleWord>,
@@ -32,8 +46,9 @@ struct FontWords {
 }
 
 struct SimpleWord {
-    /// `None` if the font can't draw the word by itself.
-    glyphs: Option<Box<[SimpleGlyph]>>,
+    /// The glyphs and their font, which is another one for emoji. `None` if no single font can draw
+    /// the word by itself.
+    glyphs: Option<(FontId, Box<[SimpleGlyph]>)>,
     /// Whether a line had this word since the last [`SimpleWords::trim`].
     is_used: bool,
 }
@@ -59,23 +74,30 @@ impl SimpleWords {
 }
 
 impl CosmicTextSystemState {
-    /// Lays out a line of simple text in fonts that have all of its characters, with the same
-    /// result as `layout_line_no_separators`. Returns `None` for other lines.
+    /// Lays out a line of simple text and emoji in fonts that have all of its characters, with the
+    /// same result as `layout_line_no_separators`. Returns `None` for other lines.
     pub(super) fn layout_simple_line(
         &mut self,
         text: &str,
         font_size: Pixels,
         font_runs: &[FontRun],
     ) -> Option<LineLayout> {
-        if text.is_empty()
-            || !text.chars().all(is_simple)
-            || !self.runs_are_shaped_apart(text, font_runs)
-        {
+        if text.is_empty() || !self.runs_are_shaped_apart(text, font_runs) {
             return None;
         }
         let mut words = mem::take(&mut self.simple_words);
-        let layout = self.layout_simple_words(text, font_size, font_runs, &mut words);
+        let promoted_faces = self.promoted_system_faces.len();
+        let layout = if find_emoji(text, font_runs, &mut words.emoji) {
+            self.layout_simple_words(text, font_size, font_runs, &mut words)
+        } else {
+            None
+        };
+        if self.promoted_system_faces.len() != promoted_faces {
+            // An emoji needed a new font, in which cosmic-text could draw the other words too.
+            return None;
+        }
         words.glyphs.clear();
+        words.emoji.clear();
         self.simple_words = words;
         if layout.is_some() {
             self.trim_shaped_words(text.len());
@@ -124,7 +146,11 @@ impl CosmicTextSystemState {
         font_runs: &[FontRun],
         words: &mut SimpleWords,
     ) -> Option<LineLayout> {
-        let SimpleWords { fonts, glyphs } = words;
+        let SimpleWords {
+            fonts,
+            glyphs,
+            emoji,
+        } = words;
         let (ascent, descent) = self.ascent_and_descent(text, font_size, font_runs);
         let size = f32::from(font_size);
         let mut runs = Vec::with_capacity(1);
@@ -133,9 +159,16 @@ impl CosmicTextSystemState {
         let mut font_of_run = None;
         let mut fonts_of_words = FontsOfText::new(font_runs);
         let mut fonts_of_pairs = fonts_of_words.clone();
+        let mut next_emoji = emoji.iter().peekable();
         let mut start = 0;
         for (end, _) in linebreaks(text) {
             if let Some(pair) = punctuation_around(text, end) {
+                if emoji
+                    .binary_search_by_key(&end, |emoji| emoji.range.start)
+                    .is_ok()
+                {
+                    return None;
+                }
                 let (font_id, _) = fonts_of_pairs.font_at(end)?;
                 let joined_pairs = &mut fonts.entry(font_id).or_default().joined_pairs;
                 let is_joined = joined_pairs
@@ -158,22 +191,32 @@ impl CosmicTextSystemState {
                 let mut part_start = word.start;
                 while part_start < word.end {
                     let (font_id, font_end) = fonts_of_words.font_at(part_start)?;
-                    if let Some(previous) = font_of_run.replace(font_id)
-                        && previous != font_id
-                    {
-                        runs.push(shaped_run(previous, glyphs));
-                    }
-                    let part = &text[part_start..font_end.min(word.end)];
+                    let emoji_end = emoji_end(&mut next_emoji, part_start, &word)?;
+                    let part_end = emoji_end.unwrap_or_else(|| {
+                        let next = next_emoji.peek().map_or(word.end, |next| next.range.start);
+                        font_end.min(word.end).min(next)
+                    });
+                    let part = &text[part_start..part_end];
                     let words = &mut fonts.entry(font_id).or_default().words;
                     let shaped = match words.get_mut(part) {
                         Some(shaped) => shaped,
                         None => words.entry(part.into()).or_insert(SimpleWord {
-                            glyphs: self.shape_simple_word(part, font_id),
+                            glyphs: if emoji_end.is_some() {
+                                self.shape_emoji(part, font_id)
+                            } else {
+                                self.shape_simple_word(part, font_id)
+                            },
                             is_used: true,
                         }),
                     };
                     shaped.is_used = true;
-                    for glyph in shaped.glyphs.as_deref()? {
+                    let (font_id, shaped) = shaped.glyphs.as_ref()?;
+                    if let Some(previous) = font_of_run.replace(*font_id)
+                        && previous != *font_id
+                    {
+                        runs.push(shaped_run(previous, glyphs));
+                    }
+                    for glyph in shaped {
                         let advance = size * glyph.x_advance;
                         glyphs.push(ShapedGlyph {
                             id: glyph.id,
@@ -208,7 +251,7 @@ impl CosmicTextSystemState {
     /// Whether a font draws two punctuation characters differently next to each other. cosmic-text
     /// keeps them in one word then.
     fn joins_punctuation(&mut self, pair: [char; 2], font_id: FontId) -> Option<bool> {
-        let glyphs = self.shape_simple_word(&String::from_iter(pair), font_id)?;
+        let (_, glyphs) = self.shape_simple_word(&String::from_iter(pair), font_id)?;
         let charmap = self.loaded_font(font_id).font.as_swash().charmap();
         let has_own_glyphs = || {
             let own = pair.map(|ch| GlyphId(charmap.map(ch).into()));
@@ -217,23 +260,59 @@ impl CosmicTextSystemState {
         Some(glyphs.len() < pair.len() || (glyphs.len() == pair.len() && !has_own_glyphs()))
     }
 
-    /// Shapes a word or a part of it. Returns `None` if that needs more than its font, or if
-    /// `layout_line_no_separators` changes the order or the height of its glyphs.
-    fn shape_simple_word(&mut self, word: &str, font_id: FontId) -> Option<Box<[SimpleGlyph]>> {
-        if !word
-            .chars()
-            .all(|ch| charmap_covers(&self.loaded_fonts, font_id, ch))
-        {
-            return None;
-        }
+    /// Shapes a word or a part of it in its own font.
+    fn shape_simple_word(
+        &mut self,
+        word: &str,
+        font_id: FontId,
+    ) -> Option<(FontId, Box<[SimpleGlyph]>)> {
         let properties = self.font_match_properties(font_id)?;
         let attrs = properties.attributes(font_id, &properties.primary_family_name);
+        self.shape_in_font(word, font_id, &attrs)
+    }
+
+    /// Shapes emoji of text in `font_id`, in the font that draws them in color.
+    fn shape_emoji(
+        &mut self,
+        emoji: &str,
+        font_id: FontId,
+    ) -> Option<(FontId, Box<[SimpleGlyph]>)> {
+        let properties = self.font_match_properties(font_id)?;
+        let mut emoji_font = None;
+        for grapheme in emoji.graphemes(true) {
+            let font = self.emoji_fallback(font_id, &properties, grapheme.chars().next()?)?;
+            if *emoji_font.get_or_insert_with(|| font.clone()) != font {
+                return None;
+            }
+        }
+        let (emoji_font_id, family) = emoji_font?;
+        if family == properties.primary_family_name {
+            // cosmic-text could shape the emoji together with the text around them.
+            return None;
+        }
+        let attrs = self.fallback_attributes(&properties, emoji_font_id, &family);
+        self.shape_in_font(emoji, emoji_font_id, &attrs)
+    }
+
+    /// Shapes a word that `attrs` select a font for. Returns `None` if that needs more than this
+    /// font, or if `layout_line_no_separators` changes the order or the height of the glyphs.
+    fn shape_in_font(
+        &mut self,
+        word: &str,
+        font_id: FontId,
+        attrs: &Attrs<'_>,
+    ) -> Option<(FontId, Box<[SimpleGlyph]>)> {
+        // U+FE0F only asks for an emoji, so a font can lack it.
+        let covers = |ch| ch == '\u{fe0f}' || charmap_covers(&self.loaded_fonts, font_id, ch);
+        if !word.chars().all(covers) {
+            return None;
+        }
         // Keep the word out of the cache of cosmic-text, since it gets cached here.
         let shared_words = mem::take(&mut self.font_system.shape_run_cache);
         let shaped = ShapeWord::new(
             &mut self.font_system,
             word,
-            &AttrsList::new(&attrs),
+            &AttrsList::new(attrs),
             0..word.len(),
             unicode_bidi::Level::ltr(),
             false,
@@ -270,7 +349,7 @@ impl CosmicTextSystemState {
                     y_offset: glyph.y_offset,
                 }
             });
-            glyphs.collect()
+            (font_id, glyphs.collect())
         })
     }
 }
@@ -307,6 +386,62 @@ impl<'a> FontsOfText<'a> {
     }
 }
 
+/// Finds the emoji of a line. Returns whether the rest of it is simple text.
+fn find_emoji(text: &str, font_runs: &[FontRun], emoji: &mut Vec<Emoji>) -> bool {
+    if text.chars().all(is_simple) {
+        return true;
+    }
+    let mut run_start = 0;
+    for run in font_runs {
+        let run_end = run_start + run.len;
+        let mut start = run_start;
+        while let Some(offset) = text[start..run_end].find(|ch| !is_simple(ch)) {
+            // The character before can belong to an emoji, as the digit of "1\u{fe0f}\u{20e3}" does.
+            let first = start + offset;
+            let before = text[start..first].chars().next_back();
+            start = first - before.map_or(0, char::len_utf8);
+            for grapheme in text[start..run_end].graphemes(true) {
+                let end = start + grapheme.len();
+                if has_emoji_presentation(grapheme) && grapheme.chars().all(can_be_in_emoji) {
+                    emoji.push(Emoji {
+                        range: start..end,
+                        starts_run: start == run_start,
+                        ends_run: end == run_end,
+                    });
+                } else if !grapheme.chars().all(is_simple) {
+                    return false;
+                } else if start > first {
+                    break;
+                }
+                start = end;
+            }
+        }
+        run_start = run_end;
+    }
+    true
+}
+
+/// The end of the emoji at `start` that cosmic-text shapes together, if there is one at `start`.
+/// Returns `None` if it doesn't shape them apart from the rest of the word.
+fn emoji_end(
+    next_emoji: &mut Peekable<slice::Iter<'_, Emoji>>,
+    start: usize,
+    word: &Range<usize>,
+) -> Option<Option<usize>> {
+    let mut end = start;
+    while let Some(emoji) = next_emoji.next_if(|emoji| emoji.range.start == end && end < word.end) {
+        // The text in the next font can be drawn in the font of the emoji too.
+        if emoji.range.end > word.end
+            || (emoji.starts_run && end > word.start)
+            || (emoji.ends_run && emoji.range.end < word.end)
+        {
+            return None;
+        }
+        end = emoji.range.end;
+    }
+    Some((end > start).then_some(end))
+}
+
 /// Moves the glyphs into a run without spare capacity, since layouts stay in caches.
 fn shaped_run(font_id: FontId, glyphs: &mut Vec<ShapedGlyph>) -> ShapedRun {
     let run = ShapedRun {
@@ -324,6 +459,11 @@ fn punctuation_around(text: &str, offset: usize) -> Option<[char; 2]> {
         .iter()
         .all(u8::is_ascii_punctuation)
         .then(|| [around[0].into(), around[1].into()])
+}
+
+/// Whether an emoji with this character is drawn from left to right.
+fn can_be_in_emoji(ch: char) -> bool {
+    is_simple(ch) || ch.is_emoji_char_or_emoji_component()
 }
 
 /// Whether a character is drawn from left to right, is neither an emoji nor part of a cluster,
@@ -351,8 +491,7 @@ mod tests {
     use super::*;
     use crate::CosmicTextSystem;
     use gpui::{Font, FontFallbacks, FontFeatures, FontWeight, PlatformTextSystem as _, font, px};
-    use unicode_bidi::BidiClass::{CS, EN, ES, ET, L, ON, WS};
-    use unicode_segmentation::UnicodeSegmentation as _;
+    use unicode_bidi::BidiClass::{BN, CS, EN, ES, ET, L, NSM, ON, WS};
 
     const PLEX: &[u8] =
         include_bytes!("../../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
@@ -365,6 +504,7 @@ mod tests {
     const FEATURES: &[u8] = include_bytes!("../../../gpui/test_fonts/GpuiTestFeatures.ttf");
     const VARIABLE: &[u8] = include_bytes!("../../../gpui/test_fonts/GpuiTestVariable.ttf");
     const COLOR: &[u8] = include_bytes!("../../../gpui/test_fonts/GpuiTestColor.ttf");
+    const EMOJI: &[u8] = include_bytes!("../../../gpui/test_fonts/GpuiTestEmoji.ttf");
 
     const LINES: [&str; 14] = [
         "a",
@@ -381,6 +521,22 @@ mod tests {
         "1 → 2 ≠ 3 ≤ ∞ ™",
         "x²+y³=z⁴ H₂O",
         "\u{a0}\u{a0}a \u{a0} b\u{a0}",
+    ];
+
+    const EMOJI_LINES: [&str; 13] = [
+        "😀",
+        "See you at seven, don't be late! 😀",
+        "Привет 👋🏽 как дела?😀😀 Уже еду",
+        "(😀), 😀! 👩\u{200d}💻: ok",
+        "a👋b 😀\u{a0}😀 - 😀",
+        "I ❤\u{fe0f} it",
+        "🇯🇵🇯🇵 🇯 🇵🇯",
+        "1\u{fe0f}\u{20e3}2",
+        "21\u{fe0f}\u{20e3}",
+        "1\u{fe0f}\u{20e3}2\u{fe0f}1\u{fe0f}\u{20e3}",
+        "🏴\u{e0061}\u{e007f}🏴 x🏴\u{e0061}\u{e007f}.",
+        "👋 👩💻\u{a0}👋🏽👋",
+        "…😀… 5😀5 №😀",
     ];
 
     fn text_system(fonts: &[&'static [u8]]) -> CosmicTextSystem {
@@ -542,8 +698,73 @@ mod tests {
     }
 
     #[test]
+    fn lines_with_emoji_have_the_layout_of_cosmic_text() {
+        let text_system = text_system(&[PLEX, PLEX_SEMIBOLD, LILEX, EMOJI]);
+        let plex = font("IBM Plex Sans");
+        let with_fallback = Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["GpuiTestEmoji".into()])),
+            ..plex.clone()
+        };
+        let without_joining = with_features(plex.clone(), &[("ccmp", 0), ("kern", 0)]);
+        let semibold = Font {
+            weight: FontWeight::SEMIBOLD,
+            ..plex.clone()
+        };
+        let emoji = font("GpuiTestEmoji");
+        for text in EMOJI_LINES {
+            for font in [&plex, &semibold, &with_fallback] {
+                for size in [0.3, 13.7, 14.0, 250.0] {
+                    let is_simple = check(&text_system, text, size, &[(font, text.len())]);
+                    assert!(is_simple, "{text:?}");
+                }
+            }
+            check(&text_system, text, 14.0, &[(&without_joining, text.len())]);
+            // Emoji at the ends of runs, and runs that end within an emoji.
+            for (at, _) in text.char_indices() {
+                for other in [&plex, &semibold, &without_joining, &emoji] {
+                    let lens = [at, text.len() - at];
+                    check(
+                        &text_system,
+                        text,
+                        14.0,
+                        &[(&plex, lens[0]), (other, lens[1])],
+                    );
+                    check(
+                        &text_system,
+                        text,
+                        14.0,
+                        &[(other, lens[0]), (&plex, lens[1])],
+                    );
+                }
+            }
+        }
+        let text = "bold 😀 plain";
+        let runs = [(&semibold, "bold 😀".len()), (&plex, " plain".len())];
+        assert!(check(&text_system, text, 14.0, &runs));
+    }
+
+    #[test]
+    fn new_emoji_fonts_empty_the_cache_of_words() {
+        let mut system_db = cosmic_text::fontdb::Database::new();
+        system_db.load_font_data(EMOJI.to_vec());
+        let text_system =
+            CosmicTextSystem::from_locale_and_system_db("en-US".into(), system_db, "IBM Plex Sans");
+        text_system.add_fonts(vec![Cow::Borrowed(PLEX)]).unwrap();
+        let font_id = text_system.font_id(&font("IBM Plex Sans")).unwrap();
+        let mut state = text_system.0.write();
+        let mut layout = |text: &str| {
+            let len = text.len();
+            let layout = state.layout_simple_line(text, px(14.0), &[FontRun { len, font_id }]);
+            (layout.is_some(), state.simple_words.fonts.len())
+        };
+        assert_eq!(layout("word"), (true, 1));
+        assert_eq!(layout("word 😀"), (false, 0));
+        assert_eq!(layout("word 😀"), (true, 1));
+    }
+
+    #[test]
     fn other_lines_are_left_to_cosmic_text() {
-        let text_system = text_system(&[PLEX]);
+        let text_system = text_system(&[PLEX, LILEX, EMOJI]);
         let plex = font("IBM Plex Sans");
         for text in [
             "",
@@ -554,8 +775,18 @@ mod tests {
             "thin\u{2009}space",
             "a\u{200b}b",
             "©\u{fe0f}",
-            "👋",
             "\u{5d0}\u{5d1}",
+            // Not drawn as emoji, or not by this font.
+            "❤",
+            "😀\u{fe0e}",
+            "🎄",
+            "a\u{fe0f}",
+            "\u{5d0}\u{fe0f}",
+            // A line can break within these.
+            " \u{fe0f}",
+            "😀🏽",
+            // cosmic-text looks for joined punctuation in the font of the emoji.
+            "!#\u{fe0f}",
             // The font has none of these, but could draw the last one as an "O" with a mark.
             "漢字",
             "Ա",
@@ -610,6 +841,16 @@ mod tests {
             ));
             let clusters = format!("{ch}a{ch}{ch}").graphemes(true).count();
             assert_eq!(clusters, 4, "{ch:?}");
+        }
+        for ch in ('\0'..=char::MAX).filter(|&ch| can_be_in_emoji(ch)) {
+            let class = unicode_bidi::bidi_class(ch);
+            assert!(
+                matches!(class, BN | CS | EN | ES | ET | L | NSM | ON | WS),
+                "{ch:?} {class:?}"
+            );
+            assert!(!super::super::has_complex_script(
+                ch.encode_utf8(&mut [0; 4])
+            ));
         }
     }
 }
