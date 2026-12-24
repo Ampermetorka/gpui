@@ -500,7 +500,11 @@ impl Element for Img {
                         Some(_) => {
                             if let Some(fallback) = self.style.fallback.as_ref() {
                                 let mut element = fallback();
-                                replacement_id = Some(element.request_layout(window, cx));
+                                let text_style = style.text_style().cloned();
+                                replacement_id =
+                                    Some(window.with_text_style(text_style, |window| {
+                                        element.request_layout(window, cx)
+                                    }));
                                 layout_state.replacement = Some(element);
                             }
                             if let Some(state) = &mut state {
@@ -569,6 +573,8 @@ impl Element for Img {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        self.interactivity
+            .update_scroll_anchor(bounds.origin, window);
         self.interactivity.prepaint(
             global_id,
             inspector_id,

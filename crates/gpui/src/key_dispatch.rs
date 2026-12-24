@@ -1017,6 +1017,9 @@ impl DispatchNode {
 }
 
 #[cfg(test)]
+mod pending_input_tests;
+
+#[cfg(test)]
 mod tests {
     use crate::window::PENDING_INPUT_TIMEOUT;
     use crate::{

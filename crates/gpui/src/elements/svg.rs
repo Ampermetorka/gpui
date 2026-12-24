@@ -132,6 +132,8 @@ impl Element for Svg {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Hitbox> {
+        self.interactivity
+            .update_scroll_anchor(bounds.origin, window);
         self.interactivity.prepaint(
             global_id,
             inspector_id,
