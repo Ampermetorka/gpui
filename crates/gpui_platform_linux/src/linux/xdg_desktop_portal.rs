@@ -58,7 +58,7 @@ fn valid_setting_changes<T>(
 ) -> impl Stream<Item = ashpd::Result<T>> + Unpin {
     changes.filter(move |change| {
         if let Err(error) = change {
-            log::debug!("пропускаю обновление настройки портала {key}: {error:#}");
+            log::debug!("skipping an update of the portal setting {key}: {error:#}");
         }
         ready(change.is_ok())
     })
