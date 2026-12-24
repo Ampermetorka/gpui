@@ -199,6 +199,7 @@ impl Toasts {
 
         let sender = self.response_sender.clone();
         let response_tag = notification.tag.clone();
+        let actions = notification.actions.clone();
         toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
             move |_sender, arguments| {
                 let action_id = arguments
@@ -206,7 +207,7 @@ impl Toasts {
                     .and_then(|arguments| arguments.cast::<ToastActivatedEventArgs>().ok())
                     .and_then(|arguments| arguments.Arguments().ok())
                     .filter(|arguments| !arguments.is_empty())
-                    .map(|arguments| SharedString::from(arguments.to_string()));
+                    .and_then(|arguments| action_id(&actions, &arguments.to_string()));
                 sender
                     .unbounded_send(SystemNotificationResponse {
                         tag: response_tag.clone(),
@@ -268,6 +269,25 @@ impl Toasts {
     }
 }
 
+#[cfg(test)]
+mod action_id_tests;
+
+/// XML can't hold every character of an ID, so the toast names an action by its index.
+fn indexed(
+    actions: &[gpui::SystemNotificationAction],
+) -> impl Iterator<Item = gpui::SystemNotificationAction> {
+    let actions = actions.iter().enumerate();
+    actions.map(|(index, action)| gpui::SystemNotificationAction {
+        id: index.to_string().into(),
+        label: action.label.clone(),
+    })
+}
+
+fn action_id(actions: &[gpui::SystemNotificationAction], argument: &str) -> Option<SharedString> {
+    let index: usize = argument.parse().ok()?;
+    Some(actions.get(index)?.id.clone())
+}
+
 fn toast_document(notification: &SystemNotification) -> windows::core::Result<XmlDocument> {
     let document = XmlDocument::new()?;
     let toast = document.CreateElement(h!("toast"))?;
@@ -287,7 +307,7 @@ fn toast_document(notification: &SystemNotification) -> windows::core::Result<Xm
     if !notification.actions.is_empty() {
         let actions = document.CreateElement(h!("actions"))?;
         toast.AppendChild(&actions)?;
-        for action in &notification.actions {
+        for action in indexed(&notification.actions) {
             let action_element = document.CreateElement(h!("action"))?;
             action_element.SetAttribute(h!("content"), &xml_text(&action.label))?;
             action_element.SetAttribute(h!("arguments"), &action.id.as_ref().into())?;

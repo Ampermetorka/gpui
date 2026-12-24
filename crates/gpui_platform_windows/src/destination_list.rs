@@ -7,14 +7,11 @@ use windows::{
     Win32::{
         Foundation::{E_ACCESSDENIED, PROPERTYKEY},
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, StructuredStorage::PROPVARIANT},
-        UI::{
-            Controls::INFOTIPSIZE,
-            Shell::{
-                Common::{IObjectArray, IObjectCollection},
-                DestinationList, EnumerableObjectCollection, ICustomDestinationList, IShellLinkW,
-                PropertiesSystem::IPropertyStore,
-                ShellLink,
-            },
+        UI::Shell::{
+            Common::{IObjectArray, IObjectCollection},
+            DestinationList, EnumerableObjectCollection, ICustomDestinationList, IShellLinkW,
+            PropertiesSystem::IPropertyStore,
+            ShellLink,
         },
     },
     core::{GUID, HSTRING, Interface},
@@ -162,25 +159,49 @@ fn create_destination_list() -> anyhow::Result<(ICustomDestinationList, Vec<Smal
     let mut removed = Vec::with_capacity(count as usize);
     for i in 0..count {
         let shell_link: IShellLinkW = unsafe { user_removed.GetAt(i)? };
-        let description = {
-            // INFOTIPSIZE is the maximum size of the buffer
-            // see https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishelllinkw-getdescription
-            let mut buffer = [0u16; INFOTIPSIZE as usize];
-            unsafe { shell_link.GetDescription(&mut buffer)? };
-            // Counted here rather than with ICU's `u_strlen`, which would make every app need
-            // `icuuc.dll` to start, only for this.
-            let len = buffer
-                .iter()
-                .position(|&unit| unit == 0)
-                .unwrap_or(buffer.len());
-            String::from_utf16_lossy(&buffer[..len])
-        };
-        let args = description.split('\n').map(PathBuf::from).collect();
-
-        removed.push(args);
+        // The description would cut long paths, so two folders could look the same.
+        let folders = folders_in_arguments(&link_arguments(&shell_link)?);
+        if !folders.is_empty() {
+            removed.push(folders);
+        }
     }
 
     Ok((list, removed))
+}
+
+#[cfg(test)]
+mod removed_folder_tests;
+
+fn link_arguments(link: &IShellLinkW) -> anyhow::Result<Vec<u16>> {
+    // A shortcut stores the length of its arguments in 16 bits.
+    let mut buffer = vec![0; u16::MAX as usize + 1];
+    // SAFETY: The link belongs to the calling thread's COM apartment.
+    unsafe { link.GetArguments(&mut buffer)? };
+    // Counted here rather than with ICU's `u_strlen`, which would make every app need
+    // `icuuc.dll` to start, only for this.
+    let length = buffer.iter().position(|&unit| unit == 0);
+    buffer.truncate(length.unwrap_or(buffer.len()));
+    Ok(buffer)
+}
+
+/// Reads the quoted paths that `add_recent_folders` writes. A path can't contain a quote, and
+/// backslashes before the closing one may be doubled.
+fn folders_in_arguments(arguments: &[u16]) -> SmallVec<[PathBuf; 2]> {
+    use std::os::windows::ffi::OsStringExt as _;
+
+    arguments
+        .split(|&unit| unit == u16::from(b'"'))
+        .skip(1)
+        .step_by(2)
+        .map(|path| {
+            let backslashes = path
+                .iter()
+                .rev()
+                .take_while(|&&unit| unit == u16::from(b'\\'))
+                .count();
+            std::ffi::OsString::from_wide(&path[..path.len() - backslashes / 2]).into()
+        })
+        .collect()
 }
 
 fn add_dock_menu(list: &ICustomDestinationList, dock_menus: &[SharedString]) -> anyhow::Result<()> {

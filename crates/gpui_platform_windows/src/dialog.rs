@@ -313,6 +313,18 @@ fn file_open_dialog(options: PathPromptOptions, window: HWND) -> Result<Option<V
     Ok(Some(paths))
 }
 
+#[cfg(test)]
+mod save_dialog_tests;
+
+/// The app gets the chosen place as a path, which This PC or a phone don't have.
+fn require_file_system(dialog: &IFileSaveDialog) -> Result<()> {
+    use windows::Win32::UI::Shell::FOS_FORCEFILESYSTEM;
+
+    // SAFETY: The dialog belongs to the calling thread.
+    unsafe { dialog.SetOptions(dialog.GetOptions()? | FOS_FORCEFILESYSTEM) }?;
+    Ok(())
+}
+
 fn file_save_dialog(
     directory: PathBuf,
     suggested_name: Option<String>,
@@ -338,6 +350,7 @@ fn file_save_dialog(
         pszName: w!("All files"),
         pszSpec: w!("*.*"),
     }];
+    require_file_system(&dialog)?;
     // SAFETY: The filters and owner live through Show. GetResult follows a successful Show.
     let item = unsafe {
         dialog.SetFileTypes(&filters)?;
