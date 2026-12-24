@@ -24,7 +24,7 @@ impl WgpuHeadlessRenderer {
             "One padded row needs {stride} bytes, limit is {limit}"
         );
 
-        // Равномерные полосы уменьшают размер буфера при том же числе копирований.
+        // Even strips need a smaller buffer for the same number of copies.
         let copies = height.div_ceil(rows as u32);
         let rows_per_copy = height.div_ceil(copies);
         let image = self.read_strips(texture, row, stride, rows_per_copy);

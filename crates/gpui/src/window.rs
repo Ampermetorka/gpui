@@ -15847,7 +15847,7 @@ mod tests {
             .as_ref()
             .scheduler()
             .as_test()
-            .expect("тестовый планировщик")
+            .expect("test scheduler")
             .clock();
         clock.advance(Duration::from_millis(250));
         cx.run_until_parked();

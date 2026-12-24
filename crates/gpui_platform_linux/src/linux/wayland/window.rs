@@ -163,8 +163,8 @@ const FRACTIONAL_SCALE_DENOMINATOR: f32 = 120.0;
 
 fn toplevel_scale(numerator: u32) -> f32 {
     let scale = numerator as f32 / FRACTIONAL_SCALE_DENOMINATOR;
-    // Округление масштаба вниз сдвигает границу в полпикселя влево
-    // и при выделении буфера, и при отрисовке правого края окна.
+    // A scale rounded down moves an edge at half a pixel to the left, both when
+    // allocating the buffer and when drawing the right edge of the window.
     if f64::from(scale) * f64::from(FRACTIONAL_SCALE_DENOMINATOR) < f64::from(numerator) {
         scale.next_up()
     } else {
@@ -173,8 +173,8 @@ fn toplevel_scale(numerator: u32) -> f32 {
 }
 
 fn toplevel_viewport_size(size: Size<Pixels>) -> Size<Pixels> {
-    // set_destination и xdg_surface принимают целые координаты. Раскладка
-    // и буфер должны исходить из того же размера, который получит композитор.
+    // set_destination and xdg_surface take whole coordinates. The layout and the
+    // buffer have to start from the same size that the compositor gets.
     size.map(|length| length.floor().max(px(1.0)))
 }
 
@@ -870,7 +870,7 @@ impl WaylandWindowState {
             WindowDecorations::Client => {
                 let inset = self.client_inset.unwrap_or(px(0.0));
                 if self.has_toplevel_viewport() {
-                    // Один и тот же целый отступ при добавлении и вычитании рамки.
+                    // Use the same whole inset for adding and removing the frame.
                     inset.round()
                 } else {
                     inset

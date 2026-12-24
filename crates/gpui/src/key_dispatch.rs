@@ -3216,7 +3216,7 @@ mod tests {
             .as_ref()
             .scheduler()
             .as_test()
-            .expect("тестовый планировщик")
+            .expect("test scheduler")
             .clock();
         clock.advance(PENDING_INPUT_TIMEOUT / 2);
         cx.run_until_parked();

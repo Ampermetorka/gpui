@@ -316,7 +316,9 @@ mod image_tests {
 
         // Decode on another thread, so that a decoder stuck in a loop fails the test.
         let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || sender.send(decode(&bytes, 0, 4)));
+        std::thread::spawn(move || {
+            let _ = sender.send(decode(&bytes, 0, 4));
+        });
         let image = receiver
             .recv_timeout(Duration::from_secs(60))
             .expect("decoding should finish")

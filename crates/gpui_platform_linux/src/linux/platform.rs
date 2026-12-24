@@ -3167,11 +3167,11 @@ mod display_mode_tests {
             xkb::KEYMAP_FORMAT_TEXT_V1,
             xkb::COMPILE_NO_FLAGS,
         )
-        .expect("раскладка должна компилироваться");
+        .expect("the keymap should compile");
         let mut state = State::new(&keymap);
 
         for (name, expected) in [("AD08", Some("ij")), ("RTRN", None), ("DELE", None)] {
-            let code = keymap.key_by_name(name).expect("клавиша есть в раскладке");
+            let code = keymap.key_by_name(name).expect("the keymap has the key");
             state.update_key(code, xkb::KeyDirection::Down);
             let keystroke = keystroke_from_xkb(&state, modifiers_from_xkb(&state), code);
             assert_eq!(keystroke.key_char.as_deref(), expected, "{name}");

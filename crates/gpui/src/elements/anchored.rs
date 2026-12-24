@@ -282,7 +282,7 @@ impl Element for Anchored {
             AnchoredFitMode::SnapToWindow | AnchoredFitMode::SwitchAnchor => Edges::default(),
         };
 
-        // Геометрия после подгонки задаёт сдвиг от фактических границ детей.
+        // The fitted bounds give the shift from where the children actually are.
         let bounds = children_bounds;
 
         // Snap the horizontal edges of the anchored element to the horizontal edges of the window if

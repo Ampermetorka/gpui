@@ -531,7 +531,7 @@ pub(crate) struct WaylandClientState {
     loop_handle: LoopHandle<'static, ()>,
     cursor_style: Option<CursorStyle>,
     cursor_hidden_window: Option<WaylandWindowStatePtr>,
-    // После скрытия возможна стандартная стрелка без явного cursor_style.
+    // A cursor shown again can be the default arrow even without a cursor_style.
     raster_cursor: Option<(CursorStyle, i32)>,
     clipboard: Clipboard,
     data_offers: Vec<DataOffer<WlDataOffer>>,
@@ -2210,8 +2210,8 @@ impl Dispatch<wl_surface::WlSurface, ()> for WaylandClientStatePtr {
         _: &QueueHandle<Self>,
     ) {
         let client = this.get_client();
-        // Масштаб известен после обработки события. При возврате на тот же
-        // монитор идентификатор дисплея может не измениться.
+        // The scale is known once the event is handled. The display ID can stay the
+        // same when the surface comes back to the same monitor.
         let _refresh_cursor = matches!(
             event,
             wl_surface::Event::Enter { .. } | wl_surface::Event::Leave { .. }
@@ -4279,6 +4279,60 @@ mod tests {
             .set_appearance(WindowAppearance::Dark);
         assert_eq!(observed.get(), Some(true));
         assert_eq!(window.appearance(), WindowAppearance::Dark);
+    }
+
+    #[test]
+    fn the_cursor_follows_the_scale_of_its_output() {
+        let client = TestClient::connect_with(&[RegistryEvent::Global(100, "wl_output", 4)], &[]);
+        let output = {
+            let mut state = client.wayland.0.borrow_mut();
+            for output in state.in_progress_outputs.values_mut() {
+                output.position = Some(Point::default());
+                output.size = Some(size(DevicePixels(1920), DevicePixels(1080)));
+            }
+            state.cursor_shape_device = None;
+            state.wl_outputs[&state.output_globals[&100]].clone()
+        };
+        client.send(&output, wl_output::Event::Done);
+        let window = client.open_window();
+        let surface = window.0.surface();
+        client.send(
+            &surface,
+            wl_surface::Event::Enter {
+                output: output.clone(),
+            },
+        );
+        let seat = client.state().wl_seat.clone();
+        client.send(
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::Pointer),
+            },
+        );
+        let pointer = client.state().wl_pointer.clone().expect("a pointer");
+        client.send(
+            &pointer,
+            wl_pointer::Event::Enter {
+                serial: 1,
+                surface,
+                surface_x: 10.0,
+                surface_y: 10.0,
+            },
+        );
+        client.wayland.set_cursor_style(CursorStyle::IBeam);
+        let cursor = || client.state().raster_cursor;
+        assert_eq!(cursor(), Some((CursorStyle::IBeam, 1)));
+
+        for factor in [2, 1] {
+            client.send(&output, wl_output::Event::Scale { factor });
+            client.send(&output, wl_output::Event::Done);
+            assert_eq!(cursor(), Some((CursorStyle::IBeam, factor)));
+        }
+
+        client.wayland.hide_cursor_until_mouse_moves();
+        client.send(&output, wl_output::Event::Scale { factor: 2 });
+        client.send(&output, wl_output::Event::Done);
+        assert_eq!(cursor(), Some((CursorStyle::IBeam, 1)));
     }
 
     #[test]

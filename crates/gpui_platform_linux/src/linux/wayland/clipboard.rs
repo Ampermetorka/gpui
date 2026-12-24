@@ -206,7 +206,7 @@ impl Clipboard {
     }
 
     pub(super) fn set(&mut self, item: ClipboardItem) {
-        // Запрос к прежнему источнику может прийти до его отмены композитором.
+        // A request to the previous source can arrive before the compositor cancels it.
         if let Some(source) = self.source.as_ref()
             && let Some(previous) = self.contents.take()
         {
@@ -214,8 +214,8 @@ impl Clipboard {
                 .entry(source.protocol_id())
                 .or_insert_with(|| (source.clone(), self.generation, previous));
         }
-        // Номер объекта Wayland может повториться раньше, чем менеджер
-        // буфера забудет сохранённую MIME-метку.
+        // Wayland can reuse an object ID before a clipboard manager forgets the
+        // MIME marker that it saved.
         self.generation = self.generation.wrapping_add(1);
         self.contents = Some(item);
         self.contents_unannounced = true;
@@ -227,7 +227,7 @@ impl Clipboard {
     }
 
     pub(super) fn set_offer(&mut self, data_offer: Option<DataOffer<WlDataOffer>>) {
-        // При потере фокуса offer исчезает, но источник всё ещё обслуживает вставку.
+        // The offer goes away with the focus, but the source still serves pastes.
         if let Some(id) = data_offer
             .as_ref()
             .and_then(|offer| self.offered_source(offer))
@@ -260,8 +260,8 @@ impl Clipboard {
     /// The mime types to offer for `item`: its image's, then text.
     pub(super) fn mime_types(item: &ClipboardItem) -> impl Iterator<Item = String> + use<> {
         let image = clipboard_image(item).map(|image| image.format.mime_type().to_owned());
-        // ClipboardItem::text собирает строки и пути целиком. До запроса
-        // данных получателем достаточно проверить, есть ли непустой текст.
+        // ClipboardItem::text joins all strings and paths. Until a client asks
+        // for the data, it is enough to know that some text is not empty.
         let has_text = item.entries().iter().any(|entry| match entry {
             gpui::ClipboardEntry::String(text) => !text.text().is_empty(),
             gpui::ClipboardEntry::ExternalPaths(paths) => paths
@@ -284,8 +284,8 @@ impl Clipboard {
     }
 
     fn offered_source(&self, offer: &DataOffer<WlDataOffer>) -> Option<&SourceId> {
-        // Менеджер буфера может повторить старую метку. Без живого источника
-        // текст и изображения нужно запросить у самого менеджера.
+        // A clipboard manager can repeat an old marker. Without a live source,
+        // the text and images have to come from the manager itself.
         offer.mime_types.iter().find_map(|mime| {
             let (id, generation) = mime
                 .strip_prefix(&self.self_mime)?
@@ -309,8 +309,8 @@ impl Clipboard {
         queue: &wayland_client::QueueHandle<super::WaylandClientStatePtr>,
     ) {
         if let Some(previous) = self.source.replace(source) {
-            // Композитор может отклонить set_selection без cancelled. К моменту
-            // ответа на sync уже обработаны все запросы до смены источника.
+            // The compositor can reject set_selection without sending cancelled. By the time
+            // it answers the sync, all requests from before the change have been handled.
             self.connection
                 .display()
                 .sync(queue, RetiredSource(previous));
@@ -318,8 +318,8 @@ impl Clipboard {
     }
 
     pub(super) fn retire_source(&mut self, source: &SourceId) {
-        // sync не подтверждает смену владельца. Подтверждённый источник
-        // оставляем до cancelled, даже если следующий запрос отклонён.
+        // The sync does not confirm a new owner. Keep a confirmed source until it is
+        // cancelled, even if the next request was rejected.
         if self.confirmed_source.as_ref() != Some(source) {
             self.remove_snapshot(source);
         }
@@ -563,7 +563,7 @@ mod tests {
             vec![paths(&[])],
             vec![paths(&["", ""]), empty(), image()],
             vec![empty(), String::from(" ").into()],
-            vec![image(), paths(&["", "/файл"])],
+            vec![image(), paths(&["", "/file"])],
             vec![paths(&[""]), paths(&["/file"]), empty()],
         ] {
             let item = ClipboardItem { entries };
@@ -757,13 +757,13 @@ mod tests {
     fn clipboard_contents_follow_the_source_that_offered_them() {
         use wayland_client::Proxy as _;
 
-        let (client, _server) = UnixStream::pair().expect("сокеты Wayland");
-        let connection = Connection::from_socket(client).expect("соединение Wayland");
+        let (client, _server) = UnixStream::pair().expect("Wayland sockets");
+        let connection = Connection::from_socket(client).expect("Wayland connection");
         let queue = connection.new_event_queue::<super::super::WaylandClientStatePtr>();
         let first_source = connection.display().id();
         let second_source = SourceId::null();
         let offer = WlDataOffer::inert(connection.backend().downgrade());
-        let mut event_loop = calloop::EventLoop::try_new().expect("цикл событий");
+        let mut event_loop = calloop::EventLoop::try_new().expect("event loop");
         let mut clipboard = Clipboard::new(connection, event_loop.handle());
         clipboard.set(ClipboardItem::new_string("one".into()));
         clipboard.bind_source(first_source.clone(), &queue.handle());
@@ -777,14 +777,14 @@ mod tests {
         clipboard.retire_source(&first_source);
 
         let mut receive = |id| {
-            let (writer, mut reader) = UnixStream::pair().expect("канал вставки");
-            reader.set_nonblocking(true).expect("неблокирующее чтение");
+            let (writer, mut reader) = UnixStream::pair().expect("paste pipe");
+            reader.set_nonblocking(true).expect("nonblocking reads");
             clipboard.send(id, "UTF8_STRING".into(), writer.into());
             event_loop
                 .dispatch(std::time::Duration::ZERO, &mut ())
-                .expect("запись");
+                .expect("write");
             let mut text = String::new();
-            std::io::Read::read_to_string(&mut reader, &mut text).expect("текст");
+            std::io::Read::read_to_string(&mut reader, &mut text).expect("text");
             text
         };
         assert_eq!(receive(&first_source), "one");
@@ -804,8 +804,8 @@ mod tests {
         assert_eq!(clipboard.source_contents(&second_source), None);
         assert_eq!(clipboard.contents.as_ref(), Some(&second_item));
 
-        // После delete_id Wayland может снова выдать тот же номер объекта.
-        // Менеджер буфера сохранил метку первого сообщения вместе с текстом.
+        // Wayland can hand out the same object ID again after delete_id.
+        // The clipboard manager saved the marker of the first message with its text.
         clipboard.set(ClipboardItem::new_string("three".into()));
         clipboard.bind_source(first_source.clone(), &queue.handle());
         assert_eq!(clipboard.offered_source(&accepted), None);

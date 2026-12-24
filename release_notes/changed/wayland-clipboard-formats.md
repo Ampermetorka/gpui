@@ -1,1 +1,1 @@
-gpui_platform_linux: В Wayland при объявлении форматов буфера обмена больше не создаётся временная копия текста или списка путей.
+gpui_platform_linux: Offering clipboard formats on Wayland no longer makes a temporary copy of the text or paths.

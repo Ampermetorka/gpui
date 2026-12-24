@@ -366,7 +366,7 @@ impl<K> TreeSet<K>
 where
     K: Clone + Ord,
 {
-    /// В упорядоченном входе оставляет последний из равных ключей, как при повторных вставках.
+    /// Keeps the last of equal keys in ordered input, like repeated inserts.
     pub fn from_ordered_entries(entries: impl IntoIterator<Item = K>) -> Self {
         let mut entries = entries.into_iter().peekable();
         let distinct = std::iter::from_fn(|| {
