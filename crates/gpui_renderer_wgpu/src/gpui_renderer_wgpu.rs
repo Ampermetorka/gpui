@@ -2,6 +2,8 @@
 
 mod cosmic_text_system;
 mod paint_graph;
+#[cfg(test)]
+mod surface_size_tests;
 mod wgpu_atlas;
 mod wgpu_context;
 mod wgpu_renderer;

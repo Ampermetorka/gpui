@@ -14,6 +14,8 @@ mod system_notifications;
 mod text_system;
 #[cfg(feature = "wayland")]
 mod wayland;
+#[cfg(all(test, feature = "x11"))]
+mod window_bounds_tests;
 #[cfg(feature = "x11")]
 mod x11;
 

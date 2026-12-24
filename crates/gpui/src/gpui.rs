@@ -66,6 +66,8 @@ mod styled;
 mod subscription;
 mod svg_renderer;
 mod taffy;
+#[cfg(test)]
+mod text_style_tests;
 mod text_system;
 mod transformation;
 mod util;
