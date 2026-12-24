@@ -6933,10 +6933,14 @@ impl Window {
             return;
         }
 
-        let is_rectangle =
-            quad.border_widths == Edges::default() && quad.corner_radii == Corners::default();
-        if has_background && is_rectangle {
-            self.rendered_frame.insert_primitive(quad);
+        // Splitting a small box costs more than shading its interior saves, and the scene
+        // culls nothing behind one that is smaller than this.
+        let is_small = quad.bounds.size.width.0 < 65.5 || quad.bounds.size.height.0 < 65.5;
+        if !has_border && (quad.corner_radii == Corners::default() || is_small) {
+            self.rendered_frame.insert_primitive(Quad {
+                border_widths: Edges::default(),
+                ..quad
+            });
             return;
         }
 
@@ -7884,8 +7888,10 @@ impl Window {
             .unwrap()
             .layout_bounds(layout_id, scale_factor)
             .map(Into::into);
-        let snapped_offset = self.pixel_snap_point(self.element_offset());
-        bounds.origin += snapped_offset;
+        if !self.element_offset_stack.is_empty() {
+            let snapped_offset = self.pixel_snap_point(self.element_offset());
+            bounds.origin += snapped_offset;
+        }
         bounds
     }
 

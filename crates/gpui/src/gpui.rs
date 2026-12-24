@@ -74,6 +74,9 @@ mod util;
 mod view;
 mod window;
 
+#[cfg(test)]
+mod quad_insert_tests;
+
 #[cfg(feature = "profiler")]
 mod debug_overlay;
 #[cfg(feature = "profiler")]
