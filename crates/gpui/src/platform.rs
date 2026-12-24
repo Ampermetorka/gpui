@@ -4406,6 +4406,9 @@ mod atlas_tests {
 }
 
 #[cfg(test)]
+mod mapped_keystroke_tests;
+
+#[cfg(test)]
 mod frame_signal_tests {
     use super::*;
 

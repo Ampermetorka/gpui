@@ -320,6 +320,9 @@ impl<'a> ShapedLineCursor<'a> {
             self.run_index += 1;
             self.glyph_index = 0;
         }
+        if byte_index == 0 {
+            next_x = Pixels::ZERO;
+        }
         let mut decorations = SmallVec::new();
         while let Some(decoration) = self.line.decoration_runs.get(self.decoration_index)
             && (self.decoration_offset < byte_index as u32
@@ -960,6 +963,9 @@ fn paint_line_background(
         Ok(())
     })
 }
+
+#[cfg(test)]
+mod empty_prefix_tests;
 
 #[cfg(test)]
 mod tests {

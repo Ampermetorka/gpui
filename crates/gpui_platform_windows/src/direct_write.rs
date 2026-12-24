@@ -1227,16 +1227,7 @@ impl DirectWriteState {
                 underline_thickness: metrics.Base.underlineThickness as _,
                 cap_height: metrics.Base.capHeight as _,
                 x_height: metrics.Base.xHeight as _,
-                bounding_box: Bounds {
-                    origin: Point {
-                        x: metrics.glyphBoxLeft as _,
-                        y: metrics.glyphBoxBottom as _,
-                    },
-                    size: Size {
-                        width: (metrics.glyphBoxRight - metrics.glyphBoxLeft) as _,
-                        height: (metrics.glyphBoxTop - metrics.glyphBoxBottom) as _,
-                    },
-                },
+                bounding_box: font_bounding_box(&metrics),
             }
         }
     }
@@ -2938,12 +2929,28 @@ fn glyphless_layout(text: &str, font_size: Pixels) -> LineLayout {
     }
 }
 
+fn font_bounding_box(metrics: &DWRITE_FONT_METRICS1) -> Bounds<f32> {
+    Bounds::from_corners(
+        Point::new(
+            f32::from(metrics.glyphBoxLeft),
+            f32::from(metrics.glyphBoxBottom),
+        ),
+        Point::new(
+            f32::from(metrics.glyphBoxRight),
+            f32::from(metrics.glyphBoxTop),
+        ),
+    )
+}
+
 fn is_line_separator(character: char) -> bool {
     matches!(
         character,
         '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
     )
 }
+
+#[cfg(test)]
+mod font_bounds_tests;
 
 #[cfg(test)]
 mod tests {

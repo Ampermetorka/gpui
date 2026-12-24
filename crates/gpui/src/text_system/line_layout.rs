@@ -967,7 +967,7 @@ impl LineLayout {
     /// - `font_size`, `ascent`, and `descent` are copied to both halves.
     pub fn split_at(&self, byte_index: usize) -> (LineLayout, LineLayout) {
         let ordered = self.is_byte_ordered();
-        let x_offset = if ordered {
+        let x_offset = if ordered && byte_index != 0 {
             self.x_for_index(byte_index)
         } else {
             Pixels::ZERO

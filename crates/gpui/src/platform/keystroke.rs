@@ -395,11 +395,17 @@ impl KeybindingKeystroke {
 
     /// Sets the modifiers. On Windows this modifies both `inner.modifiers` and `display_modifiers`.
     pub fn set_modifiers(&mut self, modifiers: Modifiers) {
-        self.inner.modifiers = modifiers;
         #[cfg(target_os = "windows")]
-        {
+        let modifiers = {
+            // Shift may already be part of the mapped key, as in Shift+2 producing @.
+            let shift_in_key = self.display_modifiers.shift && !self.inner.modifiers.shift;
             self.display_modifiers = modifiers;
-        }
+            Modifiers {
+                shift: modifiers.shift && !shift_in_key,
+                ..modifiers
+            }
+        };
+        self.inner.modifiers = modifiers;
     }
 
     /// Sets the key. On Windows this modifies both `inner.key` and `display_key`.

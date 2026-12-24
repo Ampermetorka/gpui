@@ -758,13 +758,13 @@ impl ScrollDelta {
     pub fn coalesce(self, other: ScrollDelta) -> ScrollDelta {
         match (self, other) {
             (ScrollDelta::Pixels(a), ScrollDelta::Pixels(b)) => {
-                let x = if a.x.signum() == b.x.signum() {
+                let x = if b.x == Pixels::ZERO || a.x.signum() == b.x.signum() {
                     a.x + b.x
                 } else {
                     b.x
                 };
 
-                let y = if a.y.signum() == b.y.signum() {
+                let y = if b.y == Pixels::ZERO || a.y.signum() == b.y.signum() {
                     a.y + b.y
                 } else {
                     b.y
@@ -774,13 +774,13 @@ impl ScrollDelta {
             }
 
             (ScrollDelta::Lines(a), ScrollDelta::Lines(b)) => {
-                let x = if a.x.signum() == b.x.signum() {
+                let x = if b.x == 0.0 || a.x.signum() == b.x.signum() {
                     a.x + b.x
                 } else {
                     b.x
                 };
 
-                let y = if a.y.signum() == b.y.signum() {
+                let y = if b.y == 0.0 || a.y.signum() == b.y.signum() {
                     a.y + b.y
                 } else {
                     b.y
@@ -1032,6 +1032,9 @@ impl PlatformInput {
         }
     }
 }
+
+#[cfg(test)]
+mod scroll_delta_tests;
 
 #[cfg(test)]
 mod test {
