@@ -662,7 +662,7 @@ impl std::fmt::Debug for Subscription {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{EmptyView, Global, TestApp, TestAppContext};
+    use crate::{EmptyView, Global, TestAppContext};
 
     #[test]
     fn remove_skips_subscribers_dropped_by_an_earlier_callback() {
@@ -959,7 +959,7 @@ mod tests {
         struct TestGlobal;
         impl Global for TestGlobal {}
 
-        let mut app = TestApp::new();
+        let mut app = TestAppContext::single();
         app.set_global(TestGlobal);
 
         let observer_a_count = Rc::new(Cell::new(0usize));
@@ -1010,7 +1010,7 @@ mod tests {
         struct TestGlobal;
         impl Global for TestGlobal {}
 
-        let mut app = TestApp::new();
+        let mut app = TestAppContext::single();
         app.set_global(TestGlobal);
 
         let observer_b_count = Rc::new(Cell::new(0usize));
@@ -1050,7 +1050,7 @@ mod tests {
         struct TestGlobal;
         impl Global for TestGlobal {}
 
-        let mut app = TestApp::new();
+        let mut app = TestAppContext::single();
         app.set_global(TestGlobal);
 
         let count = Rc::new(Cell::new(0usize));
@@ -1079,7 +1079,7 @@ mod tests {
         struct Setting(usize);
         impl Global for Setting {}
 
-        let mut app = TestApp::new();
+        let mut app = TestAppContext::single();
         app.set_global(Setting(1));
         let values = Rc::new(RefCell::new(Vec::new()));
         let _subscription = app.update(|cx| {
@@ -1107,7 +1107,7 @@ mod tests {
         struct Setting(bool);
         impl Global for Setting {}
 
-        let mut app = TestApp::new();
+        let mut app = TestAppContext::single();
         let _first = app.update(|cx| {
             cx.observe_global::<Setting>(|cx| {
                 if !cx.global::<Setting>().0 {
@@ -1132,7 +1132,7 @@ mod tests {
         struct TestGlobal;
         impl Global for TestGlobal {}
 
-        let mut app = TestApp::new();
+        let mut app = TestAppContext::single();
         app.set_global(TestGlobal);
 
         let count = Rc::new(Cell::new(0usize));

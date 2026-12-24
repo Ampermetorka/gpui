@@ -1,6 +1,5 @@
 use std::{
     cell::{OnceCell, RefCell},
-    future::Future,
     rc::Rc,
     sync::{
         Arc,
@@ -14,13 +13,11 @@ pub use bench_metrics::{BenchMeasurement, CountingAllocator, MetricReport};
 use hdrhistogram::Histogram;
 
 use crate::{
-    AnyView, AnyWindowHandle, App, AppCell, AppContext, AssetSource, BackgroundExecutor, Bounds,
-    Context, Empty, Entity, EntityId, Focusable, ForegroundExecutor, Global, GpuStats,
-    GpuStatsUnsupported, Pixels, PlatformHeadlessRenderer, PlatformTextSystem, Render, Reservation,
-    Size, SvgRenderer, Task, ThreadedDispatcher, VisualContext, Window, WindowBounds, WindowHandle,
-    WindowOptions,
-    app::GpuiBorrow,
-    platform::{HeadlessRendererFactory, TestPlatform},
+    AnyWindowHandle, App, AppContext, Application, ApplicationHandle, AssetSource,
+    BackgroundExecutor, Bounds, Context, Empty, Entity, ForegroundExecutor, GpuStats,
+    GpuStatsUnsupported, HeadlessRendererFactory, Pixels, PlatformTextSystem, Render, Size, Task,
+    ThreadedDispatcher, Window, WindowBounds, WindowContext, WindowOptions,
+    platform::{HeadlessRendererFn, TestPlatform},
     profiler::{
         self, FrameEvent, FrameTimingCollector,
         journal::{ForegroundEvent, ForegroundJournalCollector, ForegroundJournalEntry},
@@ -33,7 +30,7 @@ use crate::{
 #[derive(Clone)]
 pub struct BenchPlatform {
     text_system: Arc<dyn PlatformTextSystem>,
-    headless_renderer_factory: Option<Rc<HeadlessRendererFactory>>,
+    headless_renderer_factory: Option<Rc<HeadlessRendererFn>>,
     dispatcher: Arc<ThreadedDispatcher>,
 }
 
@@ -53,13 +50,9 @@ pub struct BenchPlatform {
 /// `gpui_platform::current_headless_renderer`. When present, scenes drawn by
 /// benchmarks are rasterized through the real sprite atlas and submitted to
 /// the GPU on present, so quad/sprite regressions show up in measurements.
-/// When `None`, presenting discards the scene. Currently only macOS provides
-/// a headless renderer (Metal), so GPU submission is excluded from benchmark
-/// measurements on other platforms.
+/// When no renderer is available, presenting discards the scene.
 pub fn bench_platform(
-    headless_renderer_factory: Option<
-        Box<dyn Fn() -> anyhow::Result<Option<Box<dyn PlatformHeadlessRenderer>>>>,
-    >,
+    headless_renderer_factory: Option<HeadlessRendererFactory>,
     text_system: Arc<dyn PlatformTextSystem>,
 ) -> BenchPlatform {
     thread_local! {
@@ -600,10 +593,8 @@ where
 /// `Bencher` API.
 #[derive(Clone)]
 pub struct BenchAppContext<'a, 'measurement> {
-    app: Rc<AppCell>,
+    app: ApplicationHandle,
     platform: Rc<TestPlatform>,
-    background_executor: BackgroundExecutor,
-    foreground_executor: ForegroundExecutor,
     dispatcher: Arc<ThreadedDispatcher>,
     benchmark_name: Option<&'static str>,
     bencher: Rc<RefCell<Option<&'a mut criterion::Bencher<'measurement, BenchMeasurement>>>>,
@@ -642,25 +633,24 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         report: BenchReport,
     ) -> Self {
         let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
-        let platform = TestPlatform::with_platform(
-            foreground_executor.clone(),
+        let platform = TestPlatform::with_resources(
+            foreground_executor,
             text_system,
             headless_renderer_factory,
         );
-        let background_executor = foreground_executor.background_executor();
-        let asset_source = Arc::new(());
         // Benchmark setup must not make accidental network requests. The
         // production `BlockedHttpClient` reports them without enabling a
         // configurable test double through `test-support`.
         let http_client: Arc<dyn http_client::HttpClient> =
             Arc::new(http_client::BlockedHttpClient::new());
-        let app = App::new_app(platform.clone(), asset_source, http_client);
+        let app = Application::with_platform(platform.clone())
+            .with_http_client(http_client)
+            .with_quit_mode(crate::QuitMode::Explicit)
+            .run_embedded(|_| {});
 
         Self {
             app,
             platform,
-            background_executor,
-            foreground_executor,
             dispatcher,
             benchmark_name,
             bencher: Rc::new(RefCell::new(Some(bencher))),
@@ -675,24 +665,22 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
 
     /// Returns the background executor used by this benchmark app.
     pub fn background_executor(&self) -> &BackgroundExecutor {
-        &self.background_executor
+        self.app.background_executor()
     }
 
     /// Returns the foreground executor used by this benchmark app.
     pub fn foreground_executor(&self) -> &ForegroundExecutor {
-        &self.foreground_executor
+        self.app.foreground_executor()
     }
 
     /// Updates the app and flushes synchronous GPUI effects afterward.
     pub fn update<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
-        let mut app = self.app.borrow_mut();
-        app.update(update)
+        self.app.update(update)
     }
 
     /// Reads app state.
     pub fn read<R>(&self, read: impl FnOnce(&App) -> R) -> R {
-        let app = self.app.borrow();
-        read(&app)
+        self.app.read(read)
     }
 
     /// Replaces the app's asset source, as [`crate::Application::with_assets`] does,
@@ -700,10 +688,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     ///
     /// Call this during setup, before any window draws an asset.
     pub fn set_asset_source(&mut self, asset_source: impl AssetSource) {
-        let asset_source: Arc<dyn AssetSource> = Arc::new(asset_source);
-        let mut app = self.app.borrow_mut();
-        app.svg_renderer = SvgRenderer::new(asset_source.clone(), app.text_system.clone());
-        app.asset_source = asset_source;
+        self.update(|app| app.set_asset_source(Arc::new(asset_source)));
     }
 
     /// Runs queued foreground tasks on this thread and waits for in flight
@@ -840,7 +825,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         let bencher = self.take_bencher(benchmark_kind);
         let mut setup_context = self.clone();
         let mut benchmark_context = self.clone();
-        let foreground_executor = self.foreground_executor.clone();
+        let foreground_executor = self.foreground_executor();
         let report = self.report.clone();
         report.metrics.discard_pending();
         let iterations = std::cell::Cell::new(0);
@@ -1023,13 +1008,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
                         return false;
                     }
                     // Animation callbacks alone must not keep a stopped session alive.
-                    let app = cx.app.borrow();
-                    let window = app
-                        .windows
-                        .get(window.window_id())
-                        .and_then(Option::as_deref)
-                        .expect("renderer session window must remain open");
-                    !window.invalidator.is_dirty() && !window.needs_present.get()
+                    cx.read(|app| !app.window_needs_present(*window))
                 };
                 let dispatch_frames = |cx: &Self| {
                     check_deadline();
@@ -1086,18 +1065,11 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         }
     }
 
-    fn dispatch_pending_frames(&self, mut should_continue: impl FnMut() -> bool) -> bool {
-        let mut dispatched = false;
-        for id in self.platform.pending_frames() {
-            if !should_continue() {
-                break;
-            }
-            // An earlier callback may have closed another window in the batch.
-            if let Some(window) = self.platform.window_by_id(id) {
-                dispatched |= window.simulate_scheduled_frame();
-            }
-        }
-        dispatched
+    fn dispatch_pending_frames(&self, should_continue: impl FnMut() -> bool) -> bool {
+        self.platform
+            .dispatch_pending_frames(should_continue, |window| {
+                window.frame_scheduled() && window.simulate_frame_request(Default::default())
+            })
     }
 
     /// Adds an active window with an empty root view for benchmark setup.
@@ -1105,28 +1077,23 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     /// Activation is settled before returning so renderer measurements exercise
     /// foreground animation rather than the inactive-window frame throttle.
     pub fn add_empty_window(&mut self) -> BenchWindowContext<'a, 'measurement> {
-        let bounds = {
-            let app = self.app.borrow();
-            Bounds::maximized(None, &app)
-        };
-        let window = {
-            let mut app = self.app.borrow_mut();
-            let window: AnyWindowHandle = app
-                .open_window_sync(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        ..Default::default()
-                    },
-                    |_, cx| cx.new(|_| Empty),
-                )
-                .expect("failed to open benchmark window")
-                .into();
-            // An active renderer workload must not inherit the platform
-            // callback's inactive-window animation throttle.
-            app.update_window(window, |_, window, _| window.activate_window())
-                .expect("failed to activate newly created benchmark window");
-            window
-        };
+        let bounds = self.read(|app| Bounds::maximized(None, app));
+        let window: AnyWindowHandle = self
+            .app
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| Empty),
+            )
+            .expect("failed to open benchmark window")
+            .into();
+        // An active renderer workload must not inherit the platform
+        // callback's inactive-window animation throttle.
+        self.app
+            .update_window(window, |_, window, _| window.activate_window())
+            .expect("failed to activate newly created benchmark window");
 
         self.run_until_idle();
         BenchWindowContext {
@@ -1167,7 +1134,6 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         let dispatcher = &self.dispatcher;
 
         drop(self.app);
-        drop(self.foreground_executor);
 
         for _ in 0..100 {
             if dispatcher.cancel_pending_timers() == 0 {
@@ -1183,91 +1149,12 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
 }
 
 impl AppContext for BenchAppContext<'_, '_> {
-    fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
-        let mut app = self.app.borrow_mut();
-        app.new(build_entity)
+    fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R {
+        self.read(read)
     }
 
-    fn reserve_entity<T: 'static>(&mut self) -> Reservation<T> {
-        let mut app = self.app.borrow_mut();
-        app.reserve_entity()
-    }
-
-    fn insert_entity<T: 'static>(
-        &mut self,
-        reservation: Reservation<T>,
-        build_entity: impl FnOnce(&mut Context<T>) -> T,
-    ) -> Entity<T> {
-        let mut app = self.app.borrow_mut();
-        app.insert_entity(reservation, build_entity)
-    }
-
-    fn update_entity<T: 'static, R>(
-        &mut self,
-        handle: &Entity<T>,
-        update: impl FnOnce(&mut T, &mut Context<T>) -> R,
-    ) -> R {
-        let mut app = self.app.borrow_mut();
-        app.update_entity(handle, update)
-    }
-
-    fn as_mut<'b, T>(&'b mut self, _: &Entity<T>) -> GpuiBorrow<'b, T>
-    where
-        T: 'static,
-    {
-        panic!("Cannot use as_mut with BenchAppContext. Call update() instead.")
-    }
-
-    fn read_entity<T, R>(&self, handle: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R
-    where
-        T: 'static,
-    {
-        let app = self.app.borrow();
-        app.read_entity(handle, read)
-    }
-
-    fn update_window<T, F>(&mut self, window: AnyWindowHandle, update: F) -> Result<T>
-    where
-        F: FnOnce(AnyView, &mut Window, &mut App) -> T,
-    {
-        let mut app = self.app.borrow_mut();
-        app.update_window(window, update)
-    }
-
-    fn with_window<R>(
-        &mut self,
-        entity_id: EntityId,
-        update: impl FnOnce(&mut Window, &mut App) -> R,
-    ) -> Option<R> {
-        let mut app = self.app.borrow_mut();
-        app.with_window(entity_id, update)
-    }
-
-    fn read_window<T, R>(
-        &self,
-        window: &WindowHandle<T>,
-        read: impl FnOnce(Entity<T>, &App) -> R,
-    ) -> Result<R>
-    where
-        T: 'static,
-    {
-        let app = self.app.borrow();
-        app.read_window(window, read)
-    }
-
-    fn background_spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
-    where
-        R: Send + 'static,
-    {
-        self.background_executor.spawn(future)
-    }
-
-    fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
-    where
-        G: Global,
-    {
-        let app = self.app.borrow();
-        app.read_global(callback)
+    fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
+        self.update(update)
     }
 }
 
@@ -1344,92 +1231,20 @@ impl<'a, 'measurement> BenchWindowContext<'a, 'measurement> {
 }
 
 impl AppContext for BenchWindowContext<'_, '_> {
-    fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
-        self.window
-            .update(&mut self.cx, |_, _, cx| cx.new(build_entity))
-            .expect("benchmark window was unexpectedly closed")
+    fn read_app<R>(&self, read: impl FnOnce(&App) -> R) -> R {
+        self.cx.read(read)
     }
 
-    fn reserve_entity<T: 'static>(&mut self) -> Reservation<T> {
-        self.cx.reserve_entity()
+    fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
+        self.cx.update(update)
     }
 
-    fn insert_entity<T: 'static>(
-        &mut self,
-        reservation: Reservation<T>,
-        build_entity: impl FnOnce(&mut Context<T>) -> T,
-    ) -> Entity<T> {
-        self.window
-            .update(&mut self.cx, |_, _, cx| {
-                cx.insert_entity(reservation, build_entity)
-            })
-            .expect("benchmark window was unexpectedly closed")
-    }
-
-    fn update_entity<T: 'static, R>(
-        &mut self,
-        handle: &Entity<T>,
-        update: impl FnOnce(&mut T, &mut Context<T>) -> R,
-    ) -> R {
-        self.cx.update_entity(handle, update)
-    }
-
-    fn as_mut<'b, T>(&'b mut self, handle: &Entity<T>) -> GpuiBorrow<'b, T>
-    where
-        T: 'static,
-    {
-        self.cx.as_mut(handle)
-    }
-
-    fn read_entity<T, R>(&self, handle: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R
-    where
-        T: 'static,
-    {
-        self.cx.read_entity(handle, read)
-    }
-
-    fn update_window<T, F>(&mut self, window: AnyWindowHandle, update: F) -> Result<T>
-    where
-        F: FnOnce(AnyView, &mut Window, &mut App) -> T,
-    {
-        self.cx.update_window(window, update)
-    }
-
-    fn with_window<R>(
-        &mut self,
-        entity_id: EntityId,
-        update: impl FnOnce(&mut Window, &mut App) -> R,
-    ) -> Option<R> {
-        self.cx.with_window(entity_id, update)
-    }
-
-    fn read_window<T, R>(
-        &self,
-        window: &WindowHandle<T>,
-        read: impl FnOnce(Entity<T>, &App) -> R,
-    ) -> Result<R>
-    where
-        T: 'static,
-    {
-        self.cx.read_window(window, read)
-    }
-
-    fn background_spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
-    where
-        R: Send + 'static,
-    {
-        self.cx.background_spawn(future)
-    }
-
-    fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
-    where
-        G: Global,
-    {
-        self.cx.read_global(callback)
+    fn update_for_entity_creation<R>(&mut self, create: impl FnOnce(&mut App) -> R) -> R {
+        self.update(|_, cx| create(cx))
     }
 }
 
-impl VisualContext for BenchWindowContext<'_, '_> {
+impl WindowContext for BenchWindowContext<'_, '_> {
     type Result<T> = Result<T>;
 
     fn window_handle(&self) -> AnyWindowHandle {
@@ -1443,8 +1258,6 @@ impl VisualContext for BenchWindowContext<'_, '_> {
     ) -> Result<R> {
         let entity = entity.clone();
         self.cx
-            .app
-            .borrow_mut()
             .with_window(entity.entity_id(), |window, app| {
                 entity.update(app, |entity, cx| update(entity, window, cx))
             })
@@ -1453,34 +1266,12 @@ impl VisualContext for BenchWindowContext<'_, '_> {
             })
     }
 
-    fn new_window_entity<T: 'static>(
+    fn update_context_window<R>(
         &mut self,
-        build_entity: impl FnOnce(&mut Window, &mut Context<T>) -> T,
-    ) -> Result<Entity<T>> {
-        self.window.update(&mut self.cx, |_, window, cx| {
-            cx.new(|cx| build_entity(window, cx))
-        })
-    }
-
-    fn replace_root_view<V>(
-        &mut self,
-        build_view: impl FnOnce(&mut Window, &mut Context<V>) -> V,
-    ) -> Result<Entity<V>>
-    where
-        V: 'static + Render,
-    {
-        self.window.update(&mut self.cx, |_, window, cx| {
-            window.replace_root(cx, build_view)
-        })
-    }
-
-    fn focus<V>(&mut self, entity: &Entity<V>) -> Result<()>
-    where
-        V: Focusable,
-    {
-        self.window.update(&mut self.cx, |_, window, cx| {
-            entity.read(cx).focus_handle(cx).focus(window, cx)
-        })
+        update: impl FnOnce(&mut Window, &mut App) -> R,
+    ) -> Result<R> {
+        self.window
+            .update(&mut self.cx, |_, window, cx| update(window, cx))
     }
 }
 
@@ -1491,6 +1282,7 @@ mod tests {
     use std::{rc::Rc, sync::Arc};
 
     use super::*;
+    use crate::PlatformHeadlessRenderer;
     use crate::profiler::TraceTestGuard;
     use crate::profiler::journal::install_test_foreground_journal;
 

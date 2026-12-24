@@ -296,6 +296,7 @@ impl Deref for PromptBuilder {
 
 #[cfg(test)]
 mod tests {
+    use crate::TestBackgroundExecutorExt as _;
     use crate::{
         App, AppContext as _, Context, Empty, EventEmitter, FocusHandle, Focusable,
         InteractiveElement as _, IntoElement, Modifiers, ParentElement as _, PromptLevel,
@@ -308,7 +309,7 @@ mod tests {
 
     #[gpui::test]
     fn fallback_prompt_wraps_a_long_detail(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let mut prompt_height = |detail: &str| {
             cx.update(|window, cx| {
                 cx.set_prompt_builder(fallback_prompt_renderer);
@@ -334,7 +335,7 @@ mod tests {
 
     #[gpui::test]
     fn fallback_prompt_taller_than_the_window_can_be_answered(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let mut answer = cx.update(|window, cx| {
             cx.set_prompt_builder(fallback_prompt_renderer);
             window.prompt(
@@ -368,6 +369,7 @@ mod tests {
             delta: ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
             ..Default::default()
         });
+        cx.run_frame();
         let button = cx
             .update(|window, _| button_bounds(window))
             .expect("the button should scroll into view");
@@ -394,7 +396,8 @@ mod tests {
         }
 
         let clicks = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view(|_, _| View(clicks.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| View(clicks.clone()));
+        let cx = &mut cx;
         let corner = point(px(5.), px(5.));
         cx.simulate_click(corner, Modifiers::default());
         assert_eq!(clicks.get(), 1);
@@ -411,7 +414,7 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[gpui::test]
     fn fallback_prompt_is_exposed_to_assistive_technology(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         cx.simulate_accessibility_activation();
         let mut answer = cx.update(|window, cx| {
             cx.set_prompt_builder(fallback_prompt_renderer);
@@ -490,7 +493,7 @@ mod tests {
 
         for popover in [false, true] {
             let keys = Rc::new(Cell::new(0));
-            let (_, cx) = cx.add_window_view(|window, cx| {
+            let (_, mut cx) = cx.add_window_view(|window, cx| {
                 let focus_handle = cx.focus_handle();
                 focus_handle.focus(window, cx);
                 View {
@@ -499,6 +502,7 @@ mod tests {
                     keys: keys.clone(),
                 }
             });
+            let cx = &mut cx;
             cx.simulate_keystrokes("a");
             assert_eq!(keys.get(), 1);
 
@@ -514,9 +518,9 @@ mod tests {
 
     #[gpui::test]
     fn fallback_prompt_buttons_can_be_chosen_with_the_keyboard(cx: &mut TestAppContext) {
-        use crate::{KeyUpEvent, Keystroke};
+        use crate::{KeyDownEvent, KeyUpEvent, Keystroke};
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let previous = cx.update(|window, cx| {
             cx.set_prompt_builder(fallback_prompt_renderer);
             let previous = cx.focus_handle();
@@ -532,9 +536,13 @@ mod tests {
             let mut answer = cx.update(|window, cx| {
                 window.prompt(PromptLevel::Info, "Выйти?", None, &["Да", "Нет"], cx)
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             cx.simulate_keystrokes(navigation);
-            cx.simulate_keystrokes(activation);
+            cx.simulate_event(KeyDownEvent {
+                keystroke: Keystroke::parse(activation).unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            });
             assert_eq!(answer.try_recv(), Ok(None));
             cx.simulate_event(KeyUpEvent {
                 keystroke: Keystroke::parse(activation).unwrap(),
@@ -604,7 +612,8 @@ mod tests {
                 handle.with_view(prompt, window, cx)
             });
         });
-        let (_, cx) = cx.add_window_view(|_, _| View(beneath.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| View(beneath.clone()));
+        let cx = &mut cx;
         let _answer =
             cx.update(|window, cx| window.prompt(PromptLevel::Info, "message", None, &["Ok"], cx));
         cx.run_until_parked();
@@ -653,12 +662,13 @@ mod tests {
                 handle.with_view(prompt, window, cx)
             });
         });
-        let (_, cx) = cx.add_window_view(|_, _| Empty);
+        let (_, mut cx) = cx.add_window_view(|_, _| Empty);
+        let cx = &mut cx;
         let mut answer = cx.update(|window, cx| {
             assert_eq!(window.focused(cx), None);
             window.prompt(PromptLevel::Info, "message", None, &["Ok"], cx)
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("prompt").is_some());
         let focus = cx.update(|window, cx| window.focused(cx).unwrap());
 
@@ -707,7 +717,8 @@ mod tests {
                 handle.with_view(prompt, window, cx)
             });
         });
-        let (_, cx) = cx.add_window_view(|_, _| Empty);
+        let (_, mut cx) = cx.add_window_view(|_, _| Empty);
+        let cx = &mut cx;
         let _answer =
             cx.update(|window, cx| window.prompt(PromptLevel::Info, "message", None, &["Ok"], cx));
         cx.run_until_parked();
@@ -722,7 +733,7 @@ mod tests {
             Some(MouseButton::Left),
             Modifiers::default(),
         );
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("preview").is_some());
     }
 
@@ -778,7 +789,8 @@ mod tests {
                 handle.with_view(prompt, window, cx)
             });
         });
-        let (_, cx) = cx.add_window_view(|_, _| Beneath);
+        let (_, mut cx) = cx.add_window_view(|_, _| Beneath);
+        let cx = &mut cx;
         let hover = |x: f32, cx: &mut crate::VisualTestContext| {
             cx.simulate_mouse_move(point(px(x), px(10.)), None, Modifiers::default());
             cx.executor()
@@ -786,14 +798,16 @@ mod tests {
             cx.run_until_parked();
         };
         hover(10., cx);
+        cx.run_frame();
         assert!(cx.debug_bounds("beneath").is_some());
 
         let _answer =
             cx.update(|window, cx| window.prompt(PromptLevel::Info, "message", None, &["Ok"], cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("beneath").is_none());
 
         hover(20., cx);
+        cx.run_frame();
         assert!(cx.debug_bounds("prompt").is_some());
         assert!(cx.debug_bounds("beneath").is_none());
     }
@@ -818,7 +832,8 @@ mod tests {
 
         cx.update(|cx| cx.set_prompt_builder(fallback_prompt_renderer));
         let beneath = cx.update(|cx| cx.focus_handle());
-        let (_, cx) = cx.add_window_view(|_, _| View(beneath.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| View(beneath.clone()));
+        let cx = &mut cx;
         cx.simulate_accessibility_activation();
         let _answer = cx.update(|window, cx| {
             window.prompt(PromptLevel::Info, "message", None, &["Cancel"], cx)

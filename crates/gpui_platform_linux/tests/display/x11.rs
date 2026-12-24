@@ -268,7 +268,7 @@ fn paste(
     entries: &'static [(&'static str, &'static [u8])],
 ) -> Vec<ClipboardEntry> {
     Client::copy(entries);
-    let item = cx.update(|cx| cx.read_from_clipboard());
+    let item = cx.update(|cx| cx.read_clipboard(gpui::ClipboardKind::Standard));
     item.expect("the clipboard has an item").entries
 }
 

@@ -164,7 +164,7 @@ mod tests {
 
     #[gpui::test]
     fn surface_is_clipped_to_its_element(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
             surface(wide_buffer())
                 .size(px(20.))
@@ -184,7 +184,7 @@ mod tests {
 
     #[gpui::test]
     fn hidden_and_invisible_surfaces_paint_nothing(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         for restyle in [
             crate::Styled::invisible as fn(Surface) -> Surface,
             crate::Styled::hidden,

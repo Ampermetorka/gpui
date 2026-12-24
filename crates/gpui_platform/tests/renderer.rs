@@ -959,14 +959,14 @@ fn scaled_premultiplied_sprites_keep_their_edge_color() -> Result<()> {
     Ok(())
 }
 
-// Painting takes a window, and `HeadlessAppContext` needs `test-support`, which dev-dependencies
+// Painting takes a window, and `TestAppContext` needs `test-support`, which dev-dependencies
 // leave off.
 #[cfg(feature = "test-support")]
 #[test]
 fn enlarged_images_hide_the_color_of_transparent_pixels() -> Result<()> {
     use gpui::{
-        AppContext as _, Context, HeadlessAppContext, ImageFrame, IntoElement, ParentElement as _,
-        Render, RenderImage, Styled as _, Window, div, img, px, size,
+        Context, ImageFrame, IntoElement, ParentElement as _, Render, RenderImage, Styled as _,
+        TestAppContext, Window, div, img, px, size,
     };
     use std::{sync::Arc, time::Duration};
 
@@ -988,14 +988,11 @@ fn enlarged_images_hide_the_color_of_transparent_pixels() -> Result<()> {
     let frame =
         ImageFrame::from_bgra(2, 1, [RED, hidden_green].map(bgra).concat(), Duration::ZERO)?;
     let image = Arc::new(RenderImage::from_frames([frame]));
-    let mut cx = HeadlessAppContext::with_platform(
-        gpui_platform::current_text_system(),
-        Arc::new(()),
-        gpui_platform::current_headless_renderer,
-    );
-    let window = cx.open_window(size(px(64.), px(32.)), |_, cx| {
-        cx.new(|_| Enlarged { image })
-    })?;
+    let mut cx = TestAppContext::builder()
+        .with_text_system(gpui_platform::current_text_system())
+        .with_renderer_factory(gpui_platform::current_headless_renderer)
+        .build();
+    let window = cx.open_window(size(px(64.), px(32.)), |_, _| Enlarged { image });
     let screenshot = cx.capture_screenshot(window.into())?;
 
     let right = screenshot.size().width.0 as usize - 1;
@@ -1014,8 +1011,8 @@ fn enlarged_images_hide_the_color_of_transparent_pixels() -> Result<()> {
 #[test]
 fn image_cover_keeps_both_colors_when_cropping_between_texels() -> Result<()> {
     use gpui::{
-        AppContext as _, Context, HeadlessAppContext, ImageFrame, IntoElement, ObjectFit,
-        ParentElement as _, Render, RenderImage, Styled as _, StyledImage as _, Window, div, img,
+        Context, ImageFrame, IntoElement, ObjectFit, ParentElement as _, Render, RenderImage,
+        Styled as _, StyledImage as _, TestAppContext, Window, div, img,
     };
     use std::{sync::Arc, time::Duration};
 
@@ -1033,12 +1030,11 @@ fn image_cover_keeps_both_colors_when_cropping_between_texels() -> Result<()> {
 
     let frame = ImageFrame::from_bgra(2, 1, [RED, BLUE].map(bgra).concat(), Duration::ZERO)?;
     let image = Arc::new(RenderImage::from_frames([frame]));
-    let mut cx = HeadlessAppContext::with_platform(
-        gpui_platform::current_text_system(),
-        Arc::new(()),
-        gpui_platform::current_headless_renderer,
-    );
-    let window = cx.open_window(size(px(128.), px(64.)), |_, cx| cx.new(|_| Cover(image)))?;
+    let mut cx = TestAppContext::builder()
+        .with_text_system(gpui_platform::current_text_system())
+        .with_renderer_factory(gpui_platform::current_headless_renderer)
+        .build();
+    let window = cx.open_window(size(px(128.), px(64.)), |_, _| Cover(image));
     let screenshot = cx.capture_screenshot(window.into())?;
 
     // Cover samples the interval between the two texel centers.

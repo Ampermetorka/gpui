@@ -336,7 +336,7 @@ mod tests {
     use crate::{
         Bounds, Context, DevicePixels, Easing, ImageAssetLoader, ImageCacheError, IntoElement,
         Render, Resource, SpriteAnimationId, Styled, TestAppContext, TimedTransformation,
-        Transformation, TransformationMatrix, VisualTestContext, Window, canvas, div,
+        Transformation, TransformationMatrix, Window, canvas, div,
         file_system::{FileSystem, ReadLimit},
         point,
         prelude::*,
@@ -469,7 +469,7 @@ mod tests {
     #[crate::test]
     fn path_assets_use_the_app_file_system(cx: &mut TestAppContext) {
         let files = Arc::new(VirtualFiles::default());
-        cx.set_file_system(files.clone());
+        cx.update(|app| app.set_file_system(files.clone()));
         let image = Resource::from(PathBuf::from("virtual/image.svg"));
         let icon = "virtual/icon.svg".into();
         let denied = Resource::from(
@@ -543,8 +543,9 @@ mod tests {
         }
 
         let error = Unreadable::default();
-        cx.set_file_system(Arc::new(error.clone()));
-        let (icon, cx) = cx.add_window_view(|_, _| Icon);
+        cx.update(|cx| cx.set_file_system(Arc::new(error.clone())));
+        let (icon, mut cx) = cx.add_window_view(|_, _| Icon);
+        let cx = &mut cx;
         cx.run_until_parked();
         for _ in 0..3 {
             icon.update(cx, |_, cx| cx.notify());
@@ -565,8 +566,10 @@ mod tests {
             }
         }
 
-        cx.set_file_system(Arc::new(VirtualFiles::default()));
-        let (_, window) = cx.add_window_view(|_, _| LinkedImage);
+        cx.update(|app| app.set_file_system(Arc::new(VirtualFiles::default())));
+        let (_, mut window) = cx.add_window_view(|_, _| LinkedImage);
+        window.run_until_parked();
+        window.run_frame();
         window.update(|window, _| {
             let sprite = window.rendered_frame.scene.polychrome_sprites[0];
             assert_eq!(
@@ -608,7 +611,7 @@ mod tests {
             (wide, (0., 0., 5000., 100.)),
             (fractional, (0., -1., 10., 4.)),
         ] {
-            let (_, window) = cx.add_window_view(move |_, _| icon);
+            let (_, mut window) = cx.add_window_view(move |_, _| icon);
             window.update(|window, cx| {
                 window.set_scale_factor(1.);
                 let mut first_tile = None;
@@ -636,7 +639,7 @@ mod tests {
 
     #[crate::test]
     fn painting_new_svg_bytes_at_the_same_path_updates_the_mask(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         cx.simulate_scale_factor_change(1.);
         let mut paint = |data: &'static [u8]| {
             cx.draw(point(px(0.), px(0.)), size(px(32.), px(32.)), |_, _| {
@@ -677,7 +680,7 @@ mod tests {
 
     #[crate::test]
     fn painting_an_svg_over_no_area_succeeds(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let results = Rc::new(RefCell::new(Vec::new()));
         cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
             let results = results.clone();
@@ -736,7 +739,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) -> (impl FnMut(Duration) -> Pose, Rc<Cell<usize>>) {
         let renders = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view({
+        let (_, mut cx) = cx.add_window_view({
             let renders = renders.clone();
             move |_, _| AnimatedSvgView {
                 transformation,
@@ -744,11 +747,10 @@ mod tests {
             }
         });
         cx.run_until_parked();
-        let cx: &mut VisualTestContext = cx;
         let pose_after = move |advance: Duration| {
             cx.executor().advance_clock(advance);
             cx.update(|window, cx| {
-                window.simulate_next_frame(cx);
+                window.run_next_frame_callbacks(cx);
                 window.advance_scene_animations(cx);
                 let sprite = window
                     .rendered_frame
@@ -775,7 +777,7 @@ mod tests {
 
     #[crate::test]
     fn svg_rotation_keeps_the_painted_center_at_fractional_scale(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         cx.simulate_scale_factor_change(1.25);
         let wide = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="10"><rect width="16" height="10"/></svg>"#;
         let offset = point(px(4.), px(2.));
@@ -929,12 +931,13 @@ mod tests {
 
     #[crate::test]
     fn test_drawn_scene_shows_the_current_pose(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| AnimatedSvgView {
+        let (_, mut cx) = cx.add_window_view(|_, _| AnimatedSvgView {
             transformation: TimedTransformation::new(Duration::from_secs(1))
                 .from(Transformation::alpha(0.4))
                 .to(Transformation::scale(size(2., 2.)).with_alpha(0.)),
             renders: Default::default(),
         });
+        let cx = &mut cx;
         let mut drawn_after = |advance: Duration| {
             cx.executor().advance_clock(advance);
             cx.update(|window, cx| {
@@ -955,7 +958,7 @@ mod tests {
     #[crate::test]
     fn test_scene_presents_as_often_as_its_least_capped_animation(cx: &mut TestAppContext) {
         let spin = TimedTransformation::rotation(Duration::from_secs(1), Transformation::default());
-        let (_, cx) = cx.add_window_view(move |_, _| CappedView { spin });
+        let (_, mut cx) = cx.add_window_view(move |_, _| CappedView { spin });
         cx.run_until_parked();
         cx.update(|window, _| {
             assert_eq!(
@@ -992,7 +995,8 @@ mod tests {
             }
         }
 
-        let (_, cx) = cx.add_window_view(|_, _| Line);
+        let (_, mut cx) = cx.add_window_view(|_, _| Line);
+        let cx = &mut cx;
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             assert_eq!(window.rendered_frame.scene.monochrome_sprites.len(), 1);

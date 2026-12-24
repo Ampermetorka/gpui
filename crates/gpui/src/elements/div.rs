@@ -400,7 +400,8 @@ mod tests {
         }
 
         let heights = Rc::new(RefCell::new(Vec::new()));
-        let (_, cx) = cx.add_window_view(|_, _| View(heights.clone(), ScrollHandle::new()));
+        let (_, mut cx) = cx.add_window_view(|_, _| View(heights.clone(), ScrollHandle::new()));
+        let cx = &mut cx;
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(*heights.borrow(), [px(10.), px(20.)]);
     }
@@ -459,12 +460,13 @@ mod tests {
             ),
         ];
         for (style, start, applies_to_layout) in cases {
-            let (view, cx) = cx.add_window_view(|_, cx| Row {
+            let (view, mut cx) = cx.add_window_view(|_, cx| Row {
                 row: cx.focus_handle(),
                 actions: cx.focus_handle(),
                 show_actions: false,
                 style,
             });
+            let cx = &mut cx;
             start(cx, over_row);
             // Layout and prepaint don't know yet that the style applies to the new element.
             view.update(cx, |view, cx| {
@@ -473,6 +475,7 @@ mod tests {
             });
             cx.run_until_parked();
             cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_frame();
             assert_eq!(cx.debug_bounds("action").is_some(), applies_to_layout);
         }
     }
@@ -506,7 +509,8 @@ mod tests {
             }
         }
 
-        let (_, cx) = cx.add_window_view(|_, _| View);
+        let (_, mut cx) = cx.add_window_view(|_, _| View);
+        let cx = &mut cx;
         cx.simulate_accessibility_activation();
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
@@ -558,7 +562,8 @@ mod tests {
             }
         }
 
-        let (_, cx) = cx.add_window_view(|_, _| View { order });
+        let (_, mut cx) = cx.add_window_view(|_, _| View { order });
+        let cx = &mut cx;
         cx.simulate_accessibility_activation();
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);

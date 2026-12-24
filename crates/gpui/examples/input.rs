@@ -6,12 +6,12 @@ mod example_support;
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, Keystroke, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, WindowBounds,
-    WindowOptions, actions, black, div, fill, hsla, opaque_grey, prelude::*, px, relative, rgb,
-    rgba, size, white, yellow,
+    App, Bounds, ClipboardItem, ClipboardKind, Context, CursorStyle, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
+    KeyBinding, Keystroke, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun, UTF16Selection,
+    UnderlineStyle, Window, WindowBounds, WindowOptions, actions, black, div, fill, hsla,
+    opaque_grey, prelude::*, px, relative, rgb, rgba, size, white, yellow,
 };
 use gpui_platform::application;
 use unicode_segmentation::*;
@@ -156,23 +156,28 @@ impl TextInput {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        if let Some(text) = cx
+            .read_clipboard(ClipboardKind::Standard)
+            .and_then(|item| item.text())
+        {
             self.replace_text_in_range(None, &text.replace("\n", " "), window, cx);
         }
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
-            ));
+            cx.write_clipboard(
+                ClipboardKind::Standard,
+                ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()),
+            );
         }
     }
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
-            ));
+            cx.write_clipboard(
+                ClipboardKind::Standard,
+                ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()),
+            );
             self.replace_text_in_range(None, "", window, cx)
         }
     }
@@ -927,10 +932,11 @@ mod tests {
     }
 
     fn check_composition_after_focus_change(cx: &mut TestAppContext, change: FocusChange) {
-        let (fields, cx) = cx.add_window_view(|_, cx| TwoFields {
+        let (fields, mut cx) = cx.add_window_view(|_, cx| TwoFields {
             first: cx.new(|cx| input("", cx)),
             second: cx.new(|cx| input("", cx)),
         });
+        let cx = &mut cx;
         let (first, second) = fields.read_with(cx, |fields, _| {
             (fields.first.clone(), fields.second.clone())
         });
@@ -940,14 +946,14 @@ mod tests {
             window.focus(&first_focus, cx);
             window.activate_window();
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         first.update_in(cx, |field, window, cx| {
             assert!(field.focus_handle.is_focused(window));
             field.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
             assert_eq!(field.marked_range, Some(0..2));
             assert_eq!(field.selected_range, 2..2);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         match change {
             FocusChange::BetweenKeys => cx.update(|window, cx| window.focus(&second_focus, cx)),
@@ -1017,7 +1023,8 @@ mod tests {
 
     #[gpui::test]
     fn returning_before_cleanup_preserves_a_new_composition(cx: &mut TestAppContext) {
-        let (field, cx) = cx.add_window_view(|_, cx| input("", cx));
+        let (field, mut cx) = cx.add_window_view(|_, cx| input("", cx));
+        let cx = &mut cx;
         let focus = field.read_with(cx, |field, _| field.focus_handle.clone());
         cx.update(|window, cx| {
             window.focus(&focus, cx);
@@ -1158,10 +1165,11 @@ mod tests {
 
     #[gpui::test]
     fn ime_caret_of_an_empty_field_is_in_front_of_the_placeholder(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| TextInput {
+        let (view, mut cx) = cx.add_window_view(|_, cx| TextInput {
             placeholder: "Type here...".into(),
             ..input("", cx)
         });
+        let cx = &mut cx;
         view.update_in(cx, |input, window, cx| {
             let bounds = input.last_bounds.expect("input was painted");
             let range = input.selected_text_range(false, window, cx).unwrap().range;
@@ -1177,7 +1185,8 @@ mod tests {
 
     #[gpui::test]
     fn selection_stops_when_the_left_button_is_no_longer_down(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| input("abcdef", cx));
+        let (view, mut cx) = cx.add_window_view(|_, cx| input("abcdef", cx));
+        let cx = &mut cx;
         cx.run_until_parked();
         let bounds = view.update_in(cx, |input, _, _| {
             input.last_bounds.expect("input was painted")
@@ -1198,13 +1207,13 @@ mod tests {
 
     #[gpui::test]
     fn long_single_line_selection_uses_one_geometry_fragment(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| input("", cx));
-        view.update(cx, |input, cx| {
+        let (view, mut cx) = cx.add_window_view(|_, cx| input("", cx));
+        view.update(&mut cx, |input, cx| {
             input.content = "a".repeat(10_000).into();
             cx.notify();
         });
-        cx.run_until_parked();
-        view.update_in(cx, |input, window, cx| {
+        cx.run_frame();
+        view.update_in(&mut cx, |input, window, cx| {
             let bounds = input.last_bounds.expect("input was painted");
             let rectangles = input.selection_bounds_for_range(0..10_000, bounds, window, cx);
             assert_eq!(rectangles.len(), 1);

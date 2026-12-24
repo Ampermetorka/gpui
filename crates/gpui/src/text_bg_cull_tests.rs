@@ -215,7 +215,8 @@ fn styled_text_paint_culls_offscreen_backgrounds(cx: &mut crate::TestAppContext)
         clipped: true,
     });
     let mut visual = crate::VisualTestContext::from_window(*window, cx);
-    visual.refresh().unwrap();
+    visual.update(|window, _| window.refresh());
+    visual.run_frame();
     let clipped_quads = visual.update(|window, _| window.flatten_painted_scene().quads.len());
     assert!(clipped_quads > 0 && clipped_quads < 10);
 
@@ -229,7 +230,8 @@ fn styled_text_paint_culls_offscreen_backgrounds(cx: &mut crate::TestAppContext)
                 cx.notify();
             });
     });
-    visual.refresh().unwrap();
+    visual.update(|window, _| window.refresh());
+    visual.run_frame();
     let unclipped_quads = visual.update(|window, _| window.flatten_painted_scene().quads.len());
     assert!(unclipped_quads >= line_count);
     assert!(clipped_quads < unclipped_quads);

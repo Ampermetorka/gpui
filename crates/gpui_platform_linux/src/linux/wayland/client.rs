@@ -1930,7 +1930,14 @@ impl WaylandConnection {
         }
     }
 
-    pub(crate) fn write_to_primary(&self, item: gpui::ClipboardItem) {
+    pub(crate) fn write_clipboard(&self, kind: gpui::ClipboardKind, item: gpui::ClipboardItem) {
+        match kind {
+            gpui::ClipboardKind::Standard => self.write_to_clipboard(item),
+            gpui::ClipboardKind::Primary => self.write_to_primary(item),
+        }
+    }
+
+    fn write_to_primary(&self, item: gpui::ClipboardItem) {
         let mut state = self.0.borrow_mut();
         let (Some(primary_selection_manager), Some(primary_selection)) = (
             state.globals.primary_selection_manager.clone(),
@@ -1955,7 +1962,7 @@ impl WaylandConnection {
         }
     }
 
-    pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
+    fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
         let mut state = self.0.borrow_mut();
         let (Some(data_device_manager), Some(data_device)) = (
             state.globals.data_device_manager.clone(),
@@ -1991,18 +1998,16 @@ impl WaylandConnection {
         self.0.borrow_mut().clipboard.invalidate_reads();
     }
 
-    pub(crate) fn read_from_primary(
+    pub(crate) fn read_clipboard(
         &self,
+        kind: gpui::ClipboardKind,
         preferences: &gpui::ClipboardImagePreferences,
     ) -> Option<gpui::ClipboardItem> {
-        self.0.borrow_mut().clipboard.read_primary(preferences)
-    }
-
-    pub(crate) fn read_from_clipboard(
-        &self,
-        preferences: &gpui::ClipboardImagePreferences,
-    ) -> Option<gpui::ClipboardItem> {
-        self.0.borrow_mut().clipboard.read(preferences)
+        let clipboard = &mut self.0.borrow_mut().clipboard;
+        match kind {
+            gpui::ClipboardKind::Standard => clipboard.read(preferences),
+            gpui::ClipboardKind::Primary => clipboard.read_primary(preferences),
+        }
     }
 
     pub(crate) fn active_window(&self) -> Option<AnyWindowHandle> {
@@ -6315,6 +6320,33 @@ mod tests {
         });
         assert!(!window_open);
         assert_eq!(*offer.requests.borrow(), ["destroy"]);
+    }
+
+    #[test]
+    fn motion_during_uri_read_updates_enter_and_drop_positions() {
+        let mut drag = drag_state();
+        let read = drag.begin_uri_read(point(px(120.), px(180.)));
+        let latest = point(px(460.), px(180.));
+        assert!(drag.handle_motion(latest).is_none());
+
+        let (_, files) = drag
+            .complete_uri_read(
+                &read,
+                FakeDataOffer::default(),
+                "window A",
+                Some(file_drag_paths()),
+            )
+            .expect("expected enter after the file list arrived");
+        let events = collect_drag_events(files);
+        assert!(
+            matches!(events.as_slice(), [FileDropEvent::Entered { position, .. }] if *position == latest)
+        );
+        let Some((_, PlatformInput::FileDrop(FileDropEvent::Submit { position }))) =
+            drag.handle_drop()
+        else {
+            panic!("expected a drop");
+        };
+        assert_eq!(position, latest);
     }
 
     #[test]

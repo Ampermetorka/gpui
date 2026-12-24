@@ -2113,7 +2113,9 @@ mod tests {
     ) {
         let window = cx.add_window(move |_, _| UnderlineHandlerTestView(Rc::new(paint)));
         for scale in [1., 1.25, 1.5, 2., 3.] {
-            cx.simulate_window_scale_factor_change(window.into(), scale);
+            cx.platform()
+                .expect_window(window.into())
+                .simulate_scale_factor_change(scale);
             cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
         }
@@ -2220,13 +2222,15 @@ mod tests {
     }
 
     fn test_glyph_scenes(cx: &TestAppContext, paint: impl Fn(&mut Window, &mut App) + 'static) {
-        let mut cx = TestAppContext::build_with_text_system(
-            cx.dispatcher.clone(),
-            None,
-            Arc::new(crate::text_system::font_resolution_tests::CountingTextSystem::new(1)),
-        );
+        let mut cx = cx
+            .new_app_builder()
+            .with_text_system(Arc::new(
+                crate::text_system::font_resolution_tests::CountingTextSystem::new(1),
+            ))
+            .build();
         test_underline_handler_at_scales(&mut cx, paint);
         cx.quit();
+        cx.run_until_parked();
     }
 
     #[gpui::test]
@@ -2307,11 +2311,12 @@ mod tests {
 
     #[gpui::test]
     fn cached_views_paint_the_same_glyphs(cx: &mut TestAppContext) {
-        let mut test_cx = TestAppContext::build_with_text_system(
-            cx.dispatcher.clone(),
-            None,
-            Arc::new(crate::text_system::font_resolution_tests::CountingTextSystem::new(1)),
-        );
+        let mut test_cx = cx
+            .new_app_builder()
+            .with_text_system(Arc::new(
+                crate::text_system::font_resolution_tests::CountingTextSystem::new(1),
+            ))
+            .build();
         let scroll = Rc::new(std::cell::Cell::new(px(0.)));
         let window = test_cx.add_window(|_, _| ClippedText {
             cached: None,
@@ -2328,7 +2333,10 @@ mod tests {
                 .expect_window(window.into())
                 .simulate_subpixel_rendering_support(subpixel);
             for scale in [1., 1.25, 2.] {
-                test_cx.simulate_window_scale_factor_change(window.into(), scale);
+                test_cx
+                    .platform()
+                    .expect_window(window.into())
+                    .simulate_scale_factor_change(scale);
                 for step in 0..12 {
                     scroll.set(px(step as f32 * -3.7));
                     let [painted, recorded] = [false, true].map(|cached| {
@@ -2366,8 +2374,10 @@ mod tests {
     fn rows_outside_the_mask_paint_the_same_glyphs(cx: &mut TestAppContext) {
         let platform =
             Arc::new(crate::text_system::font_resolution_tests::CountingTextSystem::new(1));
-        let mut test_cx =
-            TestAppContext::build_with_text_system(cx.dispatcher.clone(), None, platform.clone());
+        let mut test_cx = cx
+            .new_app_builder()
+            .with_text_system(platform.clone())
+            .build();
         test_underline_handler_at_scales(&mut test_cx, move |window, cx| {
             let text = SharedString::from("ab👋cdefgh".repeat(40));
             let run = TextRun {

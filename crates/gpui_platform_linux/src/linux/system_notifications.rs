@@ -282,9 +282,12 @@ fn build_notification(
 ) -> notify_rust::Notification {
     let mut built = notify_rust::Notification::new();
     if let Some(AppIdentity { identifier, name }) = app_identity {
-        built
-            .appname(name)
-            .hint(Hint::DesktopEntry(identifier.clone()));
+        if !identifier.is_empty() {
+            built.hint(Hint::DesktopEntry(identifier.clone()));
+        }
+        if !name.is_empty() {
+            built.appname(name);
+        }
     }
     built
         .summary(&dbus_string(&notification.title))
@@ -657,5 +660,43 @@ mod tests {
         if let Either::Right(_) = async_io::block_on(select(scenario, timeout)) {
             panic!("timed out waiting for the notification server");
         }
+    }
+
+    #[test]
+    fn desktop_entry_hint_is_set_from_app_id() {
+        let notification = SystemNotification {
+            tag: "test-tag".into(),
+            title: "Title".into(),
+            body: "Body".into(),
+            actions: Vec::new(),
+        };
+
+        let identity = |identifier: &str| AppIdentity {
+            identifier: identifier.into(),
+            name: "Zed".into(),
+        };
+        let built = build_notification(Some(&identity("dev.zed.Zed")), &notification);
+        assert!(
+            built
+                .hints
+                .contains(&notify_rust::Hint::DesktopEntry("dev.zed.Zed".to_string()))
+        );
+        assert_eq!(built.appname, "Zed");
+
+        let without_id = build_notification(None, &notification);
+        assert!(
+            !without_id
+                .hints
+                .iter()
+                .any(|hint| matches!(hint, notify_rust::Hint::DesktopEntry(_)))
+        );
+
+        let empty_id = build_notification(Some(&identity("")), &notification);
+        assert!(
+            !empty_id
+                .hints
+                .iter()
+                .any(|hint| matches!(hint, notify_rust::Hint::DesktopEntry(_)))
+        );
     }
 }

@@ -2176,7 +2176,7 @@ mod tests {
 
     #[crate::test]
     fn parent_layout_updates_bounds_of_a_separately_measured_subtree(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let viewport = size(px(200.), px(200.));
         cx.draw(point(px(0.), px(0.)), viewport, |window, cx| {
             for (attach_first, has_auto_margin) in
@@ -2369,7 +2369,7 @@ mod tests {
 
     #[crate::test]
     fn known_width_of_a_measured_leaf_excludes_its_padding(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         cx.draw(
             point(px(0.), px(0.)),
             size(px(200.), px(200.)),
@@ -2421,7 +2421,7 @@ mod tests {
 
     #[crate::test]
     fn degenerate_aspect_ratio_behaves_as_auto(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         // What `width / height` yields when either or both of them are still zero, and a negative.
         let following_sibling_tops = [0., f32::INFINITY, f32::NAN, -1.].map(|ratio| {
             cx.draw(
@@ -2441,7 +2441,7 @@ mod tests {
 
     #[crate::test]
     fn aspect_ratio_yields_to_two_set_lengths(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         cx.draw(
             Default::default(),
             crate::size(px(400.), px(400.)),
@@ -2936,7 +2936,9 @@ mod tests {
         });
 
         for scale_factor in [1., 1.25, 1.5, 2.] {
-            cx.simulate_window_scale_factor_change(window.into(), scale_factor);
+            cx.platform()
+                .expect_window(window.into())
+                .simulate_scale_factor_change(scale_factor);
             cx.run_until_parked();
             let bounds = window
                 .update(cx, |_, window, _| {
@@ -3040,6 +3042,7 @@ mod tests {
         let mut node_counts = Vec::new();
         for _ in 0..20 {
             root.update(cx, |tree, cx| tree.churn_element_ids(cx));
+            cx.run_frame();
             let node_count = cx
                 .update_window(window.into(), |_, window, cx| {
                     window.draw(cx).clear(cx);
@@ -3555,7 +3558,7 @@ mod tests {
         for next in 1..=(LAYOUT_BUFFER_SHRINK_FRAMES as usize + 3) {
             tick.set(next);
             root.update(cx, |_, cx| cx.notify());
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
         }
         assert_eq!(panel_renders.get(), 1);
         let shrunk_capacity = cx
@@ -3568,7 +3571,7 @@ mod tests {
 
         // Dirtying the cached view after compaction rebuilds its layout cleanly.
         panel.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(panel_renders.get(), 2);
         let panel_bounds_after = cx
             .update_window(window.into(), |_, window, _| {
@@ -3581,7 +3584,7 @@ mod tests {
         show_heavy.set(true);
         tick.set(tick.get() + 1);
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update_window(window.into(), |_, window, _| {
             assert!(window.layout_node_capacity() >= 1_500);
             window.clear_layout_cache();

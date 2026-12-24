@@ -28,6 +28,7 @@ use crate::messages::{
     WM_GPUI_FORCE_UPDATE_WINDOW, WM_GPUI_KEYBOARD_LAYOUT_CHANGED, WM_GPUI_PRESENTABILITY_CHANGED,
     WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG, WM_GPUI_START_WINDOW_DRAG,
 };
+use crate::system_settings::WheelScrollAmount;
 use crate::util::{HiLoWord, logical_point};
 use crate::window::{
     CaptionButton, CaptionButtonPress, WindowsWindowInner, WindowsWindowState,
@@ -63,6 +64,26 @@ fn wheel_modifiers(wparam: WPARAM) -> Modifiers {
         shift: keys.contains(MK_SHIFT),
         control: keys.contains(MK_CONTROL),
         ..current_modifiers()
+    }
+}
+
+pub(super) fn wheel_scroll_delta(
+    shift: bool,
+    wheel_notches: f32,
+    wheel_scroll_amount: WheelScrollAmount,
+) -> ScrollDelta {
+    let along_axis = |distance| {
+        if shift {
+            point(distance, 0.0)
+        } else {
+            point(0.0, distance)
+        }
+    };
+    match wheel_scroll_amount {
+        WheelScrollAmount::Page => ScrollDelta::Pages(along_axis(wheel_notches)),
+        WheelScrollAmount::Units(units) => {
+            ScrollDelta::Lines(along_axis(wheel_notches * units as f32))
+        }
     }
 }
 
@@ -742,20 +763,14 @@ impl WindowsWindowInner {
             return Some(1);
         };
         let scale_factor = self.state.scale_factor.get();
-        const WHEEL_PAGESCROLL: u32 = u32::MAX;
         let settings = &self.system_settings().mouse_wheel_settings;
-        let ticks = wparam.signed_hiword() as f32 / WHEEL_DELTA as f32;
-        let delta = if modifiers.shift {
-            ScrollDelta::Lines(point(ticks * settings.wheel_scroll_chars.get() as f32, 0.0))
+        let wheel_scroll_amount = if modifiers.shift {
+            settings.wheel_scroll_chars.get()
         } else {
-            match settings.wheel_scroll_lines.get() {
-                WHEEL_PAGESCROLL => {
-                    let page = self.state.content_size().height;
-                    ScrollDelta::Pixels(point(px(0.), page * ticks))
-                }
-                lines => ScrollDelta::Lines(point(0.0, ticks * lines as f32)),
-            }
+            settings.wheel_scroll_lines.get()
         };
+        let wheel_notches = wparam.signed_hiword() as f32 / WHEEL_DELTA as f32;
+        let delta = wheel_scroll_delta(modifiers.shift, wheel_notches, wheel_scroll_amount);
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
@@ -790,8 +805,8 @@ impl WindowsWindowInner {
             .wheel_scroll_chars
             .get();
 
-        let wheel_distance =
-            (-wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_chars as f32;
+        let wheel_notches = -wparam.signed_hiword() as f32 / WHEEL_DELTA as f32;
+        let delta = wheel_scroll_delta(true, wheel_notches, wheel_scroll_chars);
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
@@ -799,10 +814,7 @@ impl WindowsWindowInner {
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
         let event = PlatformInput::Scroll(ScrollEvent {
             position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-            delta: ScrollDelta::Lines(Point {
-                x: wheel_distance,
-                y: 0.0,
-            }),
+            delta,
             modifiers: wheel_modifiers(wparam),
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,
@@ -1871,6 +1883,7 @@ impl WindowsWindowInner {
             |(at, source)| (Some(at), source),
         );
         request_frame(RequestFrameOptions {
+            bypass_inactive_throttling: false,
             require_presentation: false,
             force_render,
             signal_at,

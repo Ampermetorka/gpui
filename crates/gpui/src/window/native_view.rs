@@ -436,7 +436,7 @@ mod tests {
 
     #[gpui::test]
     fn dropping_the_focused_native_view_clears_platform_focus(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         let other_focus = window.update(|_, cx| cx.focus_handle());
         let mut native_view = None;
 
@@ -502,7 +502,7 @@ mod tests {
 
     #[gpui::test]
     fn platform_focus_syncs_when_disabled_or_view_dropped(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         let platform_window = window.platform_window();
 
         let (first, first_id, second, second_id) = window.update(|window, cx| {
@@ -1028,14 +1028,14 @@ mod tests {
     #[gpui::test]
     fn changing_the_background_repaints_the_native_view(cx: &mut TestAppContext) {
         let window = open_window(cx);
-        cx.run_until_parked();
+        cx.run_frame();
 
         window
             .update(cx, |view, _, cx| {
                 view.native_view.set_background(rgb(0x00ff00), cx);
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
 
         window
             .update(cx, |_, window, _| {
@@ -1131,7 +1131,7 @@ mod tests {
             view: new_native_view(window, cx),
             cover: false,
         });
-        cx.run_until_parked();
+        cx.run_frame();
         let id = window
             .update(cx, |v, w, _| {
                 assert_eq!(w.rendered_frame.scene.native_views.len(), 1);
@@ -1150,7 +1150,7 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(platform.hit_test_native_view(point(px(40.), px(40.))), None);
     }
 
@@ -1268,7 +1268,7 @@ mod tests {
                 }
             }
         });
-        cx.run_until_parked();
+        cx.run_frame();
         let mut cx = VisualTestContext::from_window(w.into(), cx);
 
         let steps = [(true, 0), (false, 3), (true, 1), (false, 4)];
@@ -1279,7 +1279,7 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-            cx.run_until_parked();
+            cx.run_frame();
             assert_eq!(renders.get(), 1, "cached tile should reuse its prepaint");
             w.update(&mut cx, |_, window, _| {
                 let root_hitbox = window.rendered_frame.records.hitboxes()[0].id;
@@ -1397,7 +1397,7 @@ mod tests {
         window
             .update(cx, |view, window, cx| window.focus(&view.other_focus, cx))
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
 
         // The view that holds the composition moves focus from inside its own
         // update, so the composition can only be ended once that is over.

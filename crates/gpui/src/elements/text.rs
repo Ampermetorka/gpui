@@ -2101,6 +2101,7 @@ impl Element for InteractiveText {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TestBackgroundExecutorExt as _;
     use crate::{
         AppContext as _, DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, InputEvent,
         LineLayout, NoopTextSystem, ParentElement as _, PlatformTextSystem, Render,
@@ -2109,7 +2110,7 @@ mod tests {
 
     #[crate::test]
     fn text_layout_hit_tests_aligned_text(cx: &mut crate::TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         let origin = point(px(13.), px(23.));
         for align in [TextAlign::Center, TextAlign::Right] {
             let text = StyledText::new("AB");
@@ -2155,7 +2156,7 @@ mod tests {
 
     #[crate::test]
     fn text_layout_excludes_lines_past_the_clamp(cx: &mut crate::TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         for (ellipsis, expected) in [(false, "α\nβ"), (true, "α\nβ…")] {
             let text = StyledText::new("α\nβ\nγ");
             let layout = text.layout().clone();
@@ -2179,7 +2180,7 @@ mod tests {
 
     #[crate::test]
     fn text_layout_keeps_the_end_of_clamped_text_with_start_ellipsis(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         // At 20px a character is 12px wide. Word wrapping and hard breaks leave parts
         // of rows empty, so two rows hold less than twice their width of text.
         let texts =
@@ -2201,7 +2202,7 @@ mod tests {
 
     #[crate::test]
     fn text_layout_clamps_nowrap_text_with_end_ellipsis(cx: &mut crate::TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         for (text, max_lines, width, expected) in [
             ("a\nb", 1, 160., "a…"),
             ("a\r\nb", 1, 160., "a…"),
@@ -2240,7 +2241,7 @@ mod tests {
 
     #[crate::test]
     fn text_layout_truncates_fractional_overflow(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         for (overflow, truncated, multiline) in [
             (TextOverflow::Truncate("…".into()), "a…", "a…\nd"),
             (TextOverflow::TruncateStart("…".into()), "…c", "…c\nd"),
@@ -2269,7 +2270,7 @@ mod tests {
 
     #[crate::test]
     fn text_layout_truncates_each_hard_line_on_its_own(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         for (text, expected) in [
             ("abc\ndefghijkl", "abc\ndefgh…"),
             ("abcdefghijkl\nxy", "abcde…\nxy"),
@@ -2319,7 +2320,7 @@ mod tests {
 
     #[crate::test]
     fn text_layout_drops_punctuation_before_a_hard_break_ellipsis(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         // At 20px a character is 12px wide.
         for (white_space, text, width, expected) in [
             (WhiteSpace::Nowrap, "title:\nbody", 160., "title…"),
@@ -2339,7 +2340,7 @@ mod tests {
 
     #[crate::test]
     fn text_layout_middle_ellipsis_keeps_hard_lines_within_the_clamp(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         // At 20px a character is 12px wide.
         for (text, expected) in [
             ("abcd\nefgh", "abcd\nefgh"),
@@ -2363,7 +2364,7 @@ mod tests {
 
     #[crate::test]
     fn text_layout_truncates_nowrap_text_with_line_clamp(cx: &mut crate::TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         let end = TextOverflow::Truncate("…".into());
         let start = TextOverflow::TruncateStart("…".into());
         let middle = TextOverflow::TruncateMiddle("…".into());
@@ -2405,7 +2406,7 @@ mod tests {
 
     #[crate::test]
     fn wrapped_start_ellipsis_preserves_fitting_text_after_blank_lines(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         for (source, limit, expected) in [
             ("\nabcde\nxy", 2, "abcde\nxy"),
             (" \r\n\t\nabc", 1, "abc"),
@@ -2433,9 +2434,8 @@ mod tests {
             kerning: px(0.5),
             ..Default::default()
         });
-        let mut cx =
-            TestAppContext::build_with_text_system(cx.dispatcher.clone(), None, text_system);
-        let window = cx.add_empty_window();
+        let mut cx = cx.new_app_builder().with_text_system(text_system).build();
+        let window = &mut cx.add_empty_window();
         let end = TextOverflow::Truncate("…".into());
         let start = TextOverflow::TruncateStart("…".into());
         let shown = [
@@ -2478,7 +2478,7 @@ mod tests {
 
     #[crate::test]
     fn text_layout_preserves_run_styles_when_clamping_nowrap_text(cx: &mut crate::TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         let red = crate::red();
         let blue = crate::blue();
         let mut first = TextStyle::default().to_run("α\nβ".len());
@@ -2611,12 +2611,11 @@ mod tests {
     #[crate::test]
     fn font_family_overrides_apply_to_parts_of_runs(cx: &mut TestAppContext) {
         let text_system = Arc::new(TestTextSystem::default());
-        let mut cx = TestAppContext::build_with_text_system(
-            cx.dispatcher.clone(),
-            None,
-            text_system.clone(),
-        );
-        let window = cx.add_empty_window();
+        let mut cx = cx
+            .new_app_builder()
+            .with_text_system(text_system.clone())
+            .build();
+        let window = &mut cx.add_empty_window();
         let mut shaped_runs = |text: StyledText| {
             window.draw(point(px(0.), px(0.)), size(px(800.), px(100.)), |_, _| text);
             mem::take(&mut *text_system.shaped_runs.lock())
@@ -2657,9 +2656,8 @@ mod tests {
             kerning: px(2.),
             ..Default::default()
         });
-        let mut cx =
-            TestAppContext::build_with_text_system(cx.dispatcher.clone(), None, text_system);
-        let window = cx.add_empty_window();
+        let mut cx = cx.new_app_builder().with_text_system(text_system).build();
+        let window = &mut cx.add_empty_window();
         let end = TextOverflow::Truncate("…".into());
         let start = TextOverflow::TruncateStart("…".into());
         let middle = TextOverflow::TruncateMiddle("…".into());
@@ -2689,12 +2687,11 @@ mod tests {
     #[crate::test]
     fn text_layout_truncates_in_the_fonts_of_the_runs(cx: &mut TestAppContext) {
         // At 20px a character is 12px wide in the element's font and 24px in the runs'.
-        let mut cx = TestAppContext::build_with_text_system(
-            cx.dispatcher.clone(),
-            None,
-            Arc::new(TestTextSystem::default()),
-        );
-        let window = cx.add_empty_window();
+        let mut cx = cx
+            .new_app_builder()
+            .with_text_system(Arc::new(TestTextSystem::default()))
+            .build();
+        let window = &mut cx.add_empty_window();
         let end = TextOverflow::Truncate("…".into());
         let start = TextOverflow::TruncateStart("…".into());
         let middle = TextOverflow::TruncateMiddle("…".into());
@@ -2725,12 +2722,11 @@ mod tests {
 
     #[crate::test]
     fn hard_lines_size_the_ellipsis_in_their_own_fonts(cx: &mut TestAppContext) {
-        let mut cx = TestAppContext::build_with_text_system(
-            cx.dispatcher.clone(),
-            None,
-            Arc::new(TestTextSystem::default()),
-        );
-        let window = cx.add_empty_window();
+        let mut cx = cx
+            .new_app_builder()
+            .with_text_system(Arc::new(TestTextSystem::default()))
+            .build();
+        let window = &mut cx.add_empty_window();
         for (overflow, expected) in [
             (TextOverflow::Truncate("…".into()), "abcdef…"),
             (TextOverflow::TruncateStart("…".into()), "…efghij"),
@@ -2759,7 +2755,7 @@ mod tests {
 
     #[crate::test]
     fn text_layout_maps_byte_offsets_across_hard_lines(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         let origin = point(px(13.), px(23.));
         for source in ["AB\nWXYZ", "é\n\n β \n"] {
             let text = StyledText::new(source);
@@ -2926,7 +2922,7 @@ mod tests {
 
     // Keep the sequence in one update so only explicit draws can repaint the links.
     fn with_links(cx: &mut TestAppContext, test: impl FnOnce(LinkView, &mut Window, &mut App)) {
-        let (view, cx) = cx.add_window_view(|_, _| LinkView {
+        let (view, mut cx) = cx.add_window_view(|_, _| LinkView {
             source: "first and second",
             ranges: vec![0..5, 10..16],
             ..Default::default()
@@ -2971,10 +2967,11 @@ mod tests {
 
     #[crate::test]
     fn interactive_text_hover_ends_when_the_text_moves_away(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, _| LinkView {
+        let (view, mut cx) = cx.add_window_view(|_, _| LinkView {
             source: "first and second",
             ..Default::default()
         });
+        let cx = &mut cx;
         let position = view.read_with(cx, |view, _| view.at(1));
         cx.simulate_mouse_move(position, None, Default::default());
         assert_eq!(
@@ -2987,7 +2984,7 @@ mod tests {
             view.source = "";
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             *view.read_with(cx, |view, _| view.hovers.clone()).borrow(),
             [Some(1), None]
@@ -3024,7 +3021,8 @@ mod tests {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|_, _| View::default());
+        let (view, mut cx) = cx.add_window_view(|_, _| View::default());
+        let cx = &mut cx;
         let position = view.read_with(cx, |view, _| {
             view.layout.position_for_index(1).unwrap() + point(px(1.), px(1.))
         });
@@ -3052,6 +3050,7 @@ mod tests {
         wait(cx);
         assert!(cx.debug_bounds("tooltip").is_some());
         move_text(&view, cx, px(200.));
+        cx.run_frame();
         assert!(cx.debug_bounds("tooltip").is_none());
     }
 
@@ -3094,7 +3093,8 @@ mod tests {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|_, _| View::default());
+        let (view, mut cx) = cx.add_window_view(|_, _| View::default());
+        let cx = &mut cx;
         let position = view.read_with(cx, |view, _| {
             view.layout.position_for_index(1).unwrap() + point(px(1.), px(1.))
         });
@@ -3103,6 +3103,7 @@ mod tests {
                 view.menu_open = menu_open;
                 cx.notify();
             });
+            cx.run_frame();
             cx.run_until_parked();
         };
         let wait = |cx: &mut crate::VisualTestContext| {
@@ -3112,6 +3113,7 @@ mod tests {
 
         cx.simulate_mouse_move(position, None, Default::default());
         wait(cx);
+        cx.run_frame();
         assert!(cx.debug_bounds("tooltip").is_some());
         set_menu_open(cx, true);
         assert!(cx.debug_bounds("tooltip").is_none(), "kept over the menu");
@@ -3145,7 +3147,8 @@ mod tests {
             }
         }
 
-        let (_, cx) = cx.add_window_view(|_, _| View);
+        let (_, mut cx) = cx.add_window_view(|_, _| View);
+        let cx = &mut cx;
         let wait = |cx: &mut crate::VisualTestContext| {
             cx.executor().advance_clock(Duration::from_millis(500));
             cx.run_until_parked();
@@ -3153,6 +3156,7 @@ mod tests {
 
         cx.simulate_mouse_move(point(px(2.), px(2.)), None, Default::default());
         wait(cx);
+        cx.run_frame();
         assert!(cx.debug_bounds("tooltip").is_some());
         cx.simulate_keystrokes("a");
         let kept = cx.debug_bounds("tooltip").is_some();
@@ -3206,13 +3210,15 @@ mod tests {
 
         let wait = |cx: &mut crate::VisualTestContext| {
             cx.executor().advance_clock(Duration::from_millis(500));
+            cx.run_frame();
             cx.run_until_parked();
         };
         let visible = [false, true].map(|show_before_resize| {
-            let (view, cx) = cx.add_window_view(|_, _| View {
+            let (view, mut cx) = cx.add_window_view(|_, _| View {
                 width: px((104. - 21.) / 1.25),
                 layout: TextLayout::default(),
             });
+            let cx = &mut cx;
             cx.update(|window, cx| {
                 window.set_scale_factor(1.25);
                 window.draw(cx).clear(cx);
@@ -3234,7 +3240,7 @@ mod tests {
                 view.width = px((103. - 21.) / 1.25);
                 cx.notify();
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             if !show_before_resize {
                 wait(cx);
             }
@@ -3248,18 +3254,18 @@ mod tests {
     fn interactive_text_click_spans_wrapped_and_hard_lines(cx: &mut TestAppContext) {
         let source = "é start middle\nβend";
         let start = "é ".len();
-        let (view, cx) = cx.add_window_view(|_, _| LinkView {
+        let (view, mut cx) = cx.add_window_view(|_, _| LinkView {
             source,
             ranges: vec![0.."é".len(), start..source.len()],
             ..Default::default()
         });
-        let before = view.read_with(cx, |links, _| links.clone());
+        let before = view.read_with(&cx, |links, _| links.clone());
         let middle = source.find("dd").unwrap();
         assert_eq!(before.at(start).y, before.at(middle).y);
         cx.simulate_mouse_down(before.at(start), MouseButton::Left, Default::default());
         cx.simulate_resize(size(px(80.), px(200.)));
-        cx.run_until_parked();
-        let after = view.read_with(cx, |links, _| links.clone());
+        cx.run_frame();
+        let after = view.read_with(&cx, |links, _| links.clone());
         let end = source.find("end").unwrap();
         assert!(after.at(start).y < after.at(middle).y);
         assert!(after.at(middle).y < after.at(end).y);
@@ -3278,14 +3284,15 @@ mod tests {
             (TextOverflow::TruncateStart("…".into()), false),
             (TextOverflow::TruncateMiddle("…".into()), true),
         ] {
-            let (view, cx) = cx.add_window_view(|_, _| LinkView {
+            let (view, mut cx) = cx.add_window_view(|_, _| LinkView {
                 source,
                 ranges: vec![0..5, second..source.len()],
                 overflow: Some(overflow),
                 ..Default::default()
             });
+            let cx = &mut cx;
             cx.simulate_resize(size(px(200.), px(100.)));
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let links = view.read_with(cx, |links, _| links.clone());
             let shown = links.layout.text();
             assert!(shown.contains('…') && shown.ends_with("second"), "{shown}");
@@ -3309,14 +3316,15 @@ mod tests {
         let source = "abc…first link…xy";
         let cut = "abc…".len();
         let second = source.rfind('…').unwrap();
-        let (view, cx) = cx.add_window_view(|_, _| LinkView {
+        let (view, mut cx) = cx.add_window_view(|_, _| LinkView {
             source,
             ranges: vec![cut..second, second..source.len()],
             overflow: Some(TextOverflow::TruncateMiddle("…".into())),
             ..Default::default()
         });
+        let cx = &mut cx;
         cx.simulate_resize(size(px(70.), px(100.)));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let links = view.read_with(cx, |links, _| links.clone());
         assert_eq!(links.layout.text(), "abc……xy");
 
@@ -3333,14 +3341,15 @@ mod tests {
     ) {
         let source = "README → README";
         let second = source.rfind("README").unwrap();
-        let (view, cx) = cx.add_window_view(|_, _| LinkView {
+        let (view, mut cx) = cx.add_window_view(|_, _| LinkView {
             source,
             ranges: vec![0.."README".len(), second..source.len()],
             overflow: Some(TextOverflow::TruncateMiddle("".into())),
             ..Default::default()
         });
+        let cx = &mut cx;
         cx.simulate_resize(size(px(60.), px(100.)));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let links = view.read_with(cx, |links, _| links.clone());
         assert_eq!(links.layout.text(), "README");
 
@@ -3353,14 +3362,15 @@ mod tests {
     fn interactive_text_maps_text_around_an_affix_that_repeats_it(cx: &mut TestAppContext) {
         let source = "first. and some more words before second";
         let second = source.find("second").unwrap();
-        let (view, cx) = cx.add_window_view(|_, _| LinkView {
+        let (view, mut cx) = cx.add_window_view(|_, _| LinkView {
             source,
             ranges: vec![0..5, second..source.len()],
             overflow: Some(TextOverflow::TruncateMiddle("...".into())),
             ..Default::default()
         });
+        let cx = &mut cx;
         cx.simulate_resize(size(px(120.), px(100.)));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let links = view.read_with(cx, |links, _| links.clone());
         assert_eq!(links.layout.text(), "first....ond");
 
@@ -3379,14 +3389,15 @@ mod tests {
             TextOverflow::TruncateStart("…".into()),
             TextOverflow::TruncateMiddle("…".into()),
         ] {
-            let (view, cx) = cx.add_window_view(|_, _| LinkView {
+            let (view, mut cx) = cx.add_window_view(|_, _| LinkView {
                 source,
                 ranges: vec![0..5, second..source.len()],
                 overflow: Some(overflow),
                 ..Default::default()
             });
+            let cx = &mut cx;
             cx.simulate_resize(size(px(150.), px(100.)));
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let links = view.read_with(cx, |links, _| links.clone());
             let shown = links.layout.text();
             assert_eq!(shown.matches('…').count(), 2, "{shown}");
@@ -3414,15 +3425,16 @@ mod tests {
         ] {
             let first = source.find("first").unwrap();
             let second = source.find("second").unwrap();
-            let (view, cx) = cx.add_window_view(|_, _| LinkView {
+            let (view, mut cx) = cx.add_window_view(|_, _| LinkView {
                 source,
                 ranges: vec![first..first + 5, second..source.len()],
                 overflow: Some(TextOverflow::TruncateStart("…".into())),
                 line_clamp: Some(2),
                 ..Default::default()
             });
+            let cx = &mut cx;
             cx.simulate_resize(size(px(120.), px(100.)));
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let links = view.read_with(cx, |links, _| links.clone());
             let shown = links.layout.text();
             assert!(
@@ -3444,7 +3456,7 @@ mod tests {
         let source = "\u{2003}\r\nfirst\nsecond";
         let first = source.find("first").expect("first link in the source");
         let second = source.find("second").expect("second link in the source");
-        let (view, cx) = cx.add_window_view(|_, _| LinkView {
+        let (view, mut cx) = cx.add_window_view(|_, _| LinkView {
             source,
             ranges: vec![first..first + 5, second..source.len()],
             overflow: Some(TextOverflow::TruncateStart("…".into())),
@@ -3452,6 +3464,7 @@ mod tests {
             wrap: true,
             ..Default::default()
         });
+        let cx = &mut cx;
         cx.simulate_resize(size(px(120.), px(100.)));
         cx.run_until_parked();
         let links = view.read_with(cx, |links, _| links.clone());
@@ -3472,14 +3485,15 @@ mod tests {
         let second = source.find("ésecond").unwrap();
         let third = source.find("third").unwrap();
         for affix in ["...", "", "...\n"] {
-            let (view, cx) = cx.add_window_view(|_, _| LinkView {
+            let (view, mut cx) = cx.add_window_view(|_, _| LinkView {
                 source,
                 ranges: vec![0..second - 1, second..third - 1, third..source.len()],
                 overflow: Some(TextOverflow::Truncate(affix.into())),
                 ..Default::default()
             });
+            let cx = &mut cx;
             cx.simulate_resize(size(px(160.), px(150.)));
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let links = view.read_with(cx, |links, _| links.clone());
             let shown = links.layout.text();
             let shown_lines: Vec<_> = shown.split('\n').filter(|line| !line.is_empty()).collect();
@@ -3563,7 +3577,7 @@ mod tests {
                 Some(14),
             ),
         ] {
-            let (view, cx) = cx.add_window_view(|_, _| LinkView {
+            let (view, mut cx) = cx.add_window_view(|_, _| LinkView {
                 source,
                 ranges: (0..source.len()).map(|index| index..index + 1).collect(),
                 overflow: Some(TextOverflow::Truncate(affix.into())),
@@ -3571,8 +3585,9 @@ mod tests {
                 wrap,
                 ..Default::default()
             });
+            let cx = &mut cx;
             cx.simulate_resize(size(px(width), px(100.)));
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let links = view.read_with(cx, |links, _| links.clone());
             assert_eq!(
                 links.layout.text(),
@@ -3639,7 +3654,8 @@ mod tests {
             ranges: vec![0..5, 10..16],
             ..Default::default()
         });
-        let (_, cx) = cx.add_window_view(|_, _| Page(links.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| Page(links.clone()));
+        let cx = &mut cx;
         let links = links.read_with(cx, |links, _| links.clone());
         let inside = links.at(3);
         let next = cx.debug_bounds("next").unwrap().center();
@@ -3680,7 +3696,8 @@ mod tests {
             ranges: vec![0..5, 10..16],
             ..Default::default()
         });
-        let (_, cx) = cx.add_window_view(|_, _| Page(links.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| Page(links.clone()));
+        let cx = &mut cx;
         let links = links.read_with(cx, |links, _| links.clone());
         let inside = links.at(3);
         cx.simulate_mouse_move(inside, None, Default::default());
@@ -3718,7 +3735,8 @@ mod tests {
             ranges: vec![0..5, 10..16],
             ..Default::default()
         });
-        let (_, cx) = cx.add_window_view(|_, _| Page(links.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| Page(links.clone()));
+        let cx = &mut cx;
         let scroll_by = |y, position, cx: &mut crate::VisualTestContext| {
             cx.simulate_event(ScrollEvent {
                 position,
@@ -3736,20 +3754,25 @@ mod tests {
         cx.simulate_mouse_move(position, None, Default::default());
         assert_eq!(cursor(cx), None);
         scroll_by(-100., position, cx);
+        cx.run_frame();
         assert_eq!(cursor(cx), Some(CursorStyle::PointingHand));
 
         // The rest of the line belongs to the text, but not to the link.
         let after_text = point(px(290.), position.y);
         cx.simulate_mouse_move(after_text, None, Default::default());
+        cx.run_frame();
         assert_eq!(cursor(cx), None);
 
         // The link moves away from the still pointer, which then follows it.
         cx.simulate_mouse_move(position, None, Default::default());
+        cx.run_frame();
         assert_eq!(cursor(cx), Some(CursorStyle::PointingHand));
         scroll_by(100., position, cx);
+        cx.run_frame();
         assert_eq!(cursor(cx), None);
         let position = link(cx);
         cx.simulate_mouse_move(position, None, Default::default());
+        cx.run_frame();
         assert_eq!(cursor(cx), Some(CursorStyle::PointingHand));
     }
 
@@ -3799,7 +3822,8 @@ mod tests {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|_, _| TooltipView::default());
+        let (view, mut cx) = cx.add_window_view(|_, _| TooltipView::default());
+        let cx = &mut cx;
         let (layout, drawn) =
             view.read_with(cx, |view, _| (view.layout.clone(), view.drawn.clone()));
         let at = |index| layout.position_for_index(index).unwrap() + point(px(1.), px(1.));
@@ -3885,12 +3909,13 @@ mod tests {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|_, _| TooltipView {
+        let (view, mut cx) = cx.add_window_view(|_, _| TooltipView {
             source: "aaaa\nbbbb",
             builds: Rc::default(),
             layout: TextLayout::default(),
             drawn: DrawnTips::default(),
         });
+        let cx = &mut cx;
         let (layout, drawn) =
             view.read_with(cx, |view, _| (view.layout.clone(), view.drawn.clone()));
         let pointer = layout.position_for_index(5).unwrap() + point(px(1.), px(1.));
@@ -3908,7 +3933,7 @@ mod tests {
             view.source = replacement;
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         drawn.take();
         cx.update(|window, cx| {
             window.refresh();
@@ -3985,7 +4010,8 @@ mod tests {
             ranges: vec![0..5, 10..16],
             ..Default::default()
         });
-        let (_, cx) = cx.add_window_view(|_, _| Row(links.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| Row(links.clone()));
+        let cx = &mut cx;
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let links = links.read(cx).clone();
@@ -4079,7 +4105,8 @@ mod tests {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|_, _| Links(TextLayout::default()));
+        let (view, mut cx) = cx.add_window_view(|_, _| Links(TextLayout::default()));
+        let cx = &mut cx;
         let link = view.read_with(cx, |view, _| {
             view.0.position_for_index(1).unwrap() + point(px(1.), px(1.))
         });
@@ -4096,6 +4123,7 @@ mod tests {
         cx.simulate_mouse_move(point(px(5.), px(200.)), None, Default::default());
         cx.simulate_mouse_move(link, None, Default::default());
         wait(cx);
+        cx.run_frame();
         assert!(cx.debug_bounds("tooltip").is_some());
     }
 
@@ -4120,7 +4148,7 @@ mod tests {
 
     #[crate::test]
     fn text_measurement_depends_only_on_its_inputs(cx: &mut crate::TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         cx.update(|window, cx| {
             let text = SharedString::from("Several words that wrap in a narrow parent");
             let narrow = Size {
@@ -4344,7 +4372,8 @@ mod tests {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|_, _| Highlighted::default());
+        let (view, mut cx) = cx.add_window_view(|_, _| Highlighted::default());
+        let cx = &mut cx;
         let keyword = vec![(0..3, HighlightStyle::color(crate::blue()))];
         let faded = vec![(
             0..3,
@@ -4368,7 +4397,7 @@ mod tests {
                 view.highlights = highlights.clone();
                 cx.notify();
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
 
             let style = TextStyle {
                 color,
@@ -4390,7 +4419,7 @@ mod tests {
 
     #[crate::test]
     fn deferred_default_run_reuses_and_invalidates_on_style_change(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         cx.update(|window, cx| {
             let space = Size {
                 width: crate::AvailableSpace::Definite(px(200.)),
@@ -4553,10 +4582,11 @@ mod tests {
         }
 
         let observed = Rc::new(RefCell::new(None));
-        let (view, cx) = cx.add_window_view(|_, _| ToggleTooltipText {
+        let (view, mut cx) = cx.add_window_view(|_, _| ToggleTooltipText {
             with_tooltip: false,
             observed: observed.clone(),
         });
+        let cx = &mut cx;
         cx.run_until_parked();
         assert_eq!(*observed.borrow(), Some((true, false)));
 
@@ -4564,14 +4594,14 @@ mod tests {
             this.with_tooltip = true;
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(*observed.borrow(), Some((true, true)));
 
         view.update(cx, |this, cx| {
             this.with_tooltip = false;
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(*observed.borrow(), Some((true, false)));
     }
 }

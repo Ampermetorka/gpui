@@ -49,11 +49,11 @@ mod tests {
         Entity<Editor>,
         Entity<String>,
         Entity<String>,
-        &mut gpui::VisualTestContext,
+        gpui::VisualTestContext,
     ) {
         bind_keys(cx);
 
-        let (harness, cx) = cx.add_window_view(|window, cx| {
+        let (harness, mut cx) = cx.add_window_view(|window, cx| {
             let a_value = cx.new(|_| String::new());
             let b_value = cx.new(|_| String::new());
             let a = cx.new(|cx| Editor::over(a_value, window, cx));
@@ -77,7 +77,7 @@ mod tests {
 
     #[gpui::test]
     fn typing_updates_the_shared_string(cx: &mut TestAppContext) {
-        let (editor, a_value, _b_value, cx) = setup(cx);
+        let (editor, a_value, _b_value, mut cx) = setup(cx);
 
         cx.simulate_input("hello");
 
@@ -87,7 +87,7 @@ mod tests {
 
     #[gpui::test]
     fn sibling_inputs_are_isolated(cx: &mut TestAppContext) {
-        let (_editor, a_value, b_value, cx) = setup(cx);
+        let (_editor, a_value, b_value, mut cx) = setup(cx);
 
         cx.simulate_input("x");
 
@@ -99,7 +99,7 @@ mod tests {
 
     #[gpui::test]
     fn external_writes_clamp_the_cursor(cx: &mut TestAppContext) {
-        let (editor, a_value, _b_value, cx) = setup(cx);
+        let (editor, a_value, _b_value, mut cx) = setup(cx);
 
         cx.simulate_input("hello");
         cx.read_entity(&editor, |editor, _| assert_eq!(editor.cursor, 5));
@@ -122,17 +122,17 @@ mod tests {
 
     #[gpui::test]
     fn composition_replaces_the_marked_text(cx: &mut TestAppContext) {
-        let (editor, a_value, _b_value, cx) = setup(cx);
+        let (editor, a_value, _b_value, mut cx) = setup(cx);
         cx.simulate_input("a");
 
         for marked in ["n", "ni"] {
-            editor.update_in(cx, |editor, window, cx| {
+            editor.update_in(&mut cx, |editor, window, cx| {
                 editor.replace_and_mark_text_in_range(None, marked, None, window, cx)
             });
         }
         cx.read_entity(&a_value, |value, _| assert_eq!(value, "ani"));
 
-        editor.update_in(cx, |editor, window, cx| {
+        editor.update_in(&mut cx, |editor, window, cx| {
             assert_eq!(editor.marked_text_range(window, cx), Some(1..3));
             editor.replace_text_in_range(None, "に", window, cx);
             assert_eq!(editor.marked_text_range(window, cx), None);
@@ -143,8 +143,8 @@ mod tests {
 
     #[gpui::test]
     fn unmarked_text_stays_when_typing_continues(cx: &mut TestAppContext) {
-        let (editor, a_value, _b_value, cx) = setup(cx);
-        editor.update_in(cx, |editor, window, cx| {
+        let (editor, a_value, _b_value, mut cx) = setup(cx);
+        editor.update_in(&mut cx, |editor, window, cx| {
             editor.replace_and_mark_text_in_range(None, "ni", None, window, cx);
             editor.unmark_text(window, cx);
         });
@@ -156,8 +156,8 @@ mod tests {
 
     #[gpui::test]
     fn external_writes_drop_a_stale_composition(cx: &mut TestAppContext) {
-        let (editor, a_value, _b_value, cx) = setup(cx);
-        editor.update_in(cx, |editor, window, cx| {
+        let (editor, a_value, _b_value, mut cx) = setup(cx);
+        editor.update_in(&mut cx, |editor, window, cx| {
             editor.replace_and_mark_text_in_range(None, "abc", None, window, cx)
         });
 
@@ -174,7 +174,7 @@ mod tests {
 
     #[gpui::test]
     fn arrows_move_the_cursor(cx: &mut TestAppContext) {
-        let (editor, _a_value, _b_value, cx) = setup(cx);
+        let (editor, _a_value, _b_value, mut cx) = setup(cx);
 
         cx.simulate_input("abc");
         cx.read_entity(&editor, |editor, _| assert_eq!(editor.cursor, 3));

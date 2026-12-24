@@ -67,11 +67,13 @@ fn window_text_style_stack_tracks_nested_sibling_and_deferred_styles(cx: &mut Te
     }
 
     let aligns = Rc::new(RefCell::new(Vec::new()));
-    let (_view, cx) = cx.add_window_view({
+    let (_view, mut cx) = cx.add_window_view({
         let aligns = aligns.clone();
         move |_, _| StyledProbe { aligns }
     });
-    cx.refresh().unwrap();
+    let cx = &mut cx;
+    cx.update(|window, _| window.refresh());
+    cx.run_frame();
 
     assert_eq!(
         *aligns.borrow(),

@@ -494,7 +494,7 @@ mod tests {
 
     #[gpui::test]
     fn anchored_stays_on_its_position_at_fractional_scale(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         cx.update(|window, _| window.set_scale_factor(1.5));
         // A whole number of device pixels, as the edge of a laid out trigger is.
         let position = point(px(101. / 1.5), px(202. / 1.5));
@@ -696,7 +696,7 @@ mod tests {
         window: WindowHandle<V>,
         cx: &mut TestAppContext,
     ) -> Bounds<Pixels> {
-        cx.run_until_parked();
+        cx.run_frame();
         window
             .update(
                 cx,

@@ -23,7 +23,9 @@ Without it, the fallback text system lays out text but doesn't draw glyphs.
    [draw without the graphics driver](./platforms/linux.md#without-a-gpu). If
    windows appear now, update the driver.
 
-Without a usable display backend, your app may start in headless mode.
+Without a usable display backend, your app may start in headless mode. On Linux,
+windows then open and run but show nothing. On Windows, opening one fails.
+`App::graphical_environment` returns `None` in this mode.
 
 ## The build reports a Metal or Xcode error on macOS {#metal-or-xcode-errors}
 

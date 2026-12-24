@@ -1,6 +1,8 @@
 use std::{cell::Cell, ffi::OsStr, rc::Rc};
 
 use gpui::{DevicePixels, GpuSpecs, PlatformAtlas, Scene, Size};
+#[cfg(feature = "test-support")]
+use gpui_renderer_cpu::Canvas;
 use gpui_renderer_cpu::CpuRenderer;
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext, WgpuRenderer, WgpuSurfaceConfig};
 use gpui_util::ResultExt as _;
@@ -297,6 +299,37 @@ impl<S: CpuSurface> Renderer<S> {
                     false
                 }
             },
+        }
+    }
+
+    /// Draws `scene` offscreen and returns the image, without presenting anything.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn render_to_image(
+        &mut self,
+        scene: &Scene,
+        background: gpui::WindowBackgroundAppearance,
+    ) -> anyhow::Result<gpui::BgraImage> {
+        match self {
+            Self::Wgpu(renderer) => renderer.render_to_image(scene, background),
+            Self::Cpu(window) => {
+                let (width, height): (usize, usize) =
+                    (window.size.width.into(), window.size.height.into());
+                let mut pixels = vec![0; width * height];
+                window.renderer.forget();
+                window
+                    .renderer
+                    .draw(scene, Canvas::new(&mut pixels, width, height), 1);
+                // The window doesn't show this drawing, so its next frame draws everything.
+                window.renderer.forget();
+                let opaque = match background {
+                    gpui::WindowBackgroundAppearance::Opaque => 0xff00_0000,
+                    _ => 0,
+                };
+                let bytes = pixels
+                    .iter()
+                    .flat_map(|pixel| (pixel | opaque).to_le_bytes());
+                gpui::BgraImage::from_bgra(width as u32, height as u32, bytes.collect())
+            }
         }
     }
 

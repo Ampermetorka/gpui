@@ -150,7 +150,7 @@ mod tests {
 
     #[gpui::test]
     fn styles_apply_to_the_element_and_its_children(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let cache = cx.update(|_, cx| RetainAllImageCache::new(cx));
         let child = Rc::new(Cell::new(None));
         cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
@@ -190,7 +190,7 @@ mod tests {
 
     #[gpui::test]
     fn children_are_clipped_inside_a_border_rounded_to_device_pixels(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let cache = cx.update(|_, cx| RetainAllImageCache::new(cx));
         cx.update(|window, _| window.set_scale_factor(1.75));
         cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
@@ -223,7 +223,7 @@ mod tests {
 
     #[gpui::test]
     fn hidden_and_invisible_elements_paint_nothing(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let cache = cx.update(|_, cx| RetainAllImageCache::new(cx));
         type Restyle = fn(ImageCacheElement) -> ImageCacheElement;
         let cases: [(Restyle, usize, usize); 3] = [
@@ -291,13 +291,14 @@ mod tests {
             cx.set_http_client(FakeHttpClient::create(|_| std::future::pending()));
         });
         let cache = cx.update(RetainAllImageCache::new);
-        let (_, cx) = cx.add_window_view({
+        let (_, mut cx) = cx.add_window_view({
             let cache = cache.clone();
             move |_, _| Rows {
                 cache,
                 list: ListState::new(1, ListAlignment::Top, px(0.)),
             }
         });
+        let cx = &mut cx;
         cx.run_until_parked();
 
         cache.read_with(cx, |cache, _| assert_eq!(cache.len(), 2));

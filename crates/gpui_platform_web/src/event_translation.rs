@@ -1,6 +1,6 @@
 use gpui::{
-    Bounds, CursorStyle, Modifiers, MouseButton, Pixels, Point, ScrollDelta, Size, TouchId, point,
-    px, size,
+    Bounds, CursorStyle, Modifiers, MouseButton, Pixels, Point, ScrollDelta, TouchId, point, px,
+    size,
 };
 use gpui_util::collections::FxHashMap;
 use unicode_script::{Script, UnicodeScript};
@@ -280,21 +280,15 @@ pub(crate) fn mouse_release(
     (button, modifiers)
 }
 
-/// The scroll delta of a wheel event with this DOM `deltaMode` in a window of `page` size.
+/// The scroll delta of a wheel event with this DOM `deltaMode`.
 /// The DOM and GPUI scroll in opposite directions.
-pub(crate) fn wheel_delta(
-    delta_mode: u32,
-    x: f64,
-    y: f64,
-    sideways: bool,
-    page: Size<Pixels>,
-) -> ScrollDelta {
+pub(crate) fn wheel_delta(delta_mode: u32, x: f64, y: f64, sideways: bool) -> ScrollDelta {
     let (x, y) = if sideways && x == 0. { (y, x) } else { (x, y) };
     let (x, y) = (-x as f32, -y as f32);
     match delta_mode {
         1 => ScrollDelta::Lines(point(x, y)),
         // One screen at a time, a mouse setting on Windows.
-        2 => ScrollDelta::Pixels(point(page.width * x, page.height * y)),
+        2 => ScrollDelta::Pages(point(x, y)),
         _ => ScrollDelta::Pixels(point(px(x), px(y))),
     }
 }
@@ -487,6 +481,22 @@ mod tests {
         for key_code in [8, 13, 27, 78] {
             assert!(!input_method_handles_key(key_code), "{key_code}");
         }
+    }
+
+    #[test]
+    fn wheel_delta_mode_selects_the_scroll_unit() {
+        assert!(matches!(
+            wheel_delta(0, 3., -4., false),
+            ScrollDelta::Pixels(delta) if delta == point(px(-3.), px(4.))
+        ));
+        assert!(matches!(
+            wheel_delta(1, 3., -4., false),
+            ScrollDelta::Lines(delta) if delta == point(-3., 4.)
+        ));
+        assert!(matches!(
+            wheel_delta(2, 0.5, -1., false),
+            ScrollDelta::Pages(delta) if delta == point(-0.5, 1.)
+        ));
     }
 
     #[test]
@@ -805,16 +815,16 @@ mod tests {
     #[test]
     fn shift_turns_the_wheel_sideways() {
         let pixels =
-            |x, y, shift| wheel_delta(0, x, y, shift, Size::default()).pixel_delta(px(20.));
+            |x, y, shift| wheel_delta(0, x, y, shift).pixel_delta(px(20.), gpui::Size::default());
         assert_eq!(pixels(0., 3., true), point(px(-3.), px(0.)));
         assert_eq!(pixels(0., 3., false), point(px(0.), px(-3.)));
         assert_eq!(pixels(1., 3., true), point(px(-1.), px(-3.)));
     }
 
     #[test]
-    fn a_page_of_wheel_scrolling_is_the_window_size() {
+    fn a_page_of_wheel_scrolling_is_the_viewport_size() {
         let page = gpui::size(px(800.), px(600.));
-        let pixels = |mode| wheel_delta(mode, 0., 1., false, page).pixel_delta(px(20.));
+        let pixels = |mode| wheel_delta(mode, 0., 1., false).pixel_delta(px(20.), page);
         assert_eq!(pixels(0), point(px(0.), px(-1.)));
         assert_eq!(pixels(1), point(px(0.), px(-20.)));
         assert_eq!(pixels(2), point(px(0.), px(-600.)));

@@ -746,7 +746,17 @@ mod tests {
 
     #[test]
     fn test_parse_context_rejects_unexpected_characters() {
-        for source in ["Editor, Pane", "Editor && Pane", "(Editor)", "mode=full;"] {
+        for source in [
+            "Editor, Pane",
+            "Editor && Pane",
+            "(Editor)",
+            "mode=full;",
+            "Editor.main",
+            "Editor > Pane",
+            "extension=c++",
+            "!Editor",
+            "= visible",
+        ] {
             assert!(
                 KeyContext::parse(source).is_err(),
                 "{source:?} should not parse"

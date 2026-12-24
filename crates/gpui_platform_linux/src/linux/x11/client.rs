@@ -6,7 +6,7 @@ use calloop::{
     timer::{TimeoutAction, Timer},
 };
 use core::str;
-use gpui::{Capslock, GraphicalEnvironment};
+use gpui::{Capslock, ClipboardKind, GraphicalEnvironment};
 use gpui_util::{
     ResultExt as _,
     collections::{FxHashMap, FxHashSet},
@@ -977,6 +977,7 @@ impl X11Client {
             for x_window in windows_to_refresh {
                 if let Some(window) = self.get_window(x_window) {
                     window.refresh(RequestFrameOptions {
+                        bypass_inactive_throttling: false,
                         require_presentation: true,
                         force_render: false,
                         signal_at: PlatformFrameSignal::capture(Instant::now),
@@ -2330,67 +2331,37 @@ impl X11Client {
         );
     }
 
-    pub(crate) fn write_to_primary(&self, item: gpui::ClipboardItem) {
+    pub(crate) fn write_clipboard(&self, kind: ClipboardKind, item: gpui::ClipboardItem) {
         let mut state = self.0.borrow_mut();
         state
             .clipboard
-            .set(
-                &item,
-                clipboard::ClipboardKind::Primary,
-                clipboard::WaitConfig::None,
-            )
-            .context("X11 Failed to write to clipboard (primary)")
+            .set(&item, kind, clipboard::WaitConfig::None)
+            .with_context(|| format!("X11: Failed to write to clipboard ({kind:?})"))
             .log_with_level(log::Level::Debug);
-        state.primary_item.replace(item);
-    }
-
-    pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
-        let mut state = self.0.borrow_mut();
-        state
-            .clipboard
-            .set(
-                &item,
-                clipboard::ClipboardKind::Clipboard,
-                clipboard::WaitConfig::None,
-            )
-            .context("X11: Failed to write to clipboard (clipboard)")
-            .log_with_level(log::Level::Debug);
-        state.clipboard_item.replace(item);
-    }
-
-    pub(crate) fn read_from_primary(
-        &self,
-        preferences: &gpui::ClipboardImagePreferences,
-    ) -> Option<gpui::ClipboardItem> {
-        let state = self.0.borrow_mut();
-        // As for the clipboard, our own item still has its metadata.
-        if state.clipboard.is_owner(clipboard::ClipboardKind::Primary) {
-            return state.primary_item.clone();
+        match kind {
+            ClipboardKind::Standard => state.clipboard_item = Some(item),
+            ClipboardKind::Primary => state.primary_item = Some(item),
         }
-        state
-            .clipboard
-            .get_any(clipboard::ClipboardKind::Primary, preferences)
-            .context("X11: Failed to read from clipboard (primary)")
-            .log_with_level(log::Level::Debug)
     }
 
-    pub(crate) fn read_from_clipboard(
+    pub(crate) fn read_clipboard(
         &self,
+        kind: ClipboardKind,
         preferences: &gpui::ClipboardImagePreferences,
     ) -> Option<gpui::ClipboardItem> {
         let state = self.0.borrow_mut();
         // if the last copy was from this app, return our cached item
         // which has metadata attached.
-        if state
-            .clipboard
-            .is_owner(clipboard::ClipboardKind::Clipboard)
-        {
-            return state.clipboard_item.clone();
+        if state.clipboard.is_owner(kind) {
+            return match kind {
+                ClipboardKind::Standard => state.clipboard_item.clone(),
+                ClipboardKind::Primary => state.primary_item.clone(),
+            };
         }
         state
             .clipboard
-            .get_any(clipboard::ClipboardKind::Clipboard, preferences)
-            .context("X11: Failed to read from clipboard (clipboard)")
+            .get_any(kind, preferences)
+            .with_context(|| format!("X11: Failed to read from clipboard ({kind:?})"))
             .log_with_level(log::Level::Debug)
     }
 
@@ -2804,6 +2775,7 @@ impl X11ClientState {
                             let window = window.window.clone();
                             drop(state);
                             window.refresh(RequestFrameOptions {
+                                bypass_inactive_throttling: false,
                                 require_presentation: false,
                                 force_render: false,
                                 signal_at: PlatformFrameSignal::capture(|| instant),

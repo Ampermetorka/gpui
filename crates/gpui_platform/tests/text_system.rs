@@ -286,14 +286,14 @@ fn subpixel_variants_move_ink_by_fractions_of_a_device_pixel() -> Result<()> {
     Ok(())
 }
 
-// Painting takes a window, and `HeadlessAppContext` needs `test-support`, which dev-dependencies
+// Painting takes a window, and `TestAppContext` needs `test-support`, which dev-dependencies
 // leave off.
 #[cfg(feature = "test-support")]
 #[test]
 fn text_shrunk_to_a_font_size_of_zero_draws_nothing() -> Result<()> {
     use gpui::{
-        AppContext as _, Context, HeadlessAppContext, IntoElement, ParentElement as _, Render,
-        Styled as _, Window, div, size, white,
+        Context, IntoElement, ParentElement as _, Render, Styled as _, TestAppContext, Window, div,
+        size, white,
     };
 
     struct Sample {
@@ -316,15 +316,15 @@ fn text_shrunk_to_a_font_size_of_zero_draws_nothing() -> Result<()> {
 
     let text_system = text_system_with_ibm_plex()?;
     text_system.add_fonts(vec![Cow::Borrowed(COLOR_FONT)])?;
-    let mut cx = HeadlessAppContext::with_platform(
-        text_system,
-        Arc::new(()),
-        gpui_platform::current_headless_renderer,
-    );
-    let window = cx.open_window(size(px(200.), px(200.)), |_, cx| {
-        cx.new(|_| Sample { font_size: px(16.) })
-    })?;
-    let ink = |cx: &mut HeadlessAppContext| -> Result<usize> {
+    let mut cx = TestAppContext::builder()
+        .with_text_system(text_system)
+        .with_renderer_factory(gpui_platform::current_headless_renderer)
+        .build();
+    let window = cx.open_window(size(px(200.), px(200.)), |_, _| Sample {
+        font_size: px(16.),
+    });
+    let ink = |cx: &mut TestAppContext| -> Result<usize> {
+        cx.run_frame();
         let image = cx.capture_screenshot(window.into())?;
         let pixels = image.pixels();
         Ok(pixels.iter().filter(|&&pixel| pixel != pixels[0]).count())
@@ -1008,14 +1008,16 @@ fn cached_mixed_script_layouts_match_uncached_ones() -> Result<()> {
     Ok(())
 }
 
-// Only a window can end a frame outside `gpui`, and `HeadlessAppContext` needs
+// Only a window can end a frame outside `gpui`, and `TestAppContext` needs
 // `test-support`. Dev-dependencies leave it off because benchmarks share them.
 #[cfg(feature = "test-support")]
 #[test]
 fn cached_mixed_script_layouts_match_uncached_ones_across_frames() -> Result<()> {
-    use gpui::{AppContext as _, Empty, HeadlessAppContext, size};
+    use gpui::{AppContext as _, Empty, TestAppContext, size};
 
-    let mut cx = HeadlessAppContext::new(gpui_platform::current_text_system());
+    let mut cx = TestAppContext::builder()
+        .with_text_system(gpui_platform::current_text_system())
+        .build();
     let system = cx.update(|cx| cx.text_system().clone());
     system.add_fonts(
         MIXED_SCRIPT_FONTS
@@ -1023,7 +1025,7 @@ fn cached_mixed_script_layouts_match_uncached_ones_across_frames() -> Result<()>
             .map(|&font| Cow::Borrowed(font))
             .collect(),
     )?;
-    let window = cx.open_window(size(px(100.), px(100.)), |_, cx| cx.new(|_| Empty))?;
+    let window = cx.open_window(size(px(100.), px(100.)), |_, _| Empty);
     let cached = cx.update_window(window.into(), |_, window, _| window.text_system().clone())?;
 
     // Nothing but the cache holds these lines, unlike the ones under a wrapped layout.
@@ -2962,6 +2964,30 @@ fn fallback_glyphs_do_not_change_line_ascent_or_descent() -> Result<()> {
         &layout,
         (px(20.5), px(5.5)),
         "a run in a taller font the caller asked for counts towards the line",
+    );
+    Ok(())
+}
+
+/// Font metrics report a negative descent and line layouts a positive one, so the baseline offset
+/// computed from either has to agree.
+#[test]
+fn font_metrics_baseline_offset_matches_the_line_layout() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(COLOR_FONT)])?;
+    let font_id = text_system.font_id(&font("GpuiTestColor"))?;
+    let font_size = px(20.);
+    let line_height = px(30.);
+
+    let metrics = text_system.font_metrics(font_id);
+    assert!((metrics.descent(font_size) - px(-4.)).abs() < px(0.01));
+
+    let layout = text_system.layout_line("Am", font_size, &[FontRun { font_id, len: 2 }]);
+    assert_ascent_and_descent(&layout, (px(16.), px(4.)), "GpuiTestColor");
+    let painted = (line_height - layout.ascent - layout.descent) / 2. + layout.ascent;
+    let offset = metrics.baseline_offset(font_size, line_height);
+    assert!(
+        (offset - painted).abs() < px(0.01),
+        "expected {painted:?}, got {offset:?}"
     );
     Ok(())
 }

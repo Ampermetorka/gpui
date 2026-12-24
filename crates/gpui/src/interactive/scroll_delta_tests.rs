@@ -17,4 +17,11 @@ fn scrolling_on_one_axis_preserves_the_other_axis() {
         panic!("expected lines");
     };
     assert_eq!(delta, point(3., -2.));
+
+    let first = ScrollDelta::Pages(point(1., -2.));
+    let next = ScrollDelta::Pages(point(0., 1.));
+    let ScrollDelta::Pages(delta) = first.coalesce(next) else {
+        panic!("expected pages");
+    };
+    assert_eq!(delta, point(1., 1.));
 }

@@ -1,4 +1,4 @@
-use crate::{App, AppContext, GpuiBorrow, VisualContext, Window, seal::Sealed};
+use crate::{App, AppContext, GpuiBorrow, Window, WindowContext, seal::Sealed};
 use anyhow::{Context as _, Result};
 use derive_more::{Deref, DerefMut};
 use futures::task::AtomicWaker;
@@ -723,10 +723,18 @@ impl<T: 'static> Entity<T> {
         cx.update_entity(self, update)
     }
 
-    /// Updates the entity referenced by this handle with the given function.
+    /// Borrows the entity mutably until the guard is dropped, then notifies observers.
+    /// Requires direct access to an [`App`]. For scoped contexts such as
+    /// [`crate::AsyncApp`], use [`Self::update`] or borrow inside [`AppContext::update_app`].
+    ///
+    /// ```compile_fail,E0277
+    /// fn borrow<T: 'static>(entity: &gpui::Entity<T>, cx: &mut gpui::AsyncApp) {
+    ///     let _guard = entity.as_mut(cx);
+    /// }
+    /// ```
     #[inline]
-    pub fn as_mut<'a, C: AppContext>(&self, cx: &'a mut C) -> GpuiBorrow<'a, T> {
-        cx.as_mut(self)
+    pub fn as_mut<'a, C: std::borrow::BorrowMut<App>>(&self, cx: &'a mut C) -> GpuiBorrow<'a, T> {
+        GpuiBorrow::new(self, cx.borrow_mut())
     }
 
     /// Updates the entity referenced by this handle with the given function.
@@ -738,11 +746,10 @@ impl<T: 'static> Entity<T> {
         })
     }
 
-    /// Updates the entity referenced by this handle with the given function if
-    /// the referenced entity still exists, within a visual context that has a window.
-    /// Returns an error if the window has been closed.
+    /// Updates this entity with its window, as resolved by
+    /// [`WindowContext::update_window_entity`].
     #[inline]
-    pub fn update_in<R, C: VisualContext>(
+    pub fn update_in<R, C: WindowContext>(
         &self,
         cx: &mut C,
         update: impl FnOnce(&mut T, &mut Window, &mut Context<T>) -> R,
@@ -1030,9 +1037,8 @@ impl<T: 'static> WeakEntity<T> {
         Ok(cx.update_entity(&entity, update))
     }
 
-    /// Updates the entity referenced by this handle with the given function if
-    /// the referenced entity still exists, within a visual context that has a window.
-    /// Returns an error if the entity has been released.
+    /// Updates the entity with its current window. Returns an error if the entity
+    /// was released or its window is unavailable.
     #[inline(always)]
     pub fn update_in<C, R>(
         &self,

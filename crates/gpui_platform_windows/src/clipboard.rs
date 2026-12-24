@@ -807,7 +807,8 @@ mod tests {
         let _desktop = crate::WindowsPlatform::lock_desktop_for_test();
         use gpui::Platform as _;
         let platform = crate::WindowsPlatform::new(true).unwrap();
-        let write_to_clipboard = |item| platform.write_to_clipboard(item);
+        let write_to_clipboard =
+            |item| platform.write_clipboard(gpui::ClipboardKind::Standard, item);
         for (text, native, expected) in [
             ("before\0after", "before after", "before after"),
             ("a\nb\nc", "a\r\nb\r\nc", "a\nb\nc"),
@@ -889,6 +890,19 @@ mod tests {
         limits.max_frame_bytes = 15;
         let error = crate::wic::convert_to_png(GIF, limits).unwrap_err();
         assert!(error.to_string().contains("canvas exceeds"), "{error}");
+    }
+
+    #[test]
+    fn rejects_overflowing_dib_pixel_offsets() {
+        let mut dib = [0u8; 40];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[14..16].copy_from_slice(&8u16.to_le_bytes());
+        dib[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(convert_dib_to_bmp(&dib).is_none());
+
+        dib[32..36].copy_from_slice(&1u32.to_le_bytes());
+        dib[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(convert_dib_to_bmp(&dib).is_none());
     }
 
     #[test]

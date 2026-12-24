@@ -1019,7 +1019,7 @@ mod tests {
             })
         });
 
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         window.update(|window, _| window.activate_window());
         window.run_until_parked();
 

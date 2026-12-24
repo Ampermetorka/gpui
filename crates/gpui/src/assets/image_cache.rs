@@ -282,10 +282,11 @@ mod tests {
         let first = cx.update(RetainAllImageCache::new);
         let second = cx.update(RetainAllImageCache::new);
         let child = cx.new(|_| Child(0));
-        let (parent, cx) = cx.add_window_view(|_, _| Parent {
+        let (parent, mut cx) = cx.add_window_view(|_, _| Parent {
             cache: first.clone(),
             child: child.clone(),
         });
+        let cx = &mut cx;
         cx.update(|window, cx| window.draw(cx).clear(cx));
         first.read_with(cx, |cache, _| assert_eq!(cache.len(), 1));
         let renders = child.read_with(cx, |child, _| child.0);
@@ -309,11 +310,12 @@ mod tests {
         });
         let cache = cx.update(RetainAllImageCache::new);
         let renders = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view({
+        let (_, mut cx) = cx.add_window_view({
             let cache = cache.clone();
             let renders = renders.clone();
             move |_, _| ImageView { cache, renders }
         });
+        let cx = &mut cx;
 
         for clear in [false, true] {
             let renders_before = renders.get();
@@ -325,7 +327,7 @@ mod tests {
                 }
                 assert!(cache.is_empty());
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
 
             assert_eq!(renders.get(), renders_before + 1, "clear: {clear}");
             cache.read_with(cx, |cache, _| assert_eq!(cache.len(), 1, "clear: {clear}"));

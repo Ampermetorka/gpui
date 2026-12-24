@@ -229,7 +229,7 @@ mod tests {
         }
 
         let pings = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view(|window, cx| {
+        let (_, mut cx) = cx.add_window_view(|window, cx| {
             let focus_handle = cx.focus_handle();
             window.focus(&focus_handle, cx);
             View {
@@ -237,6 +237,7 @@ mod tests {
                 pings: pings.clone(),
             }
         });
+        let cx = &mut cx;
         cx.update(|window, _| window.activate_window());
 
         cx.simulate_mouse_down(

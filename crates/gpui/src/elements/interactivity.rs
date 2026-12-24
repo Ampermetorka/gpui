@@ -8,9 +8,9 @@ use crate::{
     InspectorElementId, IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton,
     KeyboardClickEvent, LayoutId, ModifiersChangedEvent, MouseButton, MouseClickEvent,
     MouseDownEvent, MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent,
-    OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels, Point, Render, ScrollEvent,
-    ScrollSource, SharedString, Size, Style, StyleRefinement, Styled, TooltipId, Visibility,
-    Window, WindowControlArea,
+    OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels, Point, Render, ScrollDelta,
+    ScrollEvent, ScrollSource, SharedString, Size, Style, StyleRefinement, Styled, TooltipId,
+    Visibility, Window, WindowControlArea,
     element::ElementBox,
     geometry::PrecisePixels,
     point, size,
@@ -4046,6 +4046,7 @@ impl Interactivity {
             let allow_concurrent_scroll = style.allow_concurrent_scroll;
             let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
             let line_height = window.line_height();
+            let viewport_size = hitbox.bounds.size;
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
             let scroll_max = self.scroll_max;
@@ -4053,7 +4054,7 @@ impl Interactivity {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     let mut scroll_offset = scroll_offset.borrow_mut();
                     let old_scroll_offset = *scroll_offset;
-                    let mut delta = event.delta.pixel_delta(line_height);
+                    let mut delta = event.delta.pixel_delta(line_height, viewport_size);
 
                     if restrict_scroll_to_axis
                         && event.delta.precise()
@@ -4069,12 +4070,22 @@ impl Interactivity {
                     // A wheel may have only one axis, but a finger can move along either.
                     let scroll_from_other_axis =
                         !restrict_scroll_to_axis && event.source != ScrollSource::Touch;
+                    // Input redirected to the other axis moves by that axis's page size,
+                    // e.g. a vertical page over a horizontal strip.
+                    let redirected_delta = match event.delta {
+                        ScrollDelta::Pages(_) => event.delta.pixel_delta(
+                            line_height,
+                            size(viewport_size.height, viewport_size.width),
+                        ),
+                        ScrollDelta::Pixels(_) | ScrollDelta::Lines(_) => delta,
+                    };
+
                     let mut delta_x = match overflow.x {
                         Overflow::Scroll if !delta.x.is_zero() => delta.x,
                         Overflow::Scroll
                             if scroll_from_other_axis && overflow.y != Overflow::Scroll =>
                         {
-                            delta.y
+                            redirected_delta.y
                         }
                         Overflow::Visible
                         | Overflow::Clip
@@ -4086,7 +4097,7 @@ impl Interactivity {
                         Overflow::Scroll
                             if scroll_from_other_axis && overflow.x != Overflow::Scroll =>
                         {
-                            delta.x
+                            redirected_delta.x
                         }
                         Overflow::Visible
                         | Overflow::Clip
@@ -5241,6 +5252,7 @@ impl ScrollHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TestBackgroundExecutorExt as _;
     use crate::{
         AnyWindowHandle, AppContext as _, Axis, Context, Div, ExternalPaths, GestureTuning,
         InputEvent, IntoElement, Keystroke, Modifiers, MouseMoveEvent, ScaledPixels, ScrollDelta,
@@ -5440,7 +5452,7 @@ mod tests {
         let focus: Change = |_, handle, window, cx| window.focus(handle, cx);
         let (black, red, blue) = (crate::black(), crate::red(), crate::blue());
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         for (before_prepaint, before_paint, prepainted, painted) in [
             (keep, keep, black, black),
             (restyle, keep, red, red),
@@ -5511,7 +5523,7 @@ mod tests {
             }
         }
 
-        let (_, cx) = cx.add_window_view(|_, _| View);
+        let (_, mut cx) = cx.add_window_view(|_, _| View);
         cx.update(|window, cx| window.draw(cx).clear(cx));
     }
 
@@ -5531,7 +5543,7 @@ mod tests {
         }
 
         let clicks = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view(|_, _| Button(clicks.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| Button(clicks.clone()));
         let listeners = cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             window.rendered_frame.records.count_mouse_listeners()
@@ -5581,10 +5593,11 @@ mod tests {
 
         for clipped in [Axis::Horizontal, Axis::Vertical] {
             let clicks = Rc::new(Cell::new(0));
-            let (_, window) = cx.add_window_view(|_, _| View {
+            let (_, mut window) = cx.add_window_view(|_, _| View {
                 clipped,
                 clicks: clicks.clone(),
             });
+            let window = &mut window;
             window.update(|window, cx| window.draw(cx).clear(cx));
             for (x, y) in [(50., 5.), (50., 95.), (5., 50.), (95., 50.)] {
                 window.simulate_click(point(px(x), px(y)), Modifiers::default());
@@ -5601,7 +5614,7 @@ mod tests {
 
     #[gpui::test]
     fn overflow_is_clipped_inside_borders_rounded_to_device_pixels(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         for (scale_factor, border, painted_border) in
             [(1.75, 1., 2.), (1.25, 3., 4.), (1.5, 1., 1.), (1., 0.4, 1.)]
         {
@@ -5654,7 +5667,8 @@ mod tests {
         }
 
         let clicks = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view(|_, _| Button(clicks.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| Button(clicks.clone()));
+        let cx = &mut cx;
         let inside = point(px(10.), px(10.));
         let outside = point(px(200.), px(200.));
         cx.simulate_mouse_down(inside, MouseButton::Left, Modifiers::none());
@@ -5687,7 +5701,8 @@ mod tests {
         }
 
         let clicks = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view(|_, _| Row(clicks.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| Row(clicks.clone()));
+        let cx = &mut cx;
         // Both clicks arrive before the next frame.
         cx.update(|window, cx| {
             for position in [point(px(10.), px(10.)), point(px(200.), px(200.))] {
@@ -5773,10 +5788,11 @@ mod tests {
                 painted_active: Rc::default(),
                 clicks: Rc::default(),
             };
-            let (view, cx) = cx.add_window_view({
+            let (view, mut cx) = cx.add_window_view({
                 let row = row.clone();
                 |_, _| row
             });
+            let cx = &mut cx;
             let set_enabled = |enabled, cx: &mut VisualTestContext| {
                 row.enabled.set(enabled);
                 view.update(cx, |_, cx| cx.notify());
@@ -5786,6 +5802,7 @@ mod tests {
 
             cx.simulate_mouse_move(inside, None, Modifiers::none());
             cx.simulate_mouse_down(inside, left, Modifiers::none());
+            cx.run_frame();
             assert!(row.painted_active.get(), "{release:?}");
             match release {
                 While::Hidden => {
@@ -5799,6 +5816,7 @@ mod tests {
             // The button is neither pressed nor dragged by a pointer without a press, and a press
             // that began elsewhere doesn't click it.
             cx.simulate_mouse_move(inside, None, Modifiers::none());
+            cx.run_frame();
             assert!(!row.painted_active.get(), "{release:?}");
             cx.simulate_mouse_move(point(px(30.), px(30.)), None, Modifiers::none());
             assert!(!cx.update(|_, cx| cx.has_active_drag()), "{release:?}");
@@ -5845,11 +5863,11 @@ mod tests {
         cx: &mut TestAppContext,
     ) -> (
         Entity<ActiveStyleButton>,
-        &mut VisualTestContext,
+        VisualTestContext,
         Rc<Cell<(bool, bool)>>,
     ) {
         let painted = Rc::new(Cell::new((false, false)));
-        let (button, cx) = cx.add_window_view(|_, _| ActiveStyleButton {
+        let (button, mut cx) = cx.add_window_view(|_, _| ActiveStyleButton {
             enabled: true,
             painted: painted.clone(),
         });
@@ -5859,6 +5877,7 @@ mod tests {
             MouseButton::Left,
             Modifiers::none(),
         );
+        cx.run_frame();
         assert_eq!(painted.get(), (true, true));
         (button, cx, painted)
     }
@@ -5872,12 +5891,13 @@ mod tests {
             button.enabled = enabled;
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
     }
 
     #[gpui::test]
     fn disabled_active_styles_end_when_another_button_remains_pressed(cx: &mut TestAppContext) {
-        let (button, cx, painted) = press_active_style_button(cx);
+        let (button, mut cx, painted) = press_active_style_button(cx);
+        let cx = &mut cx;
         let outside = point(px(200.), px(200.));
         set_active_style_button_enabled(&button, false, cx);
         cx.simulate_mouse_down(outside, MouseButton::Right, Modifiers::none());
@@ -5892,7 +5912,8 @@ mod tests {
     fn disabled_active_styles_end_when_the_button_is_pressed_again_between_frames(
         cx: &mut TestAppContext,
     ) {
-        let (button, cx, painted) = press_active_style_button(cx);
+        let (button, mut cx, painted) = press_active_style_button(cx);
+        let cx = &mut cx;
         let outside = point(px(200.), px(200.));
         set_active_style_button_enabled(&button, false, cx);
         cx.update(|window, cx| {
@@ -5926,7 +5947,8 @@ mod tests {
 
     #[gpui::test]
     fn disabled_active_styles_end_when_the_window_deactivates(cx: &mut TestAppContext) {
-        let (button, cx, painted) = press_active_style_button(cx);
+        let (button, mut cx, painted) = press_active_style_button(cx);
+        let cx = &mut cx;
         set_active_style_button_enabled(&button, false, cx);
         cx.platform_window().simulate_active_status_change(false);
         set_active_style_button_enabled(&button, true, cx);
@@ -5941,7 +5963,8 @@ mod tests {
 
     #[gpui::test]
     fn disabled_active_styles_end_when_a_later_press_starts_a_drag(cx: &mut TestAppContext) {
-        let (button, cx, painted) = press_active_style_button(cx);
+        let (button, mut cx, painted) = press_active_style_button(cx);
+        let cx = &mut cx;
         set_active_style_button_enabled(&button, false, cx);
         cx.simulate_mouse_up(
             point(px(200.), px(200.)),
@@ -5954,10 +5977,12 @@ mod tests {
             MouseButton::Left,
             Modifiers::none(),
         );
+        cx.run_frame();
         assert_eq!(painted.get(), (true, true));
 
         let drag_position = point(px(30.), px(30.));
         cx.simulate_mouse_move(drag_position, MouseButton::Left, Modifiers::none());
+        cx.run_frame();
         assert!(cx.update(|_, cx| cx.has_active_drag()));
         assert_eq!(painted.get(), (false, false));
         cx.simulate_mouse_up(drag_position, MouseButton::Left, Modifiers::none());
@@ -5967,7 +5992,8 @@ mod tests {
     fn disabled_pending_drag_ends_when_the_button_is_pressed_again_between_frames(
         cx: &mut TestAppContext,
     ) {
-        let (button, cx, _) = press_active_style_button(cx);
+        let (button, mut cx, _) = press_active_style_button(cx);
+        let cx = &mut cx;
         let outside = point(px(200.), px(200.));
         set_active_style_button_enabled(&button, false, cx);
         cx.update(|window, cx| {
@@ -6003,7 +6029,8 @@ mod tests {
 
     #[gpui::test]
     fn disabled_pending_drag_ends_after_deactivation_and_a_new_press(cx: &mut TestAppContext) {
-        let (button, cx, _) = press_active_style_button(cx);
+        let (button, mut cx, _) = press_active_style_button(cx);
+        let cx = &mut cx;
         set_active_style_button_enabled(&button, false, cx);
         cx.platform_window().simulate_active_status_change(false);
         cx.platform_window().simulate_active_status_change(true);
@@ -6019,7 +6046,8 @@ mod tests {
 
     #[gpui::test]
     fn disabled_pending_drag_survives_the_release_of_another_button(cx: &mut TestAppContext) {
-        let (button, cx, _) = press_active_style_button(cx);
+        let (button, mut cx, _) = press_active_style_button(cx);
+        let cx = &mut cx;
         let outside = point(px(200.), px(200.));
         set_active_style_button_enabled(&button, false, cx);
         cx.simulate_mouse_down(outside, MouseButton::Right, Modifiers::none());
@@ -6068,15 +6096,17 @@ mod tests {
         }
 
         let button = Button::default();
-        let (_, cx) = cx.add_window_view({
+        let (_, mut cx) = cx.add_window_view({
             let button = button.clone();
             |_, _| button
         });
+        let cx = &mut cx;
         let inside = point(px(10.), px(10.));
         let left = MouseButton::Left;
 
         cx.simulate_mouse_move(inside, None, Modifiers::none());
         cx.simulate_mouse_down(inside, left, Modifiers::none());
+        cx.run_frame();
         assert!(button.painted_active.get());
 
         // The window manager takes over the pointer to move the window, and keeps the release.
@@ -6087,6 +6117,7 @@ mod tests {
         });
         assert_eq!(*button.hover_transitions.borrow(), [true, false]);
         cx.simulate_mouse_move(inside, None, Modifiers::none());
+        cx.run_frame();
         assert!(!button.painted_active.get());
         assert_eq!(*button.hover_transitions.borrow(), [true, false, true]);
 
@@ -6116,7 +6147,8 @@ mod tests {
         }
 
         let clicks = Rc::new(RefCell::new(Vec::new()));
-        let (_, cx) = cx.add_window_view(|_, _| Button(clicks.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| Button(clicks.clone()));
+        let cx = &mut cx;
         let inside = point(px(10.), px(10.));
         let outside = point(px(200.), px(200.));
 
@@ -6159,7 +6191,8 @@ mod tests {
         }
 
         let clicks = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view(|_, _| Row(clicks.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| Row(clicks.clone()));
+        let cx = &mut cx;
         for distance in [1., 10.] {
             // One update draws only at its end, like a slow frame.
             cx.update(|window, cx| {
@@ -6208,7 +6241,8 @@ mod tests {
         }
 
         let clicks = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view(|_, _| Button(clicks.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| Button(clicks.clone()));
+        let cx = &mut cx;
         let inside = point(px(10.), px(10.));
         cx.simulate_mouse_down(inside, MouseButton::Left, Modifiers::none());
         cx.simulate_mouse_up(inside, MouseButton::Right, Modifiers::none());
@@ -6244,7 +6278,8 @@ mod tests {
         }
 
         let events = Rc::new(RefCell::new(Vec::new()));
-        let (_, cx) = cx.add_window_view(|_, _| View(events.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| View(events.clone()));
+        let cx = &mut cx;
         for (position, expected) in [
             (
                 point(px(10.), px(10.)),
@@ -6308,7 +6343,8 @@ mod tests {
         }
 
         let events = Rc::new(RefCell::new(Vec::new()));
-        let (_, cx) = cx.add_window_view(|_, _| Panes(events.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| Panes(events.clone()));
+        let cx = &mut cx;
         cx.simulate_mouse_down(
             point(px(49.), px(10.)),
             MouseButton::Left,
@@ -6352,7 +6388,8 @@ mod tests {
         }
 
         let events = Rc::new(RefCell::new(Vec::new()));
-        let (_, cx) = cx.add_window_view(|_, _| Panes(events.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| Panes(events.clone()));
+        let cx = &mut cx;
         for (position, expected) in [
             (point(px(10.), px(10.)), &["left"][..]),
             (point(px(60.), px(10.)), &["right"]),
@@ -6446,10 +6483,11 @@ mod tests {
 
         for accepts in [true, false] {
             let dropped = Rc::new(Cell::new(None));
-            let (_, cx) = cx.add_window_view(|_, _| Slot {
+            let (_, mut cx) = cx.add_window_view(|_, _| Slot {
                 accepts,
                 dropped: dropped.clone(),
             });
+            let cx = &mut cx;
             let target = point(px(30.), px(30.));
             cx.simulate_mouse_down(
                 point(px(10.), px(10.)),
@@ -6457,9 +6495,11 @@ mod tests {
                 Modifiers::none(),
             );
             cx.simulate_mouse_move(target, Some(MouseButton::Left), Modifiers::none());
+            cx.run_frame();
             assert!(cx.debug_bounds("preview").is_some());
 
             cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+            cx.run_frame();
             assert!(!cx.update(|_, cx| cx.has_active_drag()));
             assert_eq!(dropped.get(), accepts.then_some(7));
             assert!(cx.debug_bounds("preview").is_none(), "accepts = {accepts}");
@@ -6505,6 +6545,7 @@ mod tests {
             Some(MouseButton::Left),
             Modifiers::none(),
         );
+        source.run_frame();
         assert!(source.debug_bounds("preview").is_some());
 
         source.simulate_event(crate::MouseExitEvent {
@@ -6512,6 +6553,7 @@ mod tests {
             pressed_button: Some(MouseButton::Left),
             ..Default::default()
         });
+        source.run_frame();
         assert!(source.update(|_, cx| cx.has_active_drag()));
         assert!(source.debug_bounds("preview").is_none());
 
@@ -6520,6 +6562,7 @@ mod tests {
             Some(MouseButton::Left),
             Modifiers::none(),
         );
+        source.run_frame();
         assert!(source.debug_bounds("preview").is_some());
 
         // The other window redraws for a reason of its own while the drag goes on.
@@ -6536,6 +6579,7 @@ mod tests {
             Some(MouseButton::Left),
             Modifiers::none(),
         );
+        other.run_frame();
         assert!(other.debug_bounds("preview").is_some());
         assert!(source.debug_bounds("preview").is_none());
 
@@ -6615,10 +6659,11 @@ mod tests {
         }
 
         let renders = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view(|_, cx| Page {
+        let (_, mut cx) = cx.add_window_view(|_, cx| Page {
             source: cx.new(|_| Source(renders.clone())),
             targets: cx.new(|_| Targets),
         });
+        let cx = &mut cx;
         let painted = |cx: &mut VisualTestContext| {
             cx.update(|window, _| {
                 let quads = &window.rendered_frame.scene.quads;
@@ -6649,6 +6694,7 @@ mod tests {
                     position: start,
                     paths: ExternalPaths(Default::default()),
                 });
+                cx.run_frame();
                 assert_eq!(painted(cx).len(), 0, "a drag ends the hover style");
             } else {
                 cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
@@ -6656,6 +6702,7 @@ mod tests {
             for (step, (x, y)) in path.into_iter().enumerate() {
                 let before = renders.get();
                 cx.simulate_mouse_move(point(px(x), px(y)), MouseButton::Left, Modifiers::none());
+                cx.run_frame();
                 let moved = painted(cx);
                 if step > 0 {
                     assert_eq!(
@@ -6665,6 +6712,7 @@ mod tests {
                     );
                 }
                 cx.update(|window, _| window.refresh());
+                cx.run_frame();
                 assert_eq!(moved, painted(cx), "{x}, {y}");
             }
             cx.simulate_mouse_up(start, MouseButton::Left, Modifiers::none());
@@ -6707,9 +6755,11 @@ mod tests {
             Some(MouseButton::Left),
             Modifiers::none(),
         );
+        source.run_frame();
         assert!(source.debug_bounds("preview").is_some());
 
         assert!(other.update(|window, cx| cx.stop_active_drag(window)));
+        source.run_frame();
         assert!(source.debug_bounds("preview").is_none());
     }
 
@@ -6735,10 +6785,11 @@ mod tests {
         }
 
         let drops = Rc::new(RefCell::new(Vec::new()));
-        let (_, cx) = cx.add_window_view({
+        let (_, mut cx) = cx.add_window_view({
             let drops = drops.clone();
             |_, _| View(drops)
         });
+        let cx = &mut cx;
         let target = point(px(30.), px(30.));
         cx.simulate_mouse_down(
             point(px(10.), px(10.)),
@@ -6772,7 +6823,8 @@ mod tests {
             }
         }
 
-        let (row, cx) = cx.add_window_view(|_, _| Row { grouped: true });
+        let (row, mut cx) = cx.add_window_view(|_, _| Row { grouped: true });
+        let cx = &mut cx;
         cx.simulate_mouse_move(point(px(50.), px(50.)), None, Modifiers::none());
         cx.run_until_parked();
         assert_eq!(cx.debug_bounds("badge").unwrap().size.width, px(40.));
@@ -6780,7 +6832,8 @@ mod tests {
             row.grouped = false;
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_frame();
+        cx.run_until_parked_with_frame();
         assert_eq!(cx.debug_bounds("badge").unwrap().size.width, px(20.));
     }
 
@@ -6866,8 +6919,9 @@ mod tests {
         }
 
         let renders = Rc::new(Cell::new(0));
-        let (_, window) =
+        let (_, mut window) =
             cx.add_window_view(|_, cx| BorderedView(cx.new(|_| CachedTile(renders.clone()))));
+        let window = &mut window;
         window.update(|window, cx| {
             window.set_scale_factor(1.25);
             window.draw(cx).clear(cx);
@@ -6919,6 +6973,7 @@ mod tests {
                 window.dispatch_mouse_move(position, cx)
             })
             .unwrap();
+            cx.run_frame();
         };
 
         let initial_render_count = render_count.get();
@@ -6955,6 +7010,7 @@ mod tests {
         assert_eq!(render_count.get(), initial_render_count + 2);
 
         cx.simulate_event(scroll.clone());
+        cx.run_frame();
         assert_eq!(anonymous_paint_count.get(), 2);
         assert_eq!(stateful_width.get(), px(20.));
 
@@ -7002,9 +7058,11 @@ mod tests {
         assert!(!painted_red.get());
 
         move_mouse(cx, point(px(25.), px(25.)));
+        cx.run_frame();
         assert!(painted_red.get(), "not redrawn when the pointer entered");
 
         move_mouse(cx, point(px(5.), px(5.)));
+        cx.run_frame();
         assert!(!painted_red.get(), "not redrawn when the pointer left");
     }
 
@@ -7033,14 +7091,16 @@ mod tests {
         }
 
         let painted_red = [(); 3].map(|_| Rc::new(Cell::new(false)));
-        let (_, cx) = cx.add_window_view({
+        let (_, mut cx) = cx.add_window_view({
             let painted_red = painted_red.clone();
             |_, _| Rows(painted_red)
         });
+        let cx = &mut cx;
         let painted_red = || painted_red.each_ref().map(|painted_red| painted_red.get());
 
         let pointer = point(px(10.), px(30.));
         cx.simulate_mouse_move(pointer, None, Modifiers::none());
+        cx.run_frame();
         assert_eq!(painted_red(), [false, true, false]);
 
         let scroll = ScrollEvent {
@@ -7049,13 +7109,16 @@ mod tests {
             ..Default::default()
         };
         cx.simulate_event(scroll.clone());
+        cx.run_frame();
         assert_eq!(painted_red(), [false, false, true]);
 
         // The second row moved up with the content.
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+        cx.run_frame();
         assert_eq!(painted_red(), [false, true, false]);
 
         cx.simulate_event(scroll);
+        cx.run_frame();
         assert_eq!(painted_red(), [false, false, true]);
     }
 
@@ -7112,11 +7175,13 @@ mod tests {
         }
 
         let widths = [(); 4].map(|_| Rc::new(Cell::new(px(0.))));
-        let (_, cx) = cx.add_window_view(|_, _| Rows(widths.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| Rows(widths.clone()));
+        let cx = &mut cx;
         let hovered = || widths.each_ref().map(|width| width.get() == px(30.));
 
         let position = point(px(5.), px(30.));
         cx.simulate_mouse_move(position, None, Modifiers::none());
+        cx.run_frame();
         assert_eq!(hovered(), [false, true, false, false]);
 
         for expected in [[false, false, true, false], [false, false, false, true]] {
@@ -7125,7 +7190,8 @@ mod tests {
                 delta: ScrollDelta::Pixels(point(px(0.), px(-20.))),
                 ..Default::default()
             });
-            cx.run_until_parked();
+            cx.run_frame();
+            cx.run_until_parked_with_frame();
             assert_eq!(hovered(), expected);
         }
     }
@@ -7149,7 +7215,8 @@ mod tests {
         }
 
         let renders = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view(|_, _| View(renders.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| View(renders.clone()));
+        let cx = &mut cx;
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
         cx.run_until_parked();
     }
@@ -7269,7 +7336,7 @@ mod tests {
 
         let transitions = Rc::new(RefCell::new(Vec::new()));
         let renders = Rc::new(Cell::new(0));
-        let (root, cx) = cx.add_window_view({
+        let (root, mut cx) = cx.add_window_view({
             let (transitions, renders) = (transitions.clone(), renders.clone());
             |_, cx| Root {
                 target: cx.new(|_| Target {
@@ -7280,9 +7347,14 @@ mod tests {
                 covered: false,
             }
         });
+        let cx = &mut cx;
         assert_eq!((transitions.borrow().len(), renders.get()), (0, 1));
+        // The pointer entering the window redraws every view, so do that before counting.
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+        cx.run_frame();
+        renders.set(1);
         cx.simulate_mouse_move(point(px(150.), px(50.)), None, Modifiers::none());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(*transitions.borrow(), [true]);
         // Изменение стиля при входе может перерисовать цель до появления перекрытия.
         let renders_on_enter = renders.get();
@@ -7292,6 +7364,7 @@ mod tests {
                 root.covered = covered;
                 cx.notify();
             });
+            cx.run_frame();
             cx.run_until_parked();
             assert_eq!(*transitions.borrow(), expected);
         }
@@ -7318,10 +7391,11 @@ mod tests {
         }
 
         let hover_transitions = Rc::new(RefCell::new(Vec::new()));
-        let (view, cx) = cx.add_window_view(|_, _| View {
+        let (view, mut cx) = cx.add_window_view(|_, _| View {
             invisible: false,
             hover_transitions: hover_transitions.clone(),
         });
+        let cx = &mut cx;
         let inside = point(px(10.), px(10.));
         let outside = point(px(50.), px(50.));
 
@@ -7343,7 +7417,7 @@ mod tests {
             view.invisible = false;
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(*hover_transitions.borrow(), [true, false, true]);
     }
 
@@ -7380,11 +7454,12 @@ mod tests {
         let painted_red = Rc::new(Cell::new(false));
         let width = Rc::new(Cell::new(px(0.)));
         let hover_transitions = Rc::new(RefCell::new(Vec::new()));
-        let (view, cx) = cx.add_window_view(|_, _| View {
+        let (view, mut cx) = cx.add_window_view(|_, _| View {
             painted_red: painted_red.clone(),
             width: width.clone(),
             hover_transitions: hover_transitions.clone(),
         });
+        let cx = &mut cx;
         let position = point(px(10.), px(10.));
 
         cx.simulate_mouse_move(position, None, Modifiers::none());
@@ -7396,12 +7471,13 @@ mod tests {
             ..Default::default()
         });
         view.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(*hover_transitions.borrow(), [true, false]);
         assert!(!painted_red.get());
         assert_eq!(width.get(), px(20.));
 
         cx.simulate_mouse_move(position, None, Modifiers::none());
+        cx.run_frame();
         assert_eq!(*hover_transitions.borrow(), [true, false, true]);
         assert!(painted_red.get());
         assert_eq!(width.get(), px(30.));
@@ -7448,10 +7524,11 @@ mod tests {
 
         let element_width = Rc::new(Cell::new(px(0.)));
         let group_width = Rc::new(Cell::new(px(0.)));
-        let (_, cx) = cx.add_window_view(|_, _| View {
+        let (_, mut cx) = cx.add_window_view(|_, _| View {
             element_width: element_width.clone(),
             group_width: group_width.clone(),
         });
+        let cx = &mut cx;
         // The number of red backgrounds and the widths set during layout.
         let hover_styles = |cx: &mut VisualTestContext| {
             let backgrounds = cx.update(|window, _| {
@@ -7471,6 +7548,7 @@ mod tests {
         assert_eq!(hover_styles(cx), (0, px(20.), px(20.)));
 
         cx.simulate_mouse_move(point(px(11.), px(10.)), None, Modifiers::none());
+        cx.run_frame();
         assert_eq!(hover_styles(cx), (2, px(30.), px(30.)));
     }
 
@@ -7501,10 +7579,11 @@ mod tests {
 
         let painted_red = Rc::new(Cell::new(false));
         let hover_transitions = Rc::new(RefCell::new(Vec::new()));
-        let (_, cx) = cx.add_window_view(|_, _| View {
+        let (_, mut cx) = cx.add_window_view(|_, _| View {
             painted_red: painted_red.clone(),
             hover_transitions: hover_transitions.clone(),
         });
+        let cx = &mut cx;
         let position = point(px(10.), px(10.));
         let entered = || FileDropEvent::Entered {
             position,
@@ -7583,7 +7662,8 @@ mod tests {
         }
 
         let hover_transitions = Rc::new(RefCell::new(Vec::new()));
-        let (_, cx) = cx.add_window_view(|_, _| View(hover_transitions.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| View(hover_transitions.clone()));
+        let cx = &mut cx;
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
         assert_eq!(*hover_transitions.borrow(), [true]);
         cx.simulate_mouse_move(point(px(30.), px(10.)), None, Modifiers::none());
@@ -7616,7 +7696,8 @@ mod tests {
         }
 
         let transitions = Rc::new(RefCell::new(Vec::new()));
-        let (_, cx) = cx.add_window_view(|_, _| View(transitions.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| View(transitions.clone()));
+        let cx = &mut cx;
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
         assert_eq!(transitions.take(), [("card", true)]);
         cx.simulate_mouse_move(point(px(11.), px(10.)), None, Modifiers::none());
@@ -7656,10 +7737,11 @@ mod tests {
             HoverListenerMode::InputModalityIndependent,
         ] {
             let hover_transitions = Rc::new(RefCell::new(Vec::new()));
-            let (_, cx) = cx.add_window_view(|_, _| View {
+            let (_, mut cx) = cx.add_window_view(|_, _| View {
                 mode,
                 hover_transitions: hover_transitions.clone(),
             });
+            let cx = &mut cx;
             let position = point(px(30.), px(10.));
             let tap = |cx: &mut VisualTestContext| {
                 for phase in [TouchPhase::Started, TouchPhase::Ended] {
@@ -7967,7 +8049,8 @@ mod tests {
 
     #[gpui::test]
     fn tooltip_goes_away_when_the_pointer_leaves_the_window(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| TooltipUnderPointer { hidden: false });
+        let (_, mut cx) = cx.add_window_view(|_, _| TooltipUnderPointer { hidden: false });
+        let cx = &mut cx;
         let position = point(px(10.), px(10.));
         let exit = MouseExitEvent {
             position,
@@ -7980,10 +8063,11 @@ mod tests {
                 cx.simulate_event(exit.clone());
             }
             cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             if !leave_before_shown {
                 assert!(cx.debug_bounds("tooltip").is_some());
                 cx.simulate_event(exit.clone());
+                cx.run_frame();
             }
             assert_eq!(cx.debug_bounds("tooltip"), None);
         }
@@ -7991,7 +8075,8 @@ mod tests {
 
     #[gpui::test]
     fn long_press_tooltip_clears_after_hidden_owner_loses_touch(cx: &mut TestAppContext) {
-        let (target, cx) = cx.add_window_view(|_, _| TooltipUnderPointer { hidden: false });
+        let (target, mut cx) = cx.add_window_view(|_, _| TooltipUnderPointer { hidden: false });
+        let cx = &mut cx;
         let touch = |phase| TouchEvent {
             id: TouchId(1),
             phase,
@@ -8012,7 +8097,7 @@ mod tests {
             cx.executor().advance_clock(
                 GestureTuning::default().long_press_duration + Duration::from_millis(1),
             );
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             assert!(cx.debug_bounds("tooltip").is_some());
 
             hide(cx, true);
@@ -8025,7 +8110,8 @@ mod tests {
 
     #[gpui::test]
     fn long_press_release_leaves_a_new_mouse_tooltip_alone(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| TooltipUnderPointer { hidden: false });
+        let (_, mut cx) = cx.add_window_view(|_, _| TooltipUnderPointer { hidden: false });
+        let cx = &mut cx;
         let position = point(px(10.), px(10.));
         let press = |phase| crate::LongPressEvent {
             phase,
@@ -8033,15 +8119,17 @@ mod tests {
             position,
         };
         cx.simulate_event(press(TouchPhase::Started));
+        cx.run_frame();
         assert!(cx.debug_bounds("tooltip").is_some());
         cx.simulate_event(MouseExitEvent {
             position,
             ..Default::default()
         });
+        cx.run_frame();
         assert_eq!(cx.debug_bounds("tooltip"), None);
         cx.simulate_mouse_move(position, None, Modifiers::default());
         cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("tooltip").is_some());
         cx.simulate_event(press(TouchPhase::Ended));
         assert!(cx.debug_bounds("tooltip").is_some());
@@ -8163,7 +8251,7 @@ mod tests {
         #[strategy = 1..120u16] viewport: u16,
         target: proptest::sample::Index,
     ) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let list = UniformListScrollHandle::new();
         let uniform = list.0.borrow().base_handle.clone();
         let column = ScrollColumn {
@@ -8220,7 +8308,7 @@ mod tests {
         #[strategy = 0..5u16] padding: u16,
         #[strategy = 0..500u16] offset: u16,
     ) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let heights = heights
             .into_iter()
             .map(|h| px(f32::from(h)))
@@ -8249,7 +8337,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_handle_skips_rows_outside_the_viewport(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let column = ScrollColumn {
             origin: point(px(7.), px(31.)),
             height: px(20.),
@@ -8273,7 +8361,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_handle_skips_columns_outside_the_viewport(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = ScrollHandle::new();
         for (x, first, last) in [(-70., 1, 3), (-80., 2, 3), (-160., 4, 5)] {
             handle.set_offset(point(px(x), px(0.)));
@@ -8298,7 +8386,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_handle_checks_both_axes_when_scrolled_diagonally(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = ScrollHandle::new();
         handle.set_offset(point(px(-40.), px(-20.)));
         cx.draw(Point::default(), size(px(40.), px(40.)), |_, cx| {
@@ -8323,7 +8411,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_handle_ignores_collapsed_rows_inside_gaps(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let column = ScrollColumn {
             height: px(23.),
             padding: px(2.),
@@ -8341,7 +8429,7 @@ mod tests {
 
     #[gpui::test]
     fn scrolling_to_an_item_keeps_it_inside_the_border(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let column = ScrollColumn {
             height: px(100.),
             border: px(10.),
@@ -8385,7 +8473,7 @@ mod tests {
 
     #[gpui::test]
     fn scrolling_reaches_the_margin_after_the_last_child(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = ScrollHandle::new();
         cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
             let column = div()
@@ -8404,7 +8492,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_to_item_scrolls_a_hidden_overflow(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = ScrollHandle::new();
         handle.scroll_to_item(4);
         cx.draw(Point::default(), size(px(100.), px(40.)), |_, cx| {
@@ -8423,7 +8511,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_handle_reveals_or_aligns_and_clamps_after_removal(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let column = ScrollColumn {
             height: px(40.),
             ..Default::default()
@@ -8541,7 +8629,7 @@ mod tests {
         let anchor = ScrollAnchor::for_handle(inner.clone());
         let target = Rc::new(Cell::new(px(0.)));
         inner.set_offset(point(px(0.), px(-20.4)));
-        let (_, cx) = cx.add_window_view(|_, _| Nested {
+        let (_, mut cx) = cx.add_window_view(|_, _| Nested {
             outer: outer.clone(),
             inner: inner.clone(),
             anchor: anchor.clone(),
@@ -8566,7 +8654,7 @@ mod tests {
 
     #[gpui::test]
     fn set_offset_replaces_a_pending_scroll_to_bottom(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = ScrollHandle::new();
 
         handle.scroll_to_bottom();
@@ -8586,7 +8674,7 @@ mod tests {
 
     #[gpui::test]
     fn set_offset_replaces_a_pending_scroll_to_item(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = ScrollHandle::new();
         let mut draw = |rows: usize| {
             cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
@@ -8621,7 +8709,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_anchor_stops_inside_the_border(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = ScrollHandle::new();
         let anchor = ScrollAnchor::for_handle(handle.clone());
         let draw = |cx: &mut VisualTestContext| {
@@ -8648,14 +8736,14 @@ mod tests {
         cx.update(|window, cx| anchor.scroll_to(window, cx));
         cx.platform_window()
             .simulate_frame_request(Default::default());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_eq!(handle.offset().y, px(-50.));
     }
 
     #[gpui::test]
     fn scroll_handle_aligns_oversized_child_to_top_left(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         let handle = ScrollHandle::new();
         let origin = point(px(7.), px(11.));
         handle.scroll_to_item(0);
@@ -8709,7 +8797,7 @@ mod tests {
             })
             .unwrap();
         test_app
-            .dispatcher
+            .background_executor()
             .advance_clock(GestureTuning::default().long_press_duration + Duration::from_millis(1));
         test_app.run_until_parked();
 
@@ -8857,7 +8945,7 @@ mod tests {
         let active_tooltip = weak_active_tooltip.upgrade().unwrap();
 
         test_app
-            .dispatcher
+            .background_executor()
             .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
@@ -8866,7 +8954,7 @@ mod tests {
             Some(ActiveTooltip::WaitingForShow { .. })
         ));
 
-        test_app.dispatcher.advance_clock(extra_delay);
+        test_app.background_executor().advance_clock(extra_delay);
         test_app.run_until_parked();
 
         assert!(matches!(
@@ -8883,7 +8971,7 @@ mod tests {
         let active_tooltip = weak_active_tooltip.upgrade().unwrap();
 
         test_app
-            .dispatcher
+            .background_executor()
             .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
@@ -8931,7 +9019,7 @@ mod tests {
         assert!(active_tooltip.borrow().is_none());
 
         test_app
-            .dispatcher
+            .background_executor()
             .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
@@ -8972,7 +9060,7 @@ mod tests {
             })
             .unwrap();
         test_app
-            .dispatcher
+            .background_executor()
             .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
@@ -8983,7 +9071,7 @@ mod tests {
     fn tooltip_hides_when_parent_clips_the_pointer() {
         let (mut test_app, any_window, captured_active_tooltip) = setup_tooltip_owner_test(None);
         test_app
-            .dispatcher
+            .background_executor()
             .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
@@ -9042,7 +9130,8 @@ mod tests {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|_, _| View { menu_open: false });
+        let (view, mut cx) = cx.add_window_view(|_, _| View { menu_open: false });
+        let cx = &mut cx;
         let set_menu_open = |cx: &mut VisualTestContext, menu_open| {
             view.update(cx, |view, cx| {
                 view.menu_open = menu_open;
@@ -9051,15 +9140,17 @@ mod tests {
             cx.run_until_parked();
         };
         let wait = |cx: &mut VisualTestContext| {
-            cx.background_executor
+            cx.background_executor()
                 .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
             cx.run_until_parked();
         };
 
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
         wait(cx);
+        cx.run_frame();
         assert!(cx.debug_bounds("tooltip").is_some());
         set_menu_open(cx, true);
+        cx.run_frame();
         assert!(cx.debug_bounds("tooltip").is_none(), "kept over the menu");
 
         set_menu_open(cx, false);
@@ -9094,16 +9185,17 @@ mod tests {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|_, _| Player { action: "play" });
+        let (view, mut cx) = cx.add_window_view(|_, _| Player { action: "play" });
+        let cx = &mut cx;
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
         cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY / 2);
         view.update(cx, |view, cx| {
             view.action = "pause";
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY / 2);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert!(cx.debug_bounds("play").is_none());
         assert!(cx.debug_bounds("pause").is_some());
@@ -9139,7 +9231,7 @@ mod tests {
             })
             .unwrap();
         test_app
-            .dispatcher
+            .background_executor()
             .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
         test_app
@@ -9156,9 +9248,10 @@ mod tests {
         let active_tooltip = weak_active_tooltip.upgrade().unwrap();
 
         test_app
-            .dispatcher
+            .background_executor()
             .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
+        test_app.run_frame();
 
         assert!(matches!(
             active_tooltip.borrow().as_ref(),
@@ -9179,6 +9272,7 @@ mod tests {
             })
             .unwrap();
 
+        test_app.run_frame();
         assert!(active_tooltip.borrow().is_none());
     }
 
@@ -9214,13 +9308,14 @@ mod tests {
             }
         }
 
-        let (_, cx) = cx.add_window_view(|_, _| View);
+        let (_, mut cx) = cx.add_window_view(|_, _| View);
+        let cx = &mut cx;
         let move_to = |cx: &mut VisualTestContext, x, y| {
             cx.simulate_mouse_move(point(px(x), px(y)), None, Modifiers::none());
         };
         let wait = |cx: &mut VisualTestContext| {
             cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
         };
         let is_shown = |cx: &mut VisualTestContext| cx.debug_bounds("tooltip").is_some();
         let show = |cx: &mut VisualTestContext| {
@@ -9237,6 +9332,7 @@ mod tests {
         wait(cx);
         assert!(is_shown(cx));
         move_to(cx, 400., 400.);
+        cx.run_frame();
         wait(cx);
         let kept_after_leaving = is_shown(cx);
 
@@ -9244,6 +9340,7 @@ mod tests {
         show(cx);
         move_to(cx, 10., 60.);
         move_to(cx, 150., 150.);
+        cx.run_frame();
         wait(cx);
         let hidden_under_pointer = !is_shown(cx);
 
@@ -9255,6 +9352,7 @@ mod tests {
             pressed_button: None,
             modifiers: Modifiers::none(),
         });
+        cx.run_frame();
         wait(cx);
         let kept_after_window_exit = is_shown(cx);
 
@@ -9294,17 +9392,18 @@ mod tests {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|_, _| View { invisible: false });
+        let (view, mut cx) = cx.add_window_view(|_, _| View { invisible: false });
+        let cx = &mut cx;
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
         cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("tooltip").is_some());
 
         view.update(cx, |view, cx| {
             view.invisible = true;
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(cx.debug_bounds("tooltip"), None);
     }
 
@@ -9347,7 +9446,8 @@ mod tests {
             }
         }
 
-        let (_, cx) = cx.add_window_view(|_, _| View);
+        let (_, mut cx) = cx.add_window_view(|_, _| View);
+        let cx = &mut cx;
         cx.simulate_mouse_down(
             point(px(25.), px(25.)),
             MouseButton::Left,
@@ -9371,7 +9471,7 @@ mod tests {
 
         cx.simulate_mouse_move(point(px(70.), px(25.)), None, Modifiers::none());
         cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("tooltip").is_some());
     }
 
@@ -9416,10 +9516,11 @@ mod tests {
 
         let inside = Rc::new(Cell::new(false));
         let outside = Rc::new(Cell::new(false));
-        let (_, cx) = cx.add_window_view(|_, _| Field {
+        let (_, mut cx) = cx.add_window_view(|_, _| Field {
             inside: inside.clone(),
             outside: outside.clone(),
         });
+        let cx = &mut cx;
         cx.update(|window, app| {
             window.set_scale_factor(1.25);
             window.draw(app).clear(app);
@@ -9457,10 +9558,11 @@ mod tests {
         }
 
         let count = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view({
+        let (_, mut cx) = cx.add_window_view({
             let count = count.clone();
             move |_, _| Clipped(count)
         });
+        let cx = &mut cx;
 
         cx.simulate_mouse_down(
             point(px(25.), px(25.)),
@@ -9786,7 +9888,8 @@ mod tests {
             }
         }
 
-        let (_, cx) = cx.add_window_view(|_, _| View);
+        let (_, mut cx) = cx.add_window_view(|_, _| View);
+        let cx = &mut cx;
         cx.simulate_accessibility_activation();
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
@@ -9831,7 +9934,7 @@ mod tests {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|window, cx| {
+        let (view, mut cx) = cx.add_window_view(|window, cx| {
             let focus = cx.focus_handle();
             window.focus(&focus, cx);
             Toolbar {
@@ -9839,6 +9942,7 @@ mod tests {
                 hidden: None,
             }
         });
+        let cx = &mut cx;
         cx.simulate_accessibility_activation();
         for hidden in [None, Some("save"), None, Some("toolbar")] {
             view.update(cx, |toolbar, cx| {
@@ -9890,7 +9994,8 @@ mod tests {
             }
         }
 
-        let (_, cx) = cx.add_window_view(|_, _| View);
+        let (_, mut cx) = cx.add_window_view(|_, _| View);
+        let cx = &mut cx;
         cx.simulate_accessibility_activation();
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
@@ -9955,11 +10060,12 @@ mod tests {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|_, cx| ComboBox {
+        let (view, mut cx) = cx.add_window_view(|_, cx| ComboBox {
             focus: cx.focus_handle(),
             expanded: false,
             filtered: false,
         });
+        let cx = &mut cx;
         cx.simulate_accessibility_activation();
         cx.update(|window, cx| {
             window.focus(&view.read(cx).focus.clone(), cx);
@@ -10010,9 +10116,10 @@ mod tests {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|_, cx| View {
+        let (view, mut cx) = cx.add_window_view(|_, cx| View {
             focus_handle: cx.focus_handle(),
         });
+        let cx = &mut cx;
         cx.simulate_accessibility_activation();
         cx.update(|window, cx| {
             let focus_handle = view.read(cx).focus_handle.clone();
@@ -10535,7 +10642,7 @@ mod tests {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|window, cx| {
+        let (view, mut cx) = cx.add_window_view(|window, cx| {
             let panel = cx.focus_handle();
             window.focus(&panel, cx);
             Panel {
@@ -10544,12 +10651,14 @@ mod tests {
                 show_row: false,
             }
         });
+        let cx = &mut cx;
         cx.run_until_parked();
         view.update(cx, |view, cx| {
             view.show_row = true;
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_frame();
+        cx.run_until_parked_with_frame();
         assert_eq!(cx.debug_bounds("row").unwrap().size.height, px(40.));
     }
 
@@ -10578,7 +10687,7 @@ mod tests {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|window, cx| {
+        let (view, mut cx) = cx.add_window_view(|window, cx| {
             let panel = cx.focus_handle();
             window.focus(&panel, cx);
             Panel {
@@ -10587,12 +10696,14 @@ mod tests {
                 show_list: false,
             }
         });
+        let cx = &mut cx;
         cx.run_until_parked();
         view.update(cx, |view, cx| {
             view.show_list = true;
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_frame();
+        cx.run_until_parked_with_frame();
         assert_eq!(cx.debug_bounds("list").unwrap().size.height, px(40.));
     }
 
@@ -10624,7 +10735,7 @@ mod tests {
             }
         }
 
-        let (page, cx) = cx.add_window_view(|window, cx| {
+        let (page, mut cx) = cx.add_window_view(|window, cx| {
             let panel = cx.focus_handle();
             window.focus(&panel, cx);
             Page {
@@ -10633,8 +10744,9 @@ mod tests {
                 renders: 0,
             }
         });
+        let cx = &mut cx;
         for _ in 0..MAX_RENDERS {
-            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.update(|window, cx| window.run_next_frame_callbacks(cx));
             cx.run_until_parked();
         }
         let renders = page.read_with(cx, |page, _| page.renders);
@@ -10666,7 +10778,7 @@ mod tests {
         }
 
         for focus_before_first_frame in [true, false] {
-            let (view, cx) = cx.add_window_view(|window, cx| {
+            let (view, mut cx) = cx.add_window_view(|window, cx| {
                 let panel = cx.focus_handle();
                 if focus_before_first_frame {
                     window.focus(&panel, cx);
@@ -10677,6 +10789,7 @@ mod tests {
                     show_row: focus_before_first_frame,
                 }
             });
+            let cx = &mut cx;
             if !focus_before_first_frame {
                 view.update_in(cx, |view, window, cx| window.focus(&view.panel, cx));
                 cx.run_until_parked();
@@ -10684,6 +10797,7 @@ mod tests {
                     view.show_row = true;
                     cx.notify();
                 });
+                cx.run_frame();
             }
             cx.run_until_parked();
 
@@ -10732,7 +10846,7 @@ mod tests {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|window, cx| {
+        let (view, mut cx) = cx.add_window_view(|window, cx| {
             let handle = cx.focus_handle();
             window.focus(&handle, cx);
             Panel {
@@ -10741,13 +10855,14 @@ mod tests {
                 row: cx.new(|cx| Row(cx.focus_handle())),
             }
         });
+        let cx = &mut cx;
         for focusable in [true, false, true] {
             view.update_in(cx, |view, window, cx| {
                 view.focusable = focusable;
                 window.focus(&view.handle, cx);
                 cx.notify();
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             cx.update(|window, _| {
                 let red = crate::Background::from(crate::red());
                 let is_red = window
@@ -10777,7 +10892,7 @@ mod tests {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|_, cx| {
+        let (view, mut cx) = cx.add_window_view(|_, cx| {
             TrackedTabOrder([
                 cx.focus_handle().tab_index(2).tab_stop(true),
                 cx.focus_handle().tab_index(1).tab_stop(false),
@@ -10841,7 +10956,7 @@ mod tests {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|_, cx| {
+        let (view, mut cx) = cx.add_window_view(|_, cx| {
             let shared = cx.focus_handle().tab_stop(true);
             Form {
                 cached: cx.new(|_| CachedField {
@@ -10856,6 +10971,7 @@ mod tests {
                 last_index: Some(3),
             }
         });
+        let cx = &mut cx;
 
         let [shared, first, second] = cx.update(|_, cx| view.read(cx).handles.clone());
         for (last_index, start) in [(Some(3), &first), (None, &shared), (Some(0), &shared)] {
@@ -10910,13 +11026,14 @@ mod tests {
         }
 
         let focused = Rc::new(Cell::new(None));
-        let (view, cx) = cx.add_window_view({
+        let (view, mut cx) = cx.add_window_view({
             let focused = focused.clone();
             |_, _| PinnedLast {
                 pinned: true,
                 focused,
             }
         });
+        let cx = &mut cx;
         let focus_order = |cx: &mut VisualTestContext| {
             cx.update(|window, cx| window.blur(cx));
             [(); 2].map(|_| {
@@ -10931,6 +11048,7 @@ mod tests {
             view.pinned = false;
             cx.notify();
         });
+        cx.run_frame();
         assert_eq!(focus_order(cx), [Some("first"), Some("second")]);
     }
 
@@ -10952,13 +11070,14 @@ mod tests {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|_, cx| {
+        let (view, mut cx) = cx.add_window_view(|_, cx| {
             IndexedGroup([
                 cx.focus_handle().tab_index(1),
                 cx.focus_handle().tab_stop(true),
                 cx.focus_handle().tab_index(2).tab_stop(true),
             ])
         });
+        let cx = &mut cx;
 
         cx.update(|window, cx| {
             let [container, item, _] = view.read(cx).0.clone();
@@ -10987,10 +11106,11 @@ mod tests {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|_, cx| HiddenTabStop {
+        let (view, mut cx) = cx.add_window_view(|_, cx| HiddenTabStop {
             handles: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             hidden: true,
         });
+        let cx = &mut cx;
         let [first, middle, last] = cx.update(|_, cx| view.read(cx).handles.clone());
 
         cx.update(|window, cx| {
@@ -11019,7 +11139,7 @@ mod tests {
 
     #[gpui::test]
     fn padding_across_zero_does_not_create_scroll_overflow(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         cx.update(|window, _| window.set_scale_factor(1.));
         let handle = ScrollHandle::new();
         cx.draw(Point::default(), size(px(128.), px(128.)), |_, cx| {
@@ -11042,7 +11162,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_extent_uses_containing_width_for_percentage_padding(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         let handle = ScrollHandle::new();
         cx.draw(Point::default(), size(px(400.), px(100.)), |_, cx| {
             let container = div()
@@ -11061,7 +11181,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_extent_does_not_depend_on_the_window_position(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = ScrollHandle::new();
         for origin in [point(px(0.), px(0.)), point(px(-500.), px(-500.))] {
             handle.scroll_to_bottom();
@@ -11084,7 +11204,7 @@ mod tests {
 
     #[gpui::test]
     fn children_before_the_content_start_do_not_extend_the_scroll_range(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         for (content, margin, max) in [(60., 0., 0.), (100., 0., 40.), (130., -10., 60.)] {
             let handle = ScrollHandle::new();
             cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
@@ -11104,7 +11224,7 @@ mod tests {
 
     #[gpui::test]
     fn lists_use_containing_width_for_percentage_padding(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         let state = crate::ListState::new(3, crate::ListAlignment::Top, px(0.)).measure_all();
         let handle = UniformListScrollHandle::new();
         cx.draw(Point::default(), size(px(400.), px(100.)), |_, cx| {
@@ -11125,7 +11245,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_to_item_waits_for_a_hidden_row(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = ScrollHandle::new();
         let mut draw = |hidden| {
             cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
@@ -11190,7 +11310,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_to_item_keeps_a_child_that_fills_the_viewport(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = ScrollHandle::new();
         let mut draw = || {
             cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
@@ -11213,7 +11333,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_position_skips_hidden_rows(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = ScrollHandle::new();
         for row in 0..6 {
             handle.scroll_to_top_of_item(row);
@@ -11241,7 +11361,7 @@ mod tests {
     fn test_fractional_padding_does_not_make_a_fitting_container_scrollable(
         cx: &mut TestAppContext,
     ) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         let handle = ScrollHandle::new();
         // 4.25px of padding snaps to 4px in layout, so a 42px child fits exactly.
         cx.draw(Point::default(), size(px(100.), px(50.)), |_, cx| {
@@ -11260,7 +11380,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_extent_includes_border_widths(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let column = ScrollColumn {
             height: px(100.),
             border: px(10.),
@@ -11297,7 +11417,7 @@ mod tests {
 
     #[gpui::test]
     fn scroll_extent_includes_the_scrollbar_gutter(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         for (content, max) in [(px(200.), px(110.)), (px(90.), px(0.))] {
             let handle = ScrollHandle::new();
             cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
@@ -11338,13 +11458,15 @@ mod tests {
             }
         }
 
-        let (_, cx) = cx.add_window_view(|_, _| Viewport);
+        let (_, mut cx) = cx.add_window_view(|_, _| Viewport);
+        let cx = &mut cx;
         for delta in [point(px(-500.), px(0.)), point(px(0.), px(-500.))] {
             cx.simulate_event(ScrollEvent {
                 position: point(px(50.), px(50.)),
                 delta: ScrollDelta::Pixels(delta),
                 ..Default::default()
             });
+            cx.run_frame();
         }
 
         // The border and padding leave the content ending 10px inside the box.
@@ -11356,7 +11478,7 @@ mod tests {
 
     #[gpui::test]
     fn fractional_border_does_not_make_a_uniform_list_scroll_sideways(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         cx.update(|window, _| window.set_scale_factor(1.75));
         let list = UniformListScrollHandle::new();
         cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
@@ -11490,19 +11612,20 @@ mod tests {
             (5, -500., px(-100.), &[px(-100.)]),
             (5, -30., px(-30.), &[px(-30.)]),
         ] {
-            let (strip, cx) = cx.add_window_view(|_, _| ScrollStrip {
+            let (strip, mut cx) = cx.add_window_view(|_, _| ScrollStrip {
                 handle: ScrollHandle::new(),
                 item_count,
                 rendered_offsets: Vec::new(),
             });
             let mut scroll = |delta_x, rendered: &[Pixels]| {
-                let before = strip.read_with(cx, |strip, _| strip.rendered_offsets.len());
+                let before = strip.read_with(&cx, |strip, _| strip.rendered_offsets.len());
                 cx.simulate_event(ScrollEvent {
                     position: point(px(50.), px(10.)),
                     delta: ScrollDelta::Pixels(point(px(delta_x), px(0.))),
                     ..Default::default()
                 });
-                strip.read_with(cx, |strip, _| {
+                cx.run_frame();
+                strip.read_with(&cx, |strip, _| {
                     assert_eq!(
                         &strip.rendered_offsets[before..],
                         rendered,
@@ -11542,13 +11665,14 @@ mod tests {
             touch_phase,
             ..Default::default()
         });
+        cx.run_frame();
         cx.debug_bounds("content").unwrap().origin
     }
 
     #[gpui::test]
     fn scroll_routes_input_to_enabled_axes(cx: &mut TestAppContext) {
         let mut check = |build, cases: &[(ScrollDelta, Point<f32>)]| {
-            let (_, cx) = cx.add_window_view(|_, _| ScrollViewport { build });
+            let (_, ref mut cx) = cx.add_window_view(|_, _| ScrollViewport { build });
             let mut origin = cx.debug_bounds("content").unwrap().origin;
             for &(delta, expected) in cases {
                 let next = scroll_content(cx, delta, TouchPhase::Started);
@@ -11562,6 +11686,8 @@ mod tests {
         let mostly_y = ScrollDelta::Pixels(point(px(-4.), px(-10.)));
         let equal = ScrollDelta::Pixels(point(px(-8.), px(-8.)));
         let wheel = ScrollDelta::Lines(point(0., -1.));
+        let page_x = ScrollDelta::Pages(point(-1., 0.));
+        let page_y = ScrollDelta::Pages(point(0., -1.));
         check(
             || div().id("x").overflow_x_scroll(),
             &[
@@ -11569,6 +11695,7 @@ mod tests {
                 (vertical, point(-10., 0.)),
                 (mostly_y, point(-4., 0.)),
                 (wheel, point(-20., 0.)),
+                (page_x, point(-100., 0.)),
             ],
         );
         check(
@@ -11577,6 +11704,7 @@ mod tests {
                 (vertical, point(0., -10.)),
                 (horizontal, point(0., -10.)),
                 (mostly_x, point(0., -4.)),
+                (page_y, point(0., -100.)),
             ],
         );
         check(
@@ -11586,6 +11714,7 @@ mod tests {
                 (wheel, point(0., 0.)),
                 (mostly_y, point(0., 0.)),
                 (mostly_x, point(-10., 0.)),
+                (page_y, point(0., 0.)),
             ],
         );
         check(
@@ -11594,6 +11723,7 @@ mod tests {
                 (horizontal, point(0., 0.)),
                 (mostly_x, point(0., 0.)),
                 (wheel, point(0., -20.)),
+                (page_x, point(0., 0.)),
             ],
         );
         check(
@@ -11622,7 +11752,8 @@ mod tests {
             || div().id("y").overflow_y_scroll(),
         ];
         for (build, along) in builds.into_iter().zip([point(-10., 0.), point(0., -10.)]) {
-            let (_, cx) = cx.add_window_view(|_, _| ScrollViewport { build });
+            let (_, mut cx) = cx.add_window_view(|_, _| ScrollViewport { build });
+            let cx = &mut cx;
             for (delta, expected) in [(point(along.y, along.x), point(0., 0.)), (along, along)] {
                 cx.simulate_event(ScrollEvent {
                     position: point(px(25.), px(25.)),
@@ -11630,6 +11761,7 @@ mod tests {
                     source: crate::ScrollSource::Touch,
                     ..Default::default()
                 });
+                cx.run_frame();
                 let content = cx.debug_bounds("content").unwrap();
                 assert_eq!(content.origin, expected.map(px), "input: {delta:?}");
             }
@@ -11640,7 +11772,7 @@ mod tests {
     fn scroll_axis_lock_survives_redraws_until_direction_changes_or_gesture_ends(
         cx: &mut TestAppContext,
     ) {
-        let (_, cx) = cx.add_window_view(|_, _| ScrollViewport {
+        let (_, ref mut cx) = cx.add_window_view(|_, _| ScrollViewport {
             build: || {
                 let mut viewport = div().id("both").overflow_scroll().restrict_scroll_to_axis();
                 viewport.style().allow_concurrent_scroll = Some(true);
@@ -11670,13 +11802,14 @@ mod tests {
 
     #[gpui::test]
     fn scroll_axis_lock_ends_after_a_pause_on_the_executor_clock(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| ScrollViewport {
+        let (_, mut cx) = cx.add_window_view(|_, _| ScrollViewport {
             build: || {
                 let mut viewport = div().id("both").overflow_scroll().restrict_scroll_to_axis();
                 viewport.style().allow_concurrent_scroll = Some(true);
                 viewport
             },
         });
+        let cx = &mut cx;
         // Platforms without touch phases report every event as a move.
         let mut scroll = |x, y| {
             let delta = ScrollDelta::Pixels(point(px(x), px(y)));
@@ -11692,6 +11825,42 @@ mod tests {
             scroll_content(cx, delta, TouchPhase::Moved),
             point(px(-12.), px(-4.))
         );
+    }
+
+    #[gpui::test]
+    fn redirected_page_scroll_moves_by_the_scrolled_axis_extent(cx: &mut TestAppContext) {
+        struct Viewport {
+            build: fn() -> Stateful<Div>,
+        }
+
+        impl Render for Viewport {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                (self.build)().child(
+                    div()
+                        .flex_none()
+                        .size(px(2000.))
+                        .debug_selector(|| "content".into()),
+                )
+            }
+        }
+
+        let vertical_page = ScrollDelta::Pages(point(0., -1.));
+        let horizontal_page = ScrollDelta::Pages(point(-1., 0.));
+        let wide: fn() -> Stateful<Div> =
+            || div().id("wide").w(px(300.)).h(px(30.)).overflow_x_scroll();
+        let tall: fn() -> Stateful<Div> =
+            || div().id("tall").w(px(30.)).h(px(300.)).overflow_y_scroll();
+        for (build, delta, expected) in [
+            (wide, vertical_page, point(-300., 0.)),
+            (wide, horizontal_page, point(-300., 0.)),
+            (tall, horizontal_page, point(0., -300.)),
+            (tall, vertical_page, point(0., -300.)),
+        ] {
+            let (_, ref mut cx) = cx.add_window_view(|_, _| Viewport { build });
+            let before = cx.debug_bounds("content").unwrap().origin;
+            let after = scroll_content(cx, delta, TouchPhase::Moved);
+            assert_eq!(after - before, expected.map(px), "input: {delta:?}");
+        }
     }
 
     #[gpui::test]
@@ -11716,7 +11885,7 @@ mod tests {
             }
         }
 
-        let (_, cx) = cx.add_window_view(|_, _| Nested);
+        let (_, ref mut cx) = cx.add_window_view(|_, _| Nested);
         for (delta, outer, inner) in [(-20., -20., -20.), (-10., -30., -20.), (10., -20., -10.)] {
             let content = scroll_content(
                 cx,
@@ -11760,7 +11929,7 @@ mod tests {
             (point(-250., -250.), point(0., 0.), point(-250., -250.)),
         ] {
             let handle = ScrollHandle::new();
-            let (view, cx) = cx.add_window_view(|_, _| Viewport {
+            let (view, ref mut cx) = cx.add_window_view(|_, _| Viewport {
                 handle: handle.clone(),
                 content_size: px(200.),
             });
@@ -11782,7 +11951,7 @@ mod tests {
                     cx,
                 );
             });
-            cx.run_until_parked();
+            cx.run_frame();
             assert_eq!(handle.max_offset(), point(px(300.), px(300.)));
             assert_eq!(handle.offset(), expected.map(px));
             assert_eq!(cx.debug_bounds("content").unwrap().origin, expected.map(px));
@@ -11829,7 +11998,8 @@ mod tests {
         }
 
         let painted = [(); 3].map(|_| Rc::new(Cell::new(false)));
-        let (_, cx) = cx.add_window_view(|_, _| Card(painted.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| Card(painted.clone()));
+        let cx = &mut cx;
         let painted = || painted.each_ref().map(|painted| painted.get());
         let left = MouseButton::Left;
         assert_eq!(painted(), [false, true, true]);
@@ -11839,8 +12009,10 @@ mod tests {
             (point(px(5.), px(25.)), [true, false, false]),
         ] {
             cx.simulate_mouse_down(position, left, Modifiers::none());
+            cx.run_frame();
             assert_eq!(painted(), while_pressed);
             cx.simulate_mouse_up(position, left, Modifiers::none());
+            cx.run_frame();
             assert_eq!(painted(), [false, true, true]);
         }
 
@@ -11880,7 +12052,8 @@ mod tests {
         }
 
         let widths = [(); 2].map(|_| Rc::new(Cell::new(px(0.))));
-        let (_, cx) = cx.add_window_view(|_, _| Nested(widths.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| Nested(widths.clone()));
+        let cx = &mut cx;
         let widths = || widths.each_ref().map(|width| f32::from(width.get()));
         // Over the outer group, but not over the rows in it.
         let position = point(px(45.), px(45.));
@@ -11889,8 +12062,10 @@ mod tests {
         assert_eq!(widths(), [30., 10.]);
 
         cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+        cx.run_frame();
         assert_eq!(widths(), [30., 30.]);
         cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+        cx.run_frame();
         assert_eq!(widths(), [30., 10.]);
     }
 
@@ -11916,10 +12091,12 @@ mod tests {
         }
 
         let painted = Rc::new(Cell::new(false));
-        let (_, cx) = cx.add_window_view(|_, _| Row(painted.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| Row(painted.clone()));
+        let cx = &mut cx;
         assert!(!painted.get());
 
         cx.simulate_mouse_move(point(px(25.), px(25.)), None, Modifiers::none());
+        cx.run_frame();
         assert!(painted.get());
     }
 
@@ -11953,7 +12130,8 @@ mod tests {
         }
 
         let painted = [(); 2].map(|_| Rc::new(Cell::new(false)));
-        let (_, cx) = cx.add_window_view(|_, _| Buttons(painted.clone()));
+        let (_, mut cx) = cx.add_window_view(|_, _| Buttons(painted.clone()));
+        let cx = &mut cx;
         for (position, expected) in [
             (point(px(50.), px(50.)), [false, true]),
             (point(px(5.), px(5.)), [true, true]),
@@ -11961,6 +12139,7 @@ mod tests {
             (point(px(50.), px(50.)), [false, true]),
         ] {
             cx.simulate_mouse_move(position, None, Modifiers::none());
+            cx.run_frame();
             assert_eq!(
                 painted.each_ref().map(|painted| painted.get()),
                 expected,
@@ -12088,7 +12267,8 @@ mod tests {
             }
         }
 
-        let (_, cx) = cx.add_window_view(|_, _| Row);
+        let (_, mut cx) = cx.add_window_view(|_, _| Row);
+        let cx = &mut cx;
         let left = MouseButton::Left;
         let inside = point(px(10.), px(10.));
         let moved = point(px(30.), px(30.));
@@ -12121,7 +12301,8 @@ mod tests {
 
     #[gpui::test]
     fn a_missed_release_is_replaced_by_a_new_press_on_reentry(cx: &mut TestAppContext) {
-        let (_, cx, painted) = press_active_style_button(cx);
+        let (_, mut cx, painted) = press_active_style_button(cx);
+        let cx = &mut cx;
         let left = MouseButton::Left;
         cx.simulate_event(MouseExitEvent {
             position: point(px(-1.), px(10.)),
@@ -12142,7 +12323,8 @@ mod tests {
 
     #[gpui::test]
     fn a_missed_release_of_another_button_keeps_the_active_styles(cx: &mut TestAppContext) {
-        let (_, cx, painted) = press_active_style_button(cx);
+        let (_, mut cx, painted) = press_active_style_button(cx);
+        let cx = &mut cx;
         let left = MouseButton::Left;
         let right = MouseButton::Right;
         let outside = point(px(100.), px(100.));
@@ -12161,9 +12343,8 @@ mod tests {
 
     #[gpui::test]
     fn a_missed_release_redraws_active_styles_after_a_held_button_reentry(cx: &mut TestAppContext) {
-        let (_, cx, painted) = press_active_style_button(cx);
-        // В тестовом режиме окно рисуется при завершении обработки события.
-        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let (_, mut cx, painted) = press_active_style_button(cx);
+        let cx = &mut cx;
         let left = MouseButton::Left;
         let right = MouseButton::Right;
         let outside = point(px(100.), px(100.));
@@ -12175,7 +12356,7 @@ mod tests {
         });
         cx.simulate_mouse_move(outside, right, Modifiers::none());
 
-        let mut platform = cx.platform_window();
+        let platform = cx.platform_window();
         platform.simulate_frame_request(Default::default());
         cx.update(|window, _| {
             assert!(!window.pointer_left);
@@ -12241,10 +12422,11 @@ mod tests {
 
         let offset = Rc::new(Cell::new(Point::default()));
         let preview_origin = Rc::new(Cell::new(Point::default()));
-        let (_, cx) = cx.add_window_view(|_, _| View {
+        let (_, mut cx) = cx.add_window_view(|_, _| View {
             offset: offset.clone(),
             preview_origin: preview_origin.clone(),
         });
+        let cx = &mut cx;
         cx.simulate_mouse_down(
             point(px(30.), px(40.)),
             MouseButton::Left,
@@ -12255,6 +12437,7 @@ mod tests {
             Some(MouseButton::Left),
             Modifiers::none(),
         );
+        cx.run_frame();
         assert_eq!(offset.get(), point(px(10.), px(20.)));
         assert_eq!(preview_origin.get(), point(px(50.), px(60.)));
     }
@@ -12319,10 +12502,11 @@ mod tests {
         }
 
         let paints = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view({
+        let (_, mut cx) = cx.add_window_view({
             let paints = paints.clone();
             |_, _| DropOverlay(paints)
         });
+        let cx = &mut cx;
         cx.run_until_parked();
         assert_eq!(paints.get(), 0);
 
@@ -12330,6 +12514,7 @@ mod tests {
             position: point(px(50.), px(50.)),
             paths: ExternalPaths(smallvec::smallvec!["file.txt".into()]),
         });
+        cx.run_frame();
         assert!(paints.get() > 0);
     }
 
@@ -12368,10 +12553,11 @@ mod tests {
             }
         }
 
-        let (root, cx) = cx.add_window_view(|_, cx| Root {
+        let (root, mut cx) = cx.add_window_view(|_, cx| Root {
             target: cx.new(|_| Target),
             covered: false,
         });
+        let cx = &mut cx;
         let highlighted = |window: &mut Window| {
             window
                 .painted_quads()
@@ -12382,6 +12568,7 @@ mod tests {
             position: point(px(50.), px(50.)),
             paths: ExternalPaths(smallvec::smallvec!["file.txt".into()]),
         });
+        cx.run_frame();
         assert!(cx.update(|window, _| highlighted(window)));
 
         // The overlay appears while the pointer does not move.
@@ -12389,10 +12576,11 @@ mod tests {
             root.covered = true;
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update(|window, cx| {
-            window.simulate_next_frame(cx);
+            window.run_next_frame_callbacks(cx);
         });
+        cx.run_frame();
         cx.run_until_parked();
         assert!(!cx.update(|window, _| highlighted(window)));
     }
@@ -12426,10 +12614,11 @@ mod tests {
 
         let handle = ScrollHandle::new();
         let anchor = ScrollAnchor::for_handle(handle.clone());
-        let (_, cx) = cx.add_window_view(|_, _| Page {
+        let (_, mut cx) = cx.add_window_view(|_, _| Page {
             handle: handle.clone(),
             anchor: anchor.clone(),
         });
+        let cx = &mut cx;
         let platform = cx.platform_window();
         cx.update(|window, cx| anchor.scroll_to(window, cx));
         platform.simulate_frame_request(Default::default());
@@ -12437,7 +12626,7 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(handle.offset(), point(px(0.), px(-80.)));
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = ScrollHandle::new();
         handle.scroll_to_top_of_item(2);
         cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
@@ -12487,19 +12676,21 @@ mod tests {
         let handle = ScrollHandle::new();
         let anchor = ScrollAnchor::for_handle(handle.clone());
         let renders = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view(|_, _| Page {
+        let (_, mut cx) = cx.add_window_view(|_, _| Page {
             handle: handle.clone(),
             anchor: anchor.clone(),
             renders: renders.clone(),
         });
+        let cx = &mut cx;
         let scroll_to_target = |cx: &mut VisualTestContext| {
             cx.update(|window, cx| anchor.scroll_to(window, cx));
-            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.update(|window, cx| window.run_next_frame_callbacks(cx));
             cx.run_until_parked();
         };
 
         // The page ends 30px below the viewport, so the target cannot reach the top.
         scroll_to_target(cx);
+        cx.run_frame();
         assert_eq!(cx.debug_bounds("target").unwrap().top(), px(50.));
         assert_eq!(handle.offset().y, px(-30.));
 
@@ -12532,11 +12723,12 @@ mod tests {
 
         for tracked in [false, true] {
             let handle = ScrollHandle::new();
-            let (panel, cx) = cx.add_window_view(|_, _| Panel {
+            let (panel, mut cx) = cx.add_window_view(|_, _| Panel {
                 handle: handle.clone(),
                 tracked,
                 hidden: false,
             });
+            let cx = &mut cx;
             scroll_content(
                 cx,
                 ScrollDelta::Pixels(point(px(-30.), px(0.))),
@@ -12553,7 +12745,7 @@ mod tests {
                     panel.hidden = hidden;
                     cx.notify();
                 });
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
                 cx.debug_bounds("content").map(|bounds| bounds.origin)
             };
             set_hidden(true);
@@ -12570,7 +12762,7 @@ mod tests {
 
     #[gpui::test]
     fn last_scroll_request_before_a_draw_wins(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let column = ScrollColumn {
             height: px(40.),
             ..Default::default()
@@ -12650,30 +12842,34 @@ mod tests {
             }
         }
 
-        let (_, cx_row) = cx.add_window_view(|_, cx| ClickableRow {
+        let (_, mut cx_row) = cx.add_window_view(|_, cx| ClickableRow {
             focus: cx.focus_handle(),
         });
+        let cx_row = &mut cx_row;
         let row_listeners = cx_row.update(|window, cx| {
             window.draw(cx).clear(cx);
             window.rendered_frame.records.count_mouse_listeners()
         });
         assert_eq!(row_listeners, 3);
 
-        let (_, cx_hover) = cx.add_window_view(|_, _| HoverGroupRow);
+        let (_, mut cx_hover) = cx.add_window_view(|_, _| HoverGroupRow);
+        let cx_hover = &mut cx_hover;
         let hover_listeners = cx_hover.update(|window, cx| {
             window.draw(cx).clear(cx);
             window.rendered_frame.records.count_mouse_listeners()
         });
         assert_eq!(hover_listeners, 1);
 
-        let (_, cx_drop) = cx.add_window_view(|_, _| ClickAndDrop);
+        let (_, mut cx_drop) = cx.add_window_view(|_, _| ClickAndDrop);
+        let cx_drop = &mut cx_drop;
         let drop_listeners = cx_drop.update(|window, cx| {
             window.draw(cx).clear(cx);
             window.rendered_frame.records.count_mouse_listeners()
         });
         assert_eq!(drop_listeners, 2);
 
-        let (_, cx_anon) = cx.add_window_view(|_, _| AnonymousGroupHover);
+        let (_, mut cx_anon) = cx.add_window_view(|_, _| AnonymousGroupHover);
+        let cx_anon = &mut cx_anon;
         let anon_listeners = cx_anon.update(|window, cx| {
             window.draw(cx).clear(cx);
             window.rendered_frame.records.count_mouse_listeners()
@@ -12720,12 +12916,13 @@ mod tests {
         }
 
         let guarded_clicks = Rc::new(Cell::new(0));
-        let (view, cx) = cx.add_window_view(|_, cx| View {
+        let (view, mut cx) = cx.add_window_view(|_, cx| View {
             parent_focus: cx.focus_handle(),
             child_focus: cx.focus_handle(),
             guarded_focus: cx.focus_handle(),
             guarded_clicks: guarded_clicks.clone(),
         });
+        let cx = &mut cx;
         let (parent_focus, child_focus, guarded_focus) = view.read_with(cx, |v, _| {
             (
                 v.parent_focus.clone(),
@@ -12795,11 +12992,12 @@ mod tests {
         let active_width = Rc::new(Cell::new(px(0.)));
         let clicks = Rc::new(Cell::new(0));
         let drops = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view(|_, _| View {
+        let (_, mut cx) = cx.add_window_view(|_, _| View {
             active_width: active_width.clone(),
             clicks: clicks.clone(),
             drops: drops.clone(),
         });
+        let cx = &mut cx;
 
         let target = point(px(10.), px(55.));
         cx.simulate_mouse_down(target, MouseButton::Left, Modifiers::none());
@@ -12906,13 +13104,14 @@ mod tests {
         let id_width = Rc::new(Cell::new(px(0.)));
         let id_color = Rc::new(Cell::new(crate::Hsla::default()));
         let active_width = Rc::new(Cell::new(px(0.)));
-        let (_, cx_nested) = cx.add_window_view(|_, _| NestedView {
+        let (_, mut cx_nested) = cx.add_window_view(|_, _| NestedView {
             renders: renders.clone(),
             anon_color: anon_color.clone(),
             id_width: id_width.clone(),
             id_color: id_color.clone(),
             active_width: active_width.clone(),
         });
+        let cx_nested = &mut cx_nested;
 
         assert_eq!(anon_color.get(), crate::blue());
         assert_eq!(id_width.get(), px(20.));
@@ -12923,18 +13122,22 @@ mod tests {
         let outer_only = point(px(100.), px(100.));
         let renders_before = renders.get();
         cx_nested.simulate_mouse_move(outer_only, None, Modifiers::none());
+        cx_nested.run_frame();
         assert!(renders.get() > renders_before);
         assert_eq!(anon_color.get(), crate::red());
         assert_eq!(id_width.get(), px(40.));
         assert_eq!(id_color.get(), crate::red());
 
         cx_nested.simulate_mouse_down(outer_only, MouseButton::Left, Modifiers::none());
+        cx_nested.run_frame();
         assert_eq!(active_width.get(), px(40.));
         cx_nested.simulate_mouse_up(outer_only, MouseButton::Left, Modifiers::none());
+        cx_nested.run_frame();
         assert_eq!(active_width.get(), px(20.));
 
         // Leave the outer group.
         cx_nested.simulate_mouse_move(point(px(5.), px(5.)), None, Modifiers::none());
+        cx_nested.run_frame();
         assert_eq!(anon_color.get(), crate::blue());
         assert_eq!(id_width.get(), px(20.));
         assert_eq!(id_color.get(), crate::blue());
@@ -12965,13 +13168,16 @@ mod tests {
         }
 
         let solo_width = Rc::new(Cell::new(px(0.)));
-        let (_, cx_solo) = cx.add_window_view(|_, _| StandaloneView {
+        let (_, mut cx_solo) = cx.add_window_view(|_, _| StandaloneView {
             width: solo_width.clone(),
         });
+        let cx_solo = &mut cx_solo;
         assert_eq!(solo_width.get(), px(20.));
         cx_solo.simulate_mouse_move(point(px(30.), px(30.)), None, Modifiers::none());
+        cx_solo.run_frame();
         assert_eq!(solo_width.get(), px(40.));
         cx_solo.simulate_mouse_move(point(px(5.), px(5.)), None, Modifiers::none());
+        cx_solo.run_frame();
         assert_eq!(solo_width.get(), px(20.));
     }
 
@@ -13013,17 +13219,19 @@ mod tests {
         for with_on_hover in [false, true] {
             let renders = Rc::new(Cell::new(0));
             let painted_color = Rc::new(Cell::new(crate::Hsla::default()));
-            let (_, cx_view) = cx.add_window_view(|_, _| OscillatingGroupView {
+            let (_, mut cx_view) = cx.add_window_view(|_, _| OscillatingGroupView {
                 with_on_hover,
                 renders: renders.clone(),
                 painted_color: painted_color.clone(),
             });
+            let cx_view = &mut cx_view;
 
             // Hover at x=80 (inside 100px [20, 120], outside 20px [20, 40]). After
             // MAX_HOVER_CORRECTIONS retries the layout stays at 20px (stored hover_state.group ==
             // true) while paint sees the pointer outside the 20px group (painted_group_hovered ==
             // false).
             cx_view.simulate_mouse_move(point(px(80.), px(40.)), None, Modifiers::none());
+            cx_view.run_frame();
             assert_eq!(
                 painted_color.get(),
                 crate::blue(),
@@ -13034,6 +13242,7 @@ mod tests {
             // state but differing from painted_group_hovered, so a repaint must occur.
             let renders_before = renders.get();
             cx_view.simulate_mouse_move(point(px(30.), px(40.)), None, Modifiers::none());
+            cx_view.run_frame();
             assert!(
                 renders.get() > renders_before,
                 "expected repaint when painted_group_hovered changed (with_on_hover={with_on_hover})"
@@ -13108,11 +13317,12 @@ mod tests {
 
         let focus = Rc::new(RefCell::new(None));
         let focus_slot = focus.clone();
-        let (_, cx) = cx.add_window_view(|_, cx| {
+        let (_, mut cx) = cx.add_window_view(|_, cx| {
             let handle = cx.focus_handle();
             *focus_slot.borrow_mut() = Some(handle.clone());
             View { focus: handle }
         });
+        let cx = &mut cx;
         let focus = focus.borrow().clone().unwrap();
 
         let (state_count, listener_count) = cx.update(|window, cx| {
@@ -13171,10 +13381,11 @@ mod tests {
         }
 
         let active_tooltip_present = Rc::new(Cell::new(None));
-        let (view, cx) = cx.add_window_view(|_, _| TooltipView {
+        let (view, mut cx) = cx.add_window_view(|_, _| TooltipView {
             with_tooltip: true,
             active_tooltip_present: active_tooltip_present.clone(),
         });
+        let cx = &mut cx;
         cx.simulate_mouse_move(point(px(20.), px(20.)), None, Modifiers::none());
         cx.executor().advance_clock(Duration::from_secs(1));
         cx.update(|window, cx| window.draw(cx).clear(cx));

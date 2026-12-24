@@ -610,6 +610,7 @@ fn handle_tooltip_check_visible_and_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TestBackgroundExecutorExt as _;
     use crate::{
         AppContext as _, Context, ExternalPaths, InputEvent as _, InteractiveElement as _,
         IntoElement, Modifiers, MouseButton, ParentElement as _, Render, ScrollDelta,
@@ -675,14 +676,15 @@ mod tests {
 
         let results = [false, true].map(|cover| {
             let target = Target::default();
-            let (root, cx) = cx.add_window_view(|_, cx| Root {
+            let (root, mut cx) = cx.add_window_view(|_, cx| Root {
                 target: cx.new(|_| target.clone()),
                 covered: false,
             });
+            let cx = &mut cx;
             cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
-            cx.background_executor
+            cx.background_executor()
                 .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let tooltip = target.tooltip.take().unwrap();
             assert!(tooltip.upgrade().is_some());
             assert!(target.renders.get() > 0);
@@ -693,7 +695,7 @@ mod tests {
                     root.covered = true;
                     cx.notify();
                 });
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
                 // Prepaint lays out the tooltip before it detects the cover.
                 renders = target.renders.get();
             } else {
@@ -702,7 +704,7 @@ mod tests {
 
             for _ in 0..2 {
                 root.update(cx, |_, cx| cx.notify());
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
             }
             (tooltip.upgrade().is_none(), target.renders.get() - renders)
         });

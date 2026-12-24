@@ -167,7 +167,7 @@ mod tests {
 
     #[gpui::test]
     fn invisible_canvas_is_not_painted(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         let prepaint_size = Rc::new(Cell::new(None));
         let painted = Rc::new(Cell::new(false));
 
@@ -190,7 +190,7 @@ mod tests {
 
     #[gpui::test]
     fn hidden_canvas_skips_both_callbacks(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         let prepainted = Rc::new(Cell::new(false));
         let painted = Rc::new(Cell::new(false));
 
@@ -224,7 +224,7 @@ mod tests {
 
     #[gpui::test]
     fn canvas_applies_its_text_style_to_both_callbacks(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         let prepaint_color = Rc::new(Cell::new(None));
         let paint_color = Rc::new(Cell::new(None));
 
@@ -247,7 +247,7 @@ mod tests {
 
     #[gpui::test]
     fn canvas_overflow_clips_paint_and_hit_testing_together(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         for clipped in [false, true] {
             window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
                 let canvas = canvas(
@@ -282,7 +282,7 @@ mod tests {
     fn canvas_overflow_is_clipped_inside_a_border_rounded_to_device_pixels(
         cx: &mut TestAppContext,
     ) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         window.update(|window, _| window.set_scale_factor(1.75));
         window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
             canvas(
@@ -318,7 +318,7 @@ mod tests {
 
     #[gpui::test]
     fn canvas_applies_its_opacity_to_both_callbacks(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         let prepaint_opacity = Rc::new(Cell::new(None));
 
         window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {

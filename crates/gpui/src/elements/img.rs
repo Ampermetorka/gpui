@@ -745,6 +745,7 @@ fn fit_within(
 mod tests {
     use super::*;
     use crate::RenderImage;
+    use crate::TestBackgroundExecutorExt as _;
     use crate::{
         AppContext as _, Context, Corners, DevicePixels, IntoElement, ParentElement as _, Render,
         Size, TestAppContext, canvas, div, point, px, relative, size,
@@ -787,7 +788,7 @@ mod tests {
 
     #[gpui::test]
     fn an_image_without_frames_paints_its_fallback(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         for frames in [0, 1] {
             window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
                 img(test_image(frames))
@@ -824,9 +825,10 @@ mod tests {
             }
         }
 
-        let (_, window) = cx.add_window_view(|_, _| View);
+        let (_, mut window) = cx.add_window_view(|_, _| View);
+        let window = &mut window;
         window.update(|window, cx| window.draw(cx).clear(cx));
-        window.background_executor.advance_clock(LOADING_DELAY);
+        window.background_executor().advance_clock(LOADING_DELAY);
         window.run_until_parked();
         window.update(|window, cx| window.draw(cx).clear(cx));
     }
@@ -852,7 +854,7 @@ mod tests {
     #[gpui::test]
     fn capped_svg_contain_paints_from_the_start_of_its_natural_bounds(cx: &mut TestAppContext) {
         let image = capped_svg_with_bitmap(cx, 32768, 1);
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         window.simulate_scale_factor_change(1.);
         window.draw(point(px(0.), px(0.)), size(px(100.), px(20.)), |_, _| {
             img(ImageSource::Render(image.clone())).into_any_element()
@@ -873,7 +875,7 @@ mod tests {
     fn capped_svg_cover_crops_according_to_the_logical_aspect_ratio(cx: &mut TestAppContext) {
         let image = capped_svg_with_bitmap(cx, 16384, 3);
         assert_eq!(image.size(0), size(DevicePixels(8192), DevicePixels(1)));
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         window.simulate_scale_factor_change(1.);
         let bounds = Bounds::new(point(px(10.), px(20.)), size(px(80.), px(10.)));
         window.draw(bounds.origin, bounds.size, |_, _| {
@@ -914,7 +916,7 @@ mod tests {
                 .read(App::svg_renderer)
                 .render_single_frame(svg.as_bytes(), 1.)
                 .unwrap();
-            let window = cx.add_empty_window();
+            let mut window = cx.add_empty_window();
             window.simulate_scale_factor_change(1.);
             window.update(|window, cx| {
                 window.replace_root(cx, |_, _| SvgImageView {
@@ -950,7 +952,7 @@ mod tests {
     #[gpui::test]
     fn large_svg_raster_caps_pixels_without_changing_layout(cx: &mut TestAppContext) {
         let image = test_svg_image(cx);
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.simulate_scale_factor_change(4.);
         window.update(|window, cx| {
             window.replace_root(cx, |_, _| SvgImageView {
@@ -976,7 +978,7 @@ mod tests {
     #[gpui::test]
     fn thin_svg_image_still_paints_when_capped(cx: &mut TestAppContext) {
         let image = test_svg_image(cx);
-        let (_, window) = cx.add_window_view(|_, _| SvgImageView {
+        let (_, mut window) = cx.add_window_view(|_, _| SvgImageView {
             image: image.clone(),
             sizes: vec![size(px(1.), px(10_000.))],
         });
@@ -995,7 +997,7 @@ mod tests {
             .map(|width| size(px(width as f32), px(width as f32)))
             .collect();
         for scale in [1., 2.] {
-            let (_, window) = cx.add_window_view(|_, _| SvgImageView {
+            let (_, mut window) = cx.add_window_view(|_, _| SvgImageView {
                 image: image.clone(),
                 sizes: sizes.clone(),
             });
@@ -1028,7 +1030,7 @@ mod tests {
     #[gpui::test]
     fn dropping_svg_image_drops_its_painted_rasters(cx: &mut TestAppContext) {
         let image = test_svg_image(cx);
-        let (view, window) = cx.add_window_view(|_, _| SvgImageView {
+        let (view, mut window) = cx.add_window_view(|_, _| SvgImageView {
             image: image.clone(),
             sizes: vec![size(px(40.), px(40.))],
         });
@@ -1050,7 +1052,7 @@ mod tests {
     #[gpui::test]
     fn clipped_svg_image_is_cropped_at_its_snapped_edges(cx: &mut TestAppContext) {
         let image = test_svg_image(cx);
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         let snap = |bounds: Bounds<Pixels>, scale_factor: f32| {
             [bounds.left(), bounds.top(), bounds.right(), bounds.bottom()]
                 .map(|edge| crate::util::round_to_device_pixel(edge.0, scale_factor) as i32)
@@ -1128,7 +1130,7 @@ mod tests {
 
     #[gpui::test]
     fn cover_keeps_bitmap_texels_aligned_at_fractional_scale(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         let scale = 1.5;
         window.simulate_scale_factor_change(scale);
         let image = test_image_with_size(24, 24);
@@ -1170,7 +1172,7 @@ mod tests {
 
     #[gpui::test]
     fn image_object_fit_cover_crops_to_element_bounds(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         let image = test_image_with_size(200, 100);
         window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
             img(ImageSource::Render(image.clone()))
@@ -1253,7 +1255,7 @@ mod tests {
                 img(ImageSource::Render(image)).max_h(px(-10.)),
             ),
         ] {
-            let window = cx.add_empty_window();
+            let window = &mut cx.add_empty_window();
             window.draw(point(px(0.), px(0.)), size(px(200.), px(100.)), |_, _| {
                 div()
                     .flex()
@@ -1278,7 +1280,7 @@ mod tests {
             assert!(sibling_bounds.origin.x.0.is_finite() && sibling_bounds.origin.y.0.is_finite());
         }
 
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         window.draw(point(px(0.), px(0.)), size(px(200.), px(100.)), |_, _| {
             div().child(
                 img(ImageSource::Render(test_image_with_size(400, 200)))
@@ -1291,7 +1293,7 @@ mod tests {
             size(px(100.), px(50.))
         );
 
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         window.draw(point(px(0.), px(0.)), size(px(200.), px(100.)), |_, _| {
             div().child(
                 img(ImageSource::Render(test_image_with_size(40, 20)))
@@ -1308,7 +1310,7 @@ mod tests {
 
     #[gpui::test]
     fn image_of_automatic_size_fits_within_its_pixel_max_size(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         let wide = test_image_with_size(400, 200);
         let tall = test_image_with_size(200, 400);
         let small = test_image_with_size(40, 20);
@@ -1354,7 +1356,7 @@ mod tests {
     fn svg_image_keeps_its_display_size_when_not_scaled(cx: &mut TestAppContext) {
         // The SVG is 24x24, and its raster has twice as many pixels along each axis.
         let image = test_svg_image(cx);
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         for (object_fit, origin) in [
             (ObjectFit::None, point(px(0.), px(0.))),
             (ObjectFit::ScaleDown, point(px(38.), px(38.))),
@@ -1382,7 +1384,7 @@ mod tests {
 
     #[gpui::test]
     fn image_crop_narrower_than_half_a_texel_keeps_one_texel(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.draw(point(px(0.), px(0.)), size(px(2.), px(32.)), |_, _| {
             img(ImageSource::Render(test_image_with_size(1, 4)))
                 .size_full()
@@ -1406,7 +1408,7 @@ mod tests {
 
     #[gpui::test]
     fn image_crop_at_far_edge_stays_inside_source_tile(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         let image = test_image_with_size(4, 4);
         window.draw(point(px(0.), px(0.)), size(px(16.), px(16.)), |_, _| {
             canvas(
@@ -1452,7 +1454,7 @@ mod tests {
     fn percentage_image_remeasures_when_parent_height_changes(cx: &mut TestAppContext) {
         use std::{cell::RefCell, rc::Rc};
 
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         let image = test_image_with_size(40, 30);
         let measured = Rc::new(RefCell::new(Vec::new()));
         // Одна и та же высота 300 px приходит как свободное место и как 50% от 600.
@@ -1482,7 +1484,7 @@ mod tests {
     fn intrinsic_image_size_in_content_sized_flex_parents(cx: &mut TestAppContext) {
         use std::{cell::RefCell, rc::Rc};
 
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         let image = test_image_with_size(40, 30);
         let row = || {
             div().flex().child(
@@ -1520,7 +1522,7 @@ mod tests {
 
     #[gpui::test]
     fn percentage_image_in_block_and_flex_parents(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         let image = test_image_with_size(40, 30);
         let wide = || img(test_image_with_size(200, 100)).object_fit(ObjectFit::Fill);
         for (case, parent, expected) in [
@@ -1601,7 +1603,7 @@ mod tests {
 
     #[gpui::test]
     fn image_keeps_intrinsic_size_when_percentages_cannot_resolve(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         let image = test_image_with_size(40, 30);
         for element in [
             img(image.clone()).w(relative(0.5)),
@@ -1634,7 +1636,7 @@ mod tests {
 
     #[gpui::test]
     fn automatic_image_side_uses_the_constrained_length(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         let image = test_image_with_size(200, 100);
         let wide = || img(image.clone()).object_fit(ObjectFit::Fill);
         for (case, element) in [
@@ -1671,7 +1673,7 @@ mod tests {
 
     #[gpui::test]
     fn aspect_ratio_sizes_the_auto_axis(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         let image = test_image_with_size(40, 80);
         let intrinsic = test_image_with_size(40, 30);
         let with_ratio = || img(ImageSource::Render(image.clone())).aspect_ratio(4. / 3.);
@@ -1708,7 +1710,7 @@ mod tests {
 
     #[gpui::test]
     fn image_without_set_sides_keeps_its_ratio_at_its_minimum_width(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         let image = test_image_with_size(100, 50);
         let wide = || img(ImageSource::Render(image.clone()));
         for (case, element) in [
@@ -1741,7 +1743,7 @@ mod tests {
 
     #[gpui::test]
     fn set_sides_are_not_overridden_by_the_intrinsic_ratio(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         let image = test_image_with_size(200, 100);
         let wide = || img(ImageSource::Render(image.clone()));
         let definite = || div().w(px(400.)).h(px(100.));
@@ -1802,7 +1804,7 @@ mod tests {
 
     #[gpui::test]
     fn explicit_aspect_ratio_is_not_overridden_by_intrinsic_ratio(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
 
         // A portrait image in a square container
         window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
@@ -1840,7 +1842,7 @@ mod tests {
 
     #[gpui::test]
     fn image_object_fit_cover_clamps_corner_radii_to_visible_bounds(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
             img(ImageSource::Render(test_image_with_size(200, 100)))
                 .size_full()
@@ -1896,7 +1898,9 @@ mod tests {
             tall: test_image_with_size(11, 16),
         });
         for scale_factor in [1., 1.25, 1.5, 1.75, 2., 2.5, 3.] {
-            cx.simulate_window_scale_factor_change(window.into(), scale_factor);
+            cx.platform()
+                .expect_window(window.into())
+                .simulate_scale_factor_change(scale_factor);
             cx.update_window(window.into(), |_, window, cx| {
                 window.draw(cx).clear(cx);
                 let sprites = &window.rendered_frame.scene.polychrome_sprites;
@@ -1918,7 +1922,7 @@ mod tests {
 
     #[gpui::test]
     fn stale_frame_index_is_clamped_when_image_changes(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
 
         // Assert that a cached frame_index from a previous multi-frame image
         // does not cause an out-of-bounds panic when the image is replaced
@@ -1938,7 +1942,7 @@ mod tests {
 
     #[gpui::test]
     fn image_source_can_change_between_layout_and_paint(cx: &mut TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         let animation = test_image(5);
         let still = test_image(1);
         window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
@@ -1985,10 +1989,12 @@ mod tests {
             })))
         };
         let (first, second) = (animation(), animation());
-        let (view, window) = cx.add_window_view(|_, _| View(first.clone()));
+        let (view, mut window) = cx.add_window_view(|_, _| View(first.clone()));
+        let window = &mut window;
         window.update(|window, _| window.activate_window());
+        window.run_until_parked();
         window.update(|window, cx| window.draw(cx).clear(cx));
-        window.background_executor.advance_clock(delay);
+        window.background_executor().advance_clock(delay);
         window.update(|window, cx| {
             window.draw(cx).clear(cx);
             assert!(window.has_image_frame_atlas_entry(first.id, 1));
@@ -2091,10 +2097,12 @@ mod tests {
                         cx.notify();
                     })
                     .unwrap();
+                cx.run_frame();
             }
             let before = 1 + usize::from(initial != pending);
             assert_eq!(snapshot(cx), (before, 0, 0));
             cx.executor().advance_clock(LOADING_DELAY / 2);
+            cx.run_frame();
             let after = before + usize::from(pending);
             assert_eq!(
                 snapshot(cx),
@@ -2102,6 +2110,7 @@ mod tests {
                 "{initial} -> {pending}"
             );
             cx.executor().advance_clock(LOADING_DELAY);
+            cx.run_frame();
             assert_eq!(snapshot(cx), (after + 1, 0, 1));
         }
     }
@@ -2118,7 +2127,8 @@ mod tests {
             }
         }
 
-        let (_, window) = cx.add_window_view(|_, _| View);
+        let (_, mut window) = cx.add_window_view(|_, _| View);
+        let window = &mut window;
         window.update(|window, cx| {
             window.draw(cx).clear(cx);
             assert_eq!(window.rendered_frame.scene.quads.len(), 1);
@@ -2154,24 +2164,25 @@ mod tests {
 
         let resolved = Arc::new(AtomicBool::new(false));
         let loading_rendered = Arc::new(AtomicBool::new(false));
-        let (_, window) = cx.add_window_view(|_, _| LoadingImageView {
+        let (_, mut window) = cx.add_window_view(|_, _| LoadingImageView {
             resolved: resolved.clone(),
             loading_rendered: loading_rendered.clone(),
             image: test_image_with_size(16, 16),
         });
+        let window = &mut window;
 
         window.update(|window, cx| window.draw(cx).clear(cx));
         assert!(!loading_rendered.load(Ordering::SeqCst));
 
         window
-            .background_executor
+            .background_executor()
             .advance_clock(LOADING_DELAY - Duration::from_millis(1));
         window.run_until_parked();
         window.update(|window, cx| window.draw(cx).clear(cx));
         assert!(!loading_rendered.load(Ordering::SeqCst));
 
         window
-            .background_executor
+            .background_executor()
             .advance_clock(Duration::from_millis(1));
         window.run_until_parked();
         window.update(|window, cx| window.draw(cx).clear(cx));
@@ -2211,28 +2222,30 @@ mod tests {
             }
         }
 
-        let (_, window) = cx.add_window_view(|_, _| AnimatedImageView {
+        let (_, mut window) = cx.add_window_view(|_, _| AnimatedImageView {
             image,
             observed: observed.clone(),
         });
+        let window = &mut window;
         window.update(|window, _| window.activate_window());
+        window.run_until_parked();
 
         window.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(observed.load(Ordering::SeqCst), 0);
 
         window
-            .background_executor
+            .background_executor()
             .advance_clock(Duration::from_millis(50));
         window.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(observed.load(Ordering::SeqCst), 0);
 
         window
-            .background_executor
+            .background_executor()
             .advance_clock(Duration::from_millis(50));
         window.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(observed.load(Ordering::SeqCst), 1);
 
-        window.background_executor.advance_clock(delay);
+        window.background_executor().advance_clock(delay);
         window.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(observed.load(Ordering::SeqCst), 0);
     }
@@ -2274,12 +2287,14 @@ mod tests {
 
         let delay = image.frame_duration(0);
         let observed = Arc::new(AtomicUsize::new(usize::MAX));
-        let (_, window) = cx.add_window_view(|_, _| View(Arc::new(image), observed.clone()));
+        let (_, mut window) = cx.add_window_view(|_, _| View(Arc::new(image), observed.clone()));
+        let window = &mut window;
         window.update(|window, _| window.activate_window());
+        window.run_until_parked();
         for expected in [0, 1, 0, 1, 1, 1] {
             window.update(|window, cx| window.draw(cx).clear(cx));
             assert_eq!(observed.load(Ordering::SeqCst), expected);
-            window.background_executor.advance_clock(delay);
+            window.background_executor().advance_clock(delay);
         }
     }
 
@@ -2305,25 +2320,27 @@ mod tests {
         });
         let image = Arc::new(RenderImage::from_frames(frames));
         let renders = Rc::new(Cell::new(0));
-        let (_, window) = cx.add_window_view(|_, _| View {
+        let (_, mut window) = cx.add_window_view(|_, _| View {
             image: image.clone(),
             renders: renders.clone(),
         });
+        let window = &mut window;
         window.update(|window, _| window.activate_window());
         window.run_until_parked();
         window.update(|window, cx| {
             window.draw(cx).clear(cx);
-            window.simulate_next_frame(cx);
+            window.run_next_frame_callbacks(cx);
         });
         renders.set(0);
 
         // Display frames arrive every 10 ms for 200 ms.
         for _ in 0..20 {
             window
-                .background_executor
+                .background_executor()
                 .advance_clock(Duration::from_millis(10));
             window.run_until_parked();
-            window.update(|window, cx| window.simulate_next_frame(cx));
+            window.update(|window, cx| window.run_next_frame_callbacks(cx));
+            cx.run_frame();
         }
         assert_eq!(renders.get(), 2);
         window.update(|window, _| {
@@ -2354,10 +2371,11 @@ mod tests {
         });
         let image = Arc::new(RenderImage::from_frames(frames));
         let observed = Arc::new(AtomicUsize::new(usize::MAX));
-        let (_, window) = cx.add_window_view(|_, _| View {
+        let (_, mut window) = cx.add_window_view(|_, _| View {
             image,
             observed: observed.clone(),
         });
+        let window = &mut window;
         window.update(|window, _| window.activate_window());
         window.run_until_parked();
         window.update(|window, cx| window.draw(cx).clear(cx));
@@ -2365,7 +2383,7 @@ mod tests {
 
         // Move only the clock, so that no timer renders the view during a stall.
         let mut frame_after = |millis| {
-            let clock = window.dispatcher.scheduler().clock();
+            let clock = window.scheduler().clock();
             clock.advance(Duration::from_millis(millis));
             window.update(|window, cx| window.draw(cx).clear(cx));
             observed.load(Ordering::SeqCst)
@@ -2423,11 +2441,12 @@ mod tests {
             ("parent hidden", VisibilityMode::ParentHidden),
         ] {
             let renders = Rc::new(Cell::new(0));
-            let (view, window) = cx.add_window_view(|_, _| View {
+            let (view, mut window) = cx.add_window_view(|_, _| View {
                 image: animated_test_image(&[delay, delay]),
                 mode: VisibilityMode::Visible,
                 renders: renders.clone(),
             });
+            let window = &mut window;
             window.update(|window, _| window.activate_window());
             window.run_until_parked();
 
@@ -2436,11 +2455,11 @@ mod tests {
                 view.mode = hidden_mode;
                 cx.notify();
             });
-            window.run_until_parked();
+            window.run_until_parked_with_frame();
             assert!(renders.get() > 0, "{case}: hiding should redraw once");
 
             renders.set(0);
-            window.background_executor.advance_clock(delay);
+            window.background_executor().advance_clock(delay);
             window.run_until_parked();
             spurious_renders.push((case, renders.get()));
 
@@ -2450,8 +2469,8 @@ mod tests {
             });
             window.run_until_parked();
             renders.set(0);
-            window.background_executor.advance_clock(delay);
-            window.run_until_parked();
+            window.background_executor().advance_clock(delay);
+            window.run_until_parked_with_frame();
             assert_eq!(renders.get(), 1, "{case}: unhiding should resume animation");
         }
         assert_eq!(spurious_renders, [("self hidden", 0), ("parent hidden", 0)]);
@@ -2482,11 +2501,12 @@ mod tests {
 
         let delay = Duration::from_millis(100);
         let renders = Rc::new(Cell::new(0));
-        let (view, window) = cx.add_window_view(|_, _| View {
+        let (view, mut window) = cx.add_window_view(|_, _| View {
             image: animated_test_image(&[delay, delay]),
             offset: px(0.),
             renders: renders.clone(),
         });
+        let window = &mut window;
         window.update(|window, _| window.activate_window());
         window.run_until_parked();
 
@@ -2495,11 +2515,11 @@ mod tests {
             view.offset = px(50.);
             cx.notify();
         });
-        window.run_until_parked();
+        window.run_until_parked_with_frame();
         assert!(renders.get() > 0);
 
         renders.set(0);
-        window.background_executor.advance_clock(delay);
+        window.background_executor().advance_clock(delay);
         window.run_until_parked();
         assert_eq!(renders.get(), 0);
 
@@ -2509,8 +2529,8 @@ mod tests {
         });
         window.run_until_parked();
         renders.set(0);
-        window.background_executor.advance_clock(delay);
-        window.run_until_parked();
+        window.background_executor().advance_clock(delay);
+        window.run_until_parked_with_frame();
         assert_eq!(renders.get(), 1);
     }
 
@@ -2559,48 +2579,52 @@ mod tests {
         ] {
             cx.update(|cx| cx.set_reduce_motion(false));
             let renders = Rc::new(Cell::new(0));
-            let (view, window) = cx.add_window_view(|_, _| View {
+            let (view, mut window) = cx.add_window_view(|_, _| View {
                 mode: SourceMode::Animated(animated_test_image(&[delay, delay])),
                 renders: renders.clone(),
             });
+            let window = &mut window;
             window.update(|window, _| window.activate_window());
-            window.run_until_parked();
+            window.run_until_parked_with_frame();
 
             renders.set(0);
             match case {
-                "deactivated" => window.deactivate_window(),
+                "deactivated" => {
+                    window.deactivate_window();
+                    window.run_until_parked_with_frame();
+                }
                 "reduce_motion" => {
                     window.update(|_, cx| cx.set_reduce_motion(true));
-                    window.run_until_parked();
+                    window.run_until_parked_with_frame();
                 }
                 "error" => {
                     view.update(window, |view, cx| {
                         view.mode = SourceMode::Error;
                         cx.notify();
                     });
-                    window.run_until_parked();
+                    window.run_until_parked_with_frame();
                 }
                 "zero_frames" => {
                     view.update(window, |view, cx| {
                         view.mode = SourceMode::ZeroFrames(test_image(0));
                         cx.notify();
                     });
-                    window.run_until_parked();
+                    window.run_until_parked_with_frame();
                 }
                 "loading" => {
                     view.update(window, |view, cx| {
                         view.mode = SourceMode::Loading;
                         cx.notify();
                     });
-                    window.run_until_parked();
+                    window.run_until_parked_with_frame();
                 }
                 _ => unreachable!(),
             }
             assert!(renders.get() > 0, "{case}: transition should redraw once");
 
             renders.set(0);
-            window.background_executor.advance_clock(delay);
-            window.run_until_parked();
+            window.background_executor().advance_clock(delay);
+            window.run_until_parked_with_frame();
             spurious_renders.push((case, renders.get()));
         }
         cx.update(|cx| cx.set_reduce_motion(false));
@@ -2636,23 +2660,24 @@ mod tests {
 
         let delay = Duration::from_millis(100);
         let renders = Rc::new(Cell::new(0));
-        let (_, window) = cx.add_window_view(|_, _| View {
+        let (_, mut window) = cx.add_window_view(|_, _| View {
             image: animated_test_image(&[delay, Duration::ZERO]),
             renders: renders.clone(),
         });
+        let window = &mut window;
         window.update(|window, _| window.activate_window());
-        window.run_until_parked();
+        window.run_until_parked_with_frame();
 
         // Advance only the clock so the 100 ms timer hasn't run yet, then draw directly
         // to transition onto the zero-duration frame (`NextFrame::Immediate`).
-        window.dispatcher.scheduler().clock().advance(delay);
+        window.scheduler().clock().advance(delay);
         window.update(|window, cx| window.draw(cx).clear(cx));
 
         renders.set(0);
         window.run_until_parked();
         assert_eq!(renders.get(), 0);
 
-        window.update(|window, cx| window.simulate_next_frame(cx));
+        window.run_frame();
         window.run_until_parked();
         assert_eq!(renders.get(), 1);
     }
@@ -2735,7 +2760,7 @@ mod tests {
         let focus: Change = |_, handle, window, cx| window.focus(handle, cx);
         let (black, red, blue) = (crate::black(), crate::red(), crate::blue());
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let image = test_image_with_size(16, 16);
         for (before_prepaint, before_paint, prepainted, painted, radius) in [
             (keep, keep, black, black, px(2.)),

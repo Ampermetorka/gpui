@@ -1295,7 +1295,7 @@ mod tests {
     use crate::{
         Bounds, DevicePixels, Font, FontFeatures, FontMetrics, FontStyle, FontWeight, GlyphId,
         LineLayout, NoopTextSystem, PlatformTextSystem, RenderGlyphParams, Result, Size,
-        TestAppContext, TestDispatcher, TextRenderingMode, WindowTextSystem, font,
+        TestAppContext, TextRenderingMode, WindowTextSystem, font,
     };
     #[cfg(target_os = "macos")]
     use crate::{TextRun, WrapBoundary};
@@ -1337,8 +1337,7 @@ mod tests {
     }
 
     fn build_wrapper() -> LineWrapper {
-        let dispatcher = TestDispatcher::new(0);
-        let cx = TestAppContext::build(dispatcher, None);
+        let cx = TestAppContext::single();
         let id = cx.text_system().resolve_font(&font("Lilex"));
         LineWrapper::new(id, px(16.), cx.text_system().clone(), Box::default())
     }

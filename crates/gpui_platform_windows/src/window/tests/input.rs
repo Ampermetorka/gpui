@@ -1,14 +1,20 @@
 use super::{
     super::WindowsDragDropHandler, drop_files_global, inspect_window_on, with_custom_title_bar,
 };
-use crate::{WindowsPlatform, window::WindowsWindowInner};
+use crate::{WindowsPlatform, system_settings::WheelScrollAmount, window::WindowsWindowInner};
 use futures::{FutureExt, StreamExt, channel::mpsc};
 use gpui::{
     App, Bounds, DispatchEventResult, FileDragPaths, FileDropEvent, InputHandler, MouseButton,
     Pixels, PlatformInput, PlatformInputHandler, Point, ScrollDelta, ScrollSource, UTF16Selection,
     Window, WindowBounds, point, px,
 };
-use std::{cell::RefCell, mem::ManuallyDrop, ops::Range, path::PathBuf, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    mem::ManuallyDrop,
+    ops::Range,
+    path::PathBuf,
+    rc::Rc,
+};
 use windows::{
     Win32::{
         Foundation::{HGLOBAL, LPARAM, POINT, POINTL, WPARAM},
@@ -580,9 +586,13 @@ fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> any
     let (captured, released, events, scale) =
         with_custom_title_bar(|window, hwnd, _, platform| {
             let inner = platform.window_for_test(hwnd).unwrap();
-            let settings = &inner.system_settings().mouse_wheel_settings;
-            settings.wheel_scroll_lines.set(3);
-            settings.wheel_scroll_chars.set(3);
+            let wheel_settings = &inner.system_settings().mouse_wheel_settings;
+            wheel_settings
+                .wheel_scroll_lines
+                .set(WheelScrollAmount::Units(3));
+            wheel_settings
+                .wheel_scroll_chars
+                .set(WheelScrollAmount::Units(3));
             let events = Rc::new(RefCell::new(Vec::new()));
             inner.state.callbacks.input.set(Some(Box::new({
                 let events = events.clone();
@@ -652,11 +662,11 @@ fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> any
 }
 
 #[test]
-fn page_scroll_uses_the_logical_window_height() -> anyhow::Result<()> {
-    let (events, height) = with_custom_title_bar(|window, hwnd, _, platform| {
+fn wheel_messages_use_the_wheel_settings_and_modifiers() -> anyhow::Result<()> {
+    let events = with_custom_title_bar(|_, hwnd, _, platform| {
         let inner = platform.window_for_test(hwnd).unwrap();
         let settings = &inner.system_settings().mouse_wheel_settings;
-        settings.wheel_scroll_chars.set(5);
+        settings.wheel_scroll_chars.set(WheelScrollAmount::Units(5));
         let events = Rc::new(RefCell::new(Vec::new()));
         inner.state.callbacks.input.set(Some(Box::new({
             let events = events.clone();
@@ -675,25 +685,29 @@ fn page_scroll_uses_the_logical_window_height() -> anyhow::Result<()> {
             }
         })));
         for (message, setting, delta, flags) in [
-            (WM_MOUSEWHEEL, u32::MAX, 120i16, 0),
-            (WM_MOUSEWHEEL, u32::MAX, -60, 0),
-            (WM_MOUSEWHEEL, 3, 60, MK_CONTROL.0),
-            (WM_MOUSEWHEEL, 0, 120, 0),
-            (WM_MOUSEWHEEL, u32::MAX, 60, MK_SHIFT.0),
-            (WM_MOUSEHWHEEL, 3, 120, (MK_CONTROL | MK_SHIFT).0),
-            (WM_MOUSEHWHEEL, 3, -60, 0),
+            (WM_MOUSEWHEEL, WheelScrollAmount::Page, 120i16, 0),
+            (WM_MOUSEWHEEL, WheelScrollAmount::Page, -60, 0),
+            (WM_MOUSEWHEEL, WheelScrollAmount::Units(3), 60, MK_CONTROL.0),
+            (WM_MOUSEWHEEL, WheelScrollAmount::Units(0), 120, 0),
+            (WM_MOUSEWHEEL, WheelScrollAmount::Page, 60, MK_SHIFT.0),
+            (
+                WM_MOUSEHWHEEL,
+                WheelScrollAmount::Units(3),
+                120,
+                (MK_CONTROL | MK_SHIFT).0,
+            ),
+            (WM_MOUSEHWHEEL, WheelScrollAmount::Units(3), -60, 0),
         ] {
             settings.wheel_scroll_lines.set(setting);
             let wheel = WPARAM(((delta as u16 as usize) << 16) | flags as usize);
             // SAFETY: Only the hidden test window receives the packed wheel delta.
             unsafe { SendMessageW(hwnd, message, Some(wheel), Some(LPARAM(0))) };
         }
-        (events.take(), window.viewport_size().height)
+        events.take()
     })?;
-    assert!(height > px(0.));
     let [
-        (ScrollDelta::Pixels(up), false, false),
-        (ScrollDelta::Pixels(down), false, false),
+        (ScrollDelta::Pages(up), false, false),
+        (ScrollDelta::Pages(down), false, false),
         (ScrollDelta::Lines(lines), false, true),
         (ScrollDelta::Lines(disabled), false, false),
         (ScrollDelta::Lines(shifted), true, false),
@@ -703,8 +717,8 @@ fn page_scroll_uses_the_logical_window_height() -> anyhow::Result<()> {
     else {
         panic!("unexpected wheel events: {events:?}")
     };
-    assert_eq!(*up, point(px(0.), height));
-    assert_eq!(*down, point(px(0.), height * -0.5));
+    assert_eq!(*up, point(0., 1.));
+    assert_eq!(*down, point(0., -0.5));
     assert_eq!(*lines, point(0., 1.5));
     assert_eq!(*disabled, point(0., 0.));
     assert_eq!(*shifted, point(2.5, 0.));
@@ -752,6 +766,78 @@ fn character_messages_honor_the_repeat_count() -> anyhow::Result<()> {
     )?;
     assert_eq!(text, "aжжж😀😀b");
     Ok(())
+}
+
+#[test]
+fn page_scroll_wheel_setting_scrolls_one_page() -> anyhow::Result<()> {
+    let (up, down) = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let delta = Rc::new(Cell::new(None));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let delta = delta.clone();
+            move |event| {
+                if let PlatformInput::Scroll(event) = event {
+                    delta.set(Some(event.delta));
+                }
+                DispatchEventResult {
+                    propagate: false,
+                    default_prevented: false,
+                }
+            }
+        })));
+        inner
+            .system_settings()
+            .mouse_wheel_settings
+            .wheel_scroll_lines
+            .set(WheelScrollAmount::Page);
+        let notch = |steps: i16| WPARAM((steps as u16 as usize) << 16);
+        // SAFETY: The messages carry no pointers and target this live HWND.
+        unsafe {
+            SendMessageW(hwnd, WM_MOUSEWHEEL, Some(notch(120)), Some(LPARAM(0)));
+        }
+        let up = delta.take();
+        // SAFETY: Same as above.
+        unsafe {
+            SendMessageW(hwnd, WM_MOUSEWHEEL, Some(notch(-120)), Some(LPARAM(0)));
+        }
+        let down = delta.take();
+        (up, down)
+    })?;
+    assert!(
+        matches!(up, Some(ScrollDelta::Pages(delta)) if delta == point(0.0, 1.0)),
+        "expected one page up, got {up:?}"
+    );
+    assert!(
+        matches!(down, Some(ScrollDelta::Pages(delta)) if delta == point(0.0, -1.0)),
+        "expected one page down, got {down:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn wheel_scroll_delta_keeps_lines_and_uses_pages_for_pagescroll() {
+    use crate::window::events::wheel_scroll_delta;
+
+    assert!(matches!(
+        wheel_scroll_delta(true, 1.0, WheelScrollAmount::Page),
+        ScrollDelta::Pages(delta) if delta == point(1.0, 0.0)
+    ));
+    assert!(matches!(
+        wheel_scroll_delta(true, -1.0, WheelScrollAmount::Page),
+        ScrollDelta::Pages(delta) if delta == point(-1.0, 0.0)
+    ));
+    assert!(matches!(
+        wheel_scroll_delta(false, 2.0, WheelScrollAmount::Page),
+        ScrollDelta::Pages(delta) if delta == point(0.0, 2.0)
+    ));
+    assert!(matches!(
+        wheel_scroll_delta(true, 2.0, WheelScrollAmount::Units(3)),
+        ScrollDelta::Lines(delta) if delta == point(6.0, 0.0)
+    ));
+    assert!(matches!(
+        wheel_scroll_delta(false, 2.0, WheelScrollAmount::Units(3)),
+        ScrollDelta::Lines(delta) if delta == point(0.0, 6.0)
+    ));
 }
 
 #[test]

@@ -417,8 +417,9 @@ mod tests {
         }
 
         let mut source_cx = cx.clone();
-        let source = source_cx.add_empty_window();
-        let (view, target) = cx.add_window_view(|_, _| Target(None));
+        let source = &mut source_cx.add_empty_window();
+        let (view, mut target) = cx.add_window_view(|_, _| Target(None));
+        let target = &mut target;
         let path = "file.txt";
         let paths = ExternalPaths([PathBuf::from(path)].into_iter().collect());
         let position = point(px(20.), px(20.));

@@ -330,10 +330,7 @@ mod remote {
         }
 
         let probe = Arc::new(Probe::default());
-        let mut cx = crate::HeadlessAppContext::with_asset_source(
-            Arc::new(crate::NoopTextSystem::new()),
-            probe.clone(),
-        );
+        let cx = TestAppContext::builder().with_assets(probe.clone()).build();
         cx.update(|cx| {
             cx.set_image_decoder(probe.clone());
             for path in ["borrowed", "owned"] {
@@ -358,8 +355,8 @@ mod remote {
         assert_eq!(probe.copied_bytes.load(Relaxed), 0);
     }
 
-    #[test]
-    fn headless_decoder_handles_resources_and_declared_formats() {
+    #[crate::test]
+    fn decoder_handles_resources_and_declared_formats(cx: &mut TestAppContext) {
         use crate::{ImageDecoder, ImageFormat, ImageFrame};
 
         struct Decoder([ImageFormat; 1]);
@@ -396,7 +393,6 @@ mod remote {
             }
         }
 
-        let mut cx = crate::HeadlessAppContext::new(Arc::new(crate::NoopTextSystem::new()));
         let resource = Resource::Uri(test_uri());
         let format = ImageFormat::from_mime_type("image/x-custom").unwrap();
         let image = Arc::new(Image::from_bytes(format.clone(), b"custom".to_vec()));
@@ -438,9 +434,9 @@ mod remote {
             }
         }
 
-        cx.set_image_decoder(Arc::new(Reject));
         let source = Resource::Uri(test_uri());
         cx.update(|cx| {
+            cx.set_image_decoder(Arc::new(Reject));
             cx.set_http_client(client_with_response(200, None, || {
                 AsyncBody::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#)
             }));
@@ -469,9 +465,9 @@ mod remote {
             }
         }
 
-        cx.set_file_system(Arc::new(NoReads));
         let source = Resource::Uri(test_uri());
         cx.update(|cx| {
+            cx.set_file_system(Arc::new(NoReads));
             cx.set_http_client(client_with_response(200, None, || {
                 AsyncBody::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image href="local.png" width="10" height="10"/></svg>"#)
             }));
@@ -668,7 +664,7 @@ mod remote {
 #[cfg(test)]
 mod embedded {
     use super::*;
-    use crate::{AssetSource, NoopTextSystem, TestApp};
+    use crate::{AssetSource, TestAppContext};
     use std::borrow::Cow;
 
     struct Assets;
@@ -688,8 +684,9 @@ mod embedded {
 
     #[test]
     fn load_errors_name_the_cause() {
-        let mut app =
-            TestApp::with_text_system_and_assets(Arc::new(NoopTextSystem), Arc::new(Assets));
+        let app = TestAppContext::builder()
+            .with_assets(Arc::new(Assets))
+            .build();
         for (path, expected) in [
             (
                 "missing.png",
@@ -702,6 +699,7 @@ mod embedded {
         ] {
             let resource = Resource::Embedded(path.into());
             app.update(|cx| cx.fetch_asset::<ImageAssetLoader>(&resource));
+            app.run_until_parked();
             let result = app.update(|cx| cx.fetch_asset::<ImageAssetLoader>(&resource));
             let Some(Err(error)) = result else {
                 panic!("expected {path} to fail, got {result:?}");

@@ -208,7 +208,7 @@ mod tests {
         let events = Rc::new(RefCell::new(Vec::new()));
         let stop_at_two = Rc::new(Cell::new(true));
         let mutate_and_reenter = Rc::new(Cell::new(false));
-        let (_, cx) = cx.add_window_view(|window, cx| {
+        let (_, mut cx) = cx.add_window_view(|window, cx| {
             let focus_handle = cx.focus_handle();
             let nested_focus = cx.focus_handle();
             window.focus(&focus_handle, cx);
@@ -220,6 +220,7 @@ mod tests {
                 mutate_and_reenter: mutate_and_reenter.clone(),
             }
         });
+        let cx = &mut cx;
         cx.run_until_parked();
 
         cx.dispatch_action(Probe);
@@ -285,11 +286,12 @@ mod tests {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|_, cx| View {
+        let (view, mut cx) = cx.add_window_view(|_, cx| View {
             search_focus: cx.focus_handle(),
             search_shown: false,
             handled_by: Vec::new(),
         });
+        let cx = &mut cx;
         view.update_in(cx, |view, window, cx| {
             view.search_shown = true;
             cx.notify();

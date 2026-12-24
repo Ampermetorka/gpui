@@ -266,11 +266,12 @@ fn cached_view_follows_client_inset(cx: &mut crate::TestAppContext) {
         renders: 0,
         inset: None,
     });
-    let (root, cx) = cx.add_window_view(|_, _| Root(child.clone()));
+    let (root, mut cx) = cx.add_window_view(|_, _| Root(child.clone()));
+    let cx = &mut cx;
     let mut draw = |inset| {
         cx.update(|window, _| window.set_client_inset(inset));
         root.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         child.read_with(cx, |child, _| (child.renders, child.inset))
     };
 

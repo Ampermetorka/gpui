@@ -462,7 +462,7 @@ mod tests {
     fn test_focus_moved_while_painting_reaches_listeners(cx: &mut TestAppContext) {
         let focus_count = Rc::new(Cell::new(0));
         let focused_once = Rc::new(Cell::new(true));
-        let (view, cx) = cx.add_window_view({
+        let (view, mut cx) = cx.add_window_view({
             let focus_count = focus_count.clone();
             let focused_once = focused_once.clone();
             move |window, cx| {
@@ -477,13 +477,16 @@ mod tests {
                 }
             }
         });
+        let cx = &mut cx;
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
 
         focused_once.set(false);
         view.update(cx, |_, cx| cx.notify());
+        cx.run_frame();
         // Tests have no frame loop: the next update draws whatever is still dirty.
         cx.update(|_, _| {});
+        cx.run_frame();
 
         assert_eq!(focus_count.get(), 1);
     }
@@ -492,7 +495,7 @@ mod tests {
     fn test_focus_handle_dispatch_keeps_the_callers_propagation(cx: &mut TestAppContext) {
         let outer_consumes = Rc::new(Cell::new(0));
         let outer_pass_ons = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view(|window, cx| {
+        let (_, mut cx) = cx.add_window_view(|window, cx| {
             let source = cx.focus_handle();
             window.focus(&source, cx);
             ForwardingView {
@@ -502,6 +505,7 @@ mod tests {
                 outer_pass_ons: outer_pass_ons.clone(),
             }
         });
+        let cx = &mut cx;
         cx.run_until_parked();
 
         cx.dispatch_action(Consume);
@@ -541,7 +545,7 @@ mod tests {
 
         let text = Rc::new(Cell::new("blurred"));
         let drawn = Rc::new(Cell::new(""));
-        let (form, cx) = cx.add_window_view(|window, cx| {
+        let (form, mut cx) = cx.add_window_view(|window, cx| {
             window.activate_window();
             let focus_handle = cx.focus_handle();
             for (is_focused, new_text) in [(true, "focused"), (false, "blurred")] {
@@ -564,16 +568,21 @@ mod tests {
                 }),
             }
         });
+        let cx = &mut cx;
         cx.run_until_parked();
         assert_eq!(drawn.get(), "blurred");
 
         form.update_in(cx, |form, window, cx| window.focus(&form.focus_handle, cx));
+        cx.run_frame();
         // Tests have no frame loop: the next update draws whatever is still dirty.
         cx.update(|_, _| {});
+        cx.run_frame();
         assert_eq!(drawn.get(), "focused");
 
         cx.update(|window, cx| window.blur(cx));
+        cx.run_frame();
         cx.update(|_, _| {});
+        cx.run_frame();
         assert_eq!(drawn.get(), "blurred");
     }
 
@@ -592,7 +601,7 @@ mod tests {
         }
 
         let drawn_rem_size = Rc::new(Cell::new(px(0.)));
-        let (field, cx) = cx.add_window_view(|window, cx| {
+        let (field, mut cx) = cx.add_window_view(|window, cx| {
             window.activate_window();
             let focus_handle = cx.focus_handle();
             // Applies the new size when the user leaves the field.
@@ -605,15 +614,19 @@ mod tests {
                 drawn_rem_size: drawn_rem_size.clone(),
             }
         });
+        let cx = &mut cx;
         cx.run_until_parked();
         field.update_in(cx, |field, window, cx| {
             window.focus(&field.focus_handle, cx)
         });
+        cx.run_frame();
         assert_eq!(drawn_rem_size.get(), px(16.));
 
         cx.update(|window, cx| window.blur(cx));
+        cx.run_frame();
         // Tests have no frame loop: the next update draws whatever is still dirty.
         cx.update(|_, _| {});
+        cx.run_frame();
         assert_eq!(drawn_rem_size.get(), px(20.));
     }
 
@@ -642,10 +655,11 @@ mod tests {
 
         let drawn_focused = Rc::new(Cell::new(false));
         let observed_focused = Rc::new(Cell::new(false));
-        let (form, cx) = cx.add_window_view(|window, _| {
+        let (form, mut cx) = cx.add_window_view(|window, _| {
             window.activate_window();
             Form(None)
         });
+        let cx = &mut cx;
         cx.run_until_parked();
 
         // The field is focused in the first frame that draws it.
@@ -680,18 +694,21 @@ mod tests {
             });
             field
         });
-        cx.run_until_parked();
+        cx.run_frame();
+        cx.run_until_parked_with_frame();
         assert_eq!((drawn_focused.get(), observed_focused.get()), (true, true));
 
         cx.update(|window, cx| window.blur(cx));
-        cx.run_until_parked();
+        cx.run_frame();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             (drawn_focused.get(), observed_focused.get()),
             (false, false)
         );
 
         cx.update(|window, cx| field.read(cx).focus_handle.clone().focus(window, cx));
-        cx.run_until_parked();
+        cx.run_frame();
+        cx.run_until_parked_with_frame();
         assert_eq!((drawn_focused.get(), observed_focused.get()), (true, true));
     }
 }

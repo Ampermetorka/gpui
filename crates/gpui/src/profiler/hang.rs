@@ -678,6 +678,7 @@ impl HangIncident {
 
 #[cfg(test)]
 mod tests {
+    use crate::TestBackgroundExecutorExt as _;
     use std::cell::Cell;
     use std::rc::Rc;
     use std::sync::Arc;
@@ -1852,7 +1853,7 @@ mod tests {
             input: Rc::default(),
             action: Rc::default(),
         };
-        let (view, cx) = cx.add_window_view(|_, cx| HangyView {
+        let (view, ref mut cx) = cx.add_window_view(|_, cx| HangyView {
             controls: controls.clone(),
             focus_handle: cx.focus_handle(),
         });
@@ -1940,7 +1941,7 @@ mod tests {
         let (journal, _journal_guard) =
             install_test_foreground_journal(1024, 16, cx.executor().into());
         let mut collector = journal.collector();
-        let (_view, cx) = cx.add_window_view(|_, cx| SlowParent {
+        let (_view, ref mut cx) = cx.add_window_view(|_, cx| SlowParent {
             clock: clock.clone(),
             child: cx
                 .new(|_| SlowChild {
@@ -2034,7 +2035,7 @@ mod tests {
     /// it directly, unlike `advance_clock`, doesn't run any tasks, so views
     /// and handlers can use it to simulate taking time.
     fn test_clock(cx: &TestAppContext) -> Arc<TestClock> {
-        cx.dispatcher.scheduler().clock()
+        cx.scheduler().clock()
     }
 
     struct Injection {

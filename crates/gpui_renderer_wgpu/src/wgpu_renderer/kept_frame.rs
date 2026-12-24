@@ -205,7 +205,7 @@ pub(super) fn uncovered(quads: &[Quad], scissor: Scissor) -> SmallVec<[Scissor; 
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
-    use super::super::{HeadlessRenderTarget, WgpuHeadlessRenderer};
+    use super::super::{OffscreenRenderTarget, WgpuHeadlessRenderer};
     use super::*;
     use anyhow::Context as _;
     use gpui::{
@@ -251,7 +251,7 @@ mod tests {
                 texture_binding_view_dimension: None,
             });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        renderer.render_target = Some(HeadlessRenderTarget { texture, view });
+        renderer.render_target = Some(OffscreenRenderTarget { texture, view });
     }
 
     fn insert_image(

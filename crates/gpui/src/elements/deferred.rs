@@ -169,10 +169,11 @@ mod tests {
             cx.set_http_client(FakeHttpClient::create(|_| std::future::pending()));
         });
         let cache = cx.update(RetainAllImageCache::new);
-        let (_, cx) = cx.add_window_view({
+        let (_, mut cx) = cx.add_window_view({
             let cache = cache.clone();
             move |_, _| DeferredImage(cache)
         });
+        let cx = &mut cx;
         cx.run_until_parked();
 
         cache.read_with(cx, |cache, _| assert_eq!(cache.len(), 1));
@@ -200,14 +201,14 @@ mod tests {
                     deferred_panel,
                     renders: root_renders.clone(),
                 });
-                cx.run_until_parked();
+                cx.run_frame();
                 assert_eq!(output.get(), 1);
                 let initial_renders = renders.get();
                 for _ in 0..2 {
                     window
                         .update(cx, |_, _, cx| cx.notify())
                         .expect("notify root");
-                    cx.run_until_parked();
+                    cx.run_frame();
                     assert_eq!(
                         renders.get(),
                         initial_renders,
@@ -220,7 +221,7 @@ mod tests {
                     leaf.value = 2;
                     cx.notify();
                 });
-                cx.run_until_parked();
+                cx.run_frame();
                 let context =
                     format!("deferred child {deferred_child}, deferred panel {deferred_panel}");
                 assert!(
@@ -232,7 +233,7 @@ mod tests {
                 window
                     .update(cx, |_, window, _| window.refresh())
                     .expect("refresh canvas");
-                cx.run_until_parked();
+                cx.run_frame();
                 assert_eq!(output.get(), 2, "{context}");
             }
         }
@@ -294,7 +295,7 @@ mod tests {
             let panel = cx.new(|_| PanelView);
             RootView { panel }
         });
-        cx.run_until_parked();
+        cx.run_frame();
 
         let menu_bounds = window
             .update(cx, |_, window, _| {
@@ -312,12 +313,12 @@ mod tests {
         // including both deferred draw records - is reused from the previous
         // frame.
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
 
         // Reuse the subtree a second time, exercising ranges that were
         // themselves recorded during a reused frame.
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
 
         // Re-render the panel itself again to prove the popovers still draw.
         window
@@ -325,7 +326,7 @@ mod tests {
                 root.panel.update(cx, |_, cx| cx.notify());
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
 
         window
             .update(cx, |_, window, _| {
@@ -369,11 +370,11 @@ mod tests {
     #[gpui::test]
     fn test_deferred_content_mask_clips_hitboxes(cx: &mut TestAppContext) {
         let clicks = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view({
+        let (_, mut cx) = cx.add_window_view({
             let clicks = clicks.clone();
             |_, _| MaskedOverlayView(clicks)
         });
-        cx.run_until_parked();
+        cx.run_frame();
 
         cx.simulate_click(point(px(50.), px(50.)), Modifiers::none());
         assert_eq!(clicks.get(), 0, "the visible overlay should block clicks");
@@ -414,7 +415,8 @@ mod tests {
             }
         }
 
-        let (_, cx) = cx.add_window_view(|_, _| View);
+        let (_, mut cx) = cx.add_window_view(|_, _| View);
+        let cx = &mut cx;
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             assert_eq!(
@@ -499,13 +501,14 @@ mod tests {
         }
 
         let renders = Rc::new(Cell::new(0));
-        let (root, cx) = cx.add_window_view(|_, cx| Root {
+        let (root, mut cx) = cx.add_window_view(|_, cx| Root {
             panel: cx.new(|_| Panel {
                 renders: renders.clone(),
                 opacity: 1.0,
             }),
             occludes: false,
         });
+        let cx = &mut cx;
         let target = point(px(120.), px(20.));
         let colors = |cx: &mut crate::VisualTestContext| {
             cx.update(|window, cx| {
@@ -559,7 +562,7 @@ mod tests {
             colors(cx);
             assert_eq!(renders.get(), before);
 
-            let callbacks = cx.update(|window, cx| window.simulate_next_frame(cx));
+            let callbacks = cx.update(|window, cx| window.run_next_frame_callbacks(cx));
             assert_eq!(colors(cx), expected);
             assert_eq!(callbacks, 1);
             assert_eq!(renders.get(), before + 1);
@@ -567,7 +570,10 @@ mod tests {
             root.update(cx, |_, cx| cx.notify());
             assert_eq!(colors(cx), expected);
             assert_eq!(renders.get(), before + 1);
-            assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+            assert_eq!(
+                cx.update(|window, cx| window.run_next_frame_callbacks(cx)),
+                0
+            );
         }
         assert_eq!(panel_notifications.get(), 0);
 
@@ -648,10 +654,11 @@ mod tests {
         }
 
         let renders = Rc::new(Cell::new(0));
-        let (root, cx) = cx.add_window_view(|_, cx| Root {
+        let (root, mut cx) = cx.add_window_view(|_, cx| Root {
             panel: cx.new(|_| Panel(renders.clone())),
             changed: false,
         });
+        let cx = &mut cx;
         let target = point(px(120.), px(20.));
         let colors = |cx: &mut crate::VisualTestContext| {
             cx.update(|window, cx| {
@@ -746,7 +753,7 @@ mod tests {
         }
 
         let clicks = Rc::new(Cell::new(0));
-        let (panel, cx) = cx.add_window_view({
+        let (panel, mut cx) = cx.add_window_view({
             let clicks = clicks.clone();
             |_, cx| Panel {
                 visible: false,
@@ -754,6 +761,7 @@ mod tests {
                 clicks,
             }
         });
+        let cx = &mut cx;
         let popups = [10., 30., 50., 70.].map(|y| point(px(10.), px(y)));
         // A hidden toolbar that the pointer can show keeps the menu it opened.
         let hover_popup = point(px(10.), px(90.));
@@ -763,7 +771,7 @@ mod tests {
                 panel.visible = visible;
                 cx.notify();
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             for popup in popups {
                 let expected = if visible {
                     vec![crate::red()]
@@ -846,7 +854,7 @@ mod tests {
         let mut expected = Vec::new();
         for container in [Container::Canvas, Container::ImageCache, Container::List] {
             let clicks = Rc::new(Cell::new(0));
-            let (panel, cx) = cx.add_window_view({
+            let (panel, mut cx) = cx.add_window_view({
                 let clicks = clicks.clone();
                 move |_, _| Panel {
                     container,
@@ -855,12 +863,13 @@ mod tests {
                     clicks,
                 }
             });
+            let cx = &mut cx;
             for visible in [true, false, true] {
                 panel.update(cx, |panel, cx| {
                     panel.visible = visible;
                     cx.notify();
                 });
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
                 let painted =
                     cx.update(|window, _| !painted_colors_at(window, position).is_empty());
                 clicks.set(0);
@@ -927,7 +936,7 @@ mod tests {
         ) in cases
         {
             let clicks = Rc::new(Cell::new(0));
-            let (_, cx) = cx.add_window_view({
+            let (_, mut cx) = cx.add_window_view({
                 let clicks = clicks.clone();
                 move |_, _| View {
                     clicks,
@@ -1006,7 +1015,7 @@ mod tests {
 
         let clicks = Rc::new(Cell::new(0));
         let renders = Rc::new(Cell::new(0));
-        let (root, cx) = cx.add_window_view({
+        let (root, ref mut cx) = cx.add_window_view({
             let clicks = clicks.clone();
             let renders = renders.clone();
             move |_, cx| {
@@ -1075,7 +1084,7 @@ mod tests {
 
         let clicks = Rc::new(Cell::new(0));
         let scrolls = Rc::new(Cell::new(0));
-        let (view, cx) = cx.add_window_view({
+        let (view, ref mut cx) = cx.add_window_view({
             let clicks = clicks.clone();
             let scrolls = scrolls.clone();
             move |_, _| View {
@@ -1085,7 +1094,7 @@ mod tests {
             }
         });
         let target = point(px(40.), px(40.));
-        cx.run_until_parked();
+        cx.run_frame();
 
         cx.simulate_click(target, Modifiers::none());
         assert_eq!(clicks.get(), 0);
@@ -1101,7 +1110,7 @@ mod tests {
             view.block_scroll = true;
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_frame();
         cx.simulate_event(scroll_event);
         assert_eq!(scrolls.get(), 1);
     }
@@ -1129,7 +1138,8 @@ mod tests {
             }
         }
 
-        let (_, cx) = cx.add_window_view(|_, _| View);
+        let (_, mut cx) = cx.add_window_view(|_, _| View);
+        let cx = &mut cx;
         let square = point(px(10.), px(10.));
         let row = point(px(50.), px(50.));
         let colors = |window: &mut Window, _: &mut crate::App| painted_colors_at(window, square);
@@ -1138,16 +1148,19 @@ mod tests {
         assert_eq!(cx.update(colors), [crate::blue()]);
 
         cx.simulate_mouse_down(row, MouseButton::Left, Modifiers::none());
+        cx.run_frame();
         assert_eq!(cx.update(colors), [crate::green()]);
         cx.simulate_mouse_up(row, MouseButton::Left, Modifiers::none());
 
         cx.simulate_mouse_move(point(px(200.), px(200.)), None, Modifiers::none());
+        cx.run_frame();
         assert_eq!(cx.update(colors), [crate::red()]);
 
         cx.simulate_event(FileDropEvent::Entered {
             position: row,
             paths: ExternalPaths(Default::default()),
         });
+        cx.run_frame();
         assert_eq!(cx.update(colors), [crate::black()]);
     }
 
@@ -1190,14 +1203,16 @@ mod tests {
 
         for shadow in [true, false] {
             let renders = Rc::new(Cell::new(0));
-            let (root, cx) = cx.add_window_view(|_, cx| Root {
+            let (root, mut cx) = cx.add_window_view(|_, cx| Root {
                 panel: cx.new(|_| Panel {
                     renders: renders.clone(),
                     shadow,
                 }),
                 grouped: true,
             });
+            let cx = &mut cx;
             cx.simulate_mouse_move(point(px(50.), px(50.)), None, Modifiers::none());
+            cx.run_frame();
             for grouped in [true, false, false, true, true] {
                 let before = renders.get();
                 let changed = root.update(cx, |root, cx| {
@@ -1211,6 +1226,7 @@ mod tests {
                     window.draw(cx).clear(cx);
                     painted_colors_at(window, point(px(10.), px(10.)))
                 });
+                cx.run_frame();
                 let expected = if grouped && !shadow {
                     crate::blue()
                 } else {
@@ -1248,10 +1264,11 @@ mod tests {
         }
 
         let renders = Rc::new(Cell::new(0));
-        let (row_view, cx) = cx.add_window_view({
+        let (row_view, mut cx) = cx.add_window_view({
             let renders = renders.clone();
             |_, cx| Row(cx.new(|_| Panel(renders)))
         });
+        let cx = &mut cx;
         let square = point(px(10.), px(10.));
         let row = point(px(50.), px(50.));
         let outside = point(px(200.), px(200.));
@@ -1270,11 +1287,13 @@ mod tests {
         );
 
         cx.simulate_mouse_move(row, None, Modifiers::none());
+        cx.run_frame();
         assert_eq!(cx.update(colors), [crate::blue()]);
 
         row_view.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
         cx.simulate_mouse_move(outside, None, Modifiers::none());
+        cx.run_frame();
         assert_eq!(cx.update(colors), [crate::red()]);
     }
 
@@ -1293,10 +1312,11 @@ mod tests {
         }
 
         let painted_color = Rc::new(Cell::new(None));
-        let (_, cx) = cx.add_window_view({
+        let (_, mut cx) = cx.add_window_view({
             let painted_color = painted_color.clone();
             |_, _| View(painted_color)
         });
+        let cx = &mut cx;
         cx.run_until_parked();
 
         assert_eq!(painted_color.get(), Some(crate::red()));

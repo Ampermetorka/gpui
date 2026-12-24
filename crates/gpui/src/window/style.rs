@@ -164,7 +164,7 @@ mod tests {
 
     #[gpui::test]
     fn inset_shadow_lies_inside_the_border(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
             let ring = BoxShadow::new(px(0.), px(0.), red())
                 .spread_radius(px(2.))
@@ -189,7 +189,7 @@ mod tests {
 
     #[gpui::test]
     fn hidden_element_paints_no_shadow(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         for (hidden, shadows) in [(false, 1), (true, 0)] {
             cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
                 let ring = BoxShadow::new(px(0.), px(0.), red()).spread_radius(px(2.));
@@ -207,7 +207,7 @@ mod tests {
 
     #[gpui::test]
     fn nested_debug_below_keeps_outlining_later_siblings(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
 
         let [single, nested] = [false, true].map(|nested| {
             cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {

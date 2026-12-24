@@ -36,15 +36,15 @@ use url::Url;
 use xkbcommon::xkb::{self, Keycode, Keysym, State};
 
 use crate::linux::{
-    Backend, DisplayConnection, HeadlessConnection, LinuxDispatcher, PriorityQueueCalloopReceiver,
-    select_backend,
+    Backend, DisplayConnection, LinuxDispatcher, PriorityQueueCalloopReceiver, select_backend,
     system_notifications::{AppIdentity, SystemNotificationState},
 };
 use gpui::{
-    ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, CursorStyle,
-    ForegroundExecutor, GraphicalEnvironment, PathPromptOptions, Platform, PlatformDisplay,
-    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, RunnableVariant,
-    Task, WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
+    ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind,
+    CursorStyle, ForegroundExecutor, GraphicalEnvironment, HeadlessWindows, PathPromptOptions,
+    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow,
+    PowerMode, Result, RunnableVariant, Task, WindowAppearance, WindowButtonLayout, WindowParams,
+    WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{BackgroundExecutor, MouseButton, Pixels, Point, WindowId, px};
@@ -346,6 +346,12 @@ pub(crate) fn change_environment(name: &str, value: Option<&str>) {
     }
 }
 
+fn headless_connection(common: &RefCell<LinuxCommon>) -> DisplayConnection {
+    DisplayConnection::Headless(HeadlessWindows::new(
+        common.borrow().foreground_executor.clone(),
+    ))
+}
+
 impl LinuxPlatform {
     /// Creates the platform, headless until `run` connects it in its initial mode.
     pub(crate) fn new(allowed_modes: WindowingModes) -> Self {
@@ -362,15 +368,15 @@ impl LinuxPlatform {
         let event_loop = EventLoop::try_new().expect("failed to create Linux event loop");
         let (common, main_receiver, power_receiver) = LinuxCommon::new(event_loop.get_signal());
         let common = Rc::new(RefCell::new(common));
+        let connection = headless_connection(&common);
         let loop_handle = event_loop.handle();
         LinuxCommon::register_sources(&common, &loop_handle, main_receiver, power_receiver)
             .expect("failed to register Linux event sources");
-        let headless = HeadlessConnection::new(common.borrow().foreground_executor.clone());
         Self {
             common,
             event_loop: RefCell::new(Some(event_loop)),
             loop_handle,
-            connection: RefCell::new(DisplayConnection::Headless(headless)),
+            connection: RefCell::new(connection),
             clipboard_image_preferences: RefCell::default(),
             allowed_modes,
             initial_windowing: RefCell::new(None),
@@ -378,6 +384,19 @@ impl LinuxPlatform {
             pending_mode: RefCell::new(None),
             transition_waiter: RefCell::new(None),
         }
+    }
+
+    /// Creates a platform that is already connected to the display server the process
+    /// environment names, for opening windows without calling `run`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the environment names no supported display server or it can't be reached.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn connected_for_visual_test() -> Self {
+        let platform = Self::new(WindowingModes::WAYLAND | WindowingModes::X11);
+        platform.connect_initially();
+        platform
     }
 
     /// Connects in the initial mode, before the app finishes launching.
@@ -535,8 +554,7 @@ impl LinuxPlatform {
         } else {
             match mode {
                 WindowingRequest::Headless => {
-                    let headless = HeadlessConnection::new(self.foreground_executor());
-                    self.replace_connection(DisplayConnection::Headless(headless));
+                    self.replace_connection(headless_connection(&self.common));
                     Ok(())
                 }
                 WindowingRequest::Windowed(environment) => {
@@ -607,11 +625,10 @@ impl LinuxPlatform {
 
 impl Drop for LinuxPlatform {
     fn drop(&mut self) {
-        let headless = HeadlessConnection::new(self.foreground_executor());
         // Drop the connection before waiting for clipboard handovers without running callbacks.
         let previous = std::mem::replace(
             &mut *self.connection.borrow_mut(),
-            DisplayConnection::Headless(headless),
+            headless_connection(&self.common),
         );
         drop(previous);
         #[cfg(feature = "x11")]
@@ -835,7 +852,14 @@ impl Platform for LinuxPlatform {
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
         let window_bounds = options.window_bounds;
-        let window = self.connection.borrow().open_window(handle, options)?;
+        let appearance = self.window_appearance();
+        let connection = self.connection.borrow();
+        let window = connection.open_window(handle, options, appearance)?;
+        if connection.is_headless() {
+            // Headless windows open in the requested state.
+            return Ok(window);
+        }
+        drop(connection);
         match window_bounds {
             gpui::WindowBounds::Maximized(_) => window.zoom(),
             gpui::WindowBounds::Fullscreen(_) => window.toggle_fullscreen(),
@@ -1160,12 +1184,8 @@ impl Platform for LinuxPlatform {
         Task::ready(Err(anyhow!("register_url_scheme unimplemented")))
     }
 
-    fn write_to_primary(&self, item: ClipboardItem) {
-        self.connection.borrow().write_to_primary(item)
-    }
-
-    fn write_to_clipboard(&self, item: ClipboardItem) {
-        self.connection.borrow().write_to_clipboard(item)
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        self.connection.borrow().write_clipboard(kind, item)
     }
 
     fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
@@ -1176,16 +1196,10 @@ impl Platform for LinuxPlatform {
         }
     }
 
-    fn read_from_primary(&self) -> Option<ClipboardItem> {
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
         self.connection
             .borrow()
-            .read_from_primary(&self.clipboard_image_preferences.borrow())
-    }
-
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.connection
-            .borrow()
-            .read_from_clipboard(&self.clipboard_image_preferences.borrow())
+            .read_clipboard(kind, &self.clipboard_image_preferences.borrow())
     }
 
     fn add_recent_document(&self, _path: &Path) {}
@@ -2910,7 +2924,7 @@ mod tests {
         use super::super::await_idle_sleep_prevention;
         use anyhow::{Result, anyhow};
         use futures::channel::oneshot;
-        use gpui::{ActivityGuard, TestAppContext};
+        use gpui::{ActivityGuard, TestAppContext, TestBackgroundExecutorExt as _};
         use std::{
             sync::{
                 Arc,
@@ -2924,7 +2938,7 @@ mod tests {
             let released = Arc::new(AtomicUsize::new(0));
             let (guard_tx, guard_rx) = oneshot::channel();
             assert!(guard_tx.send(Ok(release_guard(released.clone()))).is_ok());
-            let guard = await_idle_sleep_prevention(guard_rx, &cx.background_executor)
+            let guard = await_idle_sleep_prevention(guard_rx, cx.background_executor())
                 .await
                 .expect("acquisition should succeed");
 
@@ -2938,7 +2952,7 @@ mod tests {
             let (guard_tx, guard_rx) = oneshot::channel::<Result<ActivityGuard>>();
             assert!(guard_tx.send(Err(anyhow!("inhibition rejected"))).is_ok());
             assert_eq!(
-                await_idle_sleep_prevention(guard_rx, &cx.background_executor)
+                await_idle_sleep_prevention(guard_rx, cx.background_executor())
                     .await
                     .err()
                     .expect("acquisition should fail")
@@ -2952,7 +2966,7 @@ mod tests {
             let (guard_tx, guard_rx) = oneshot::channel::<Result<ActivityGuard>>();
             drop(guard_tx);
             assert_eq!(
-                await_idle_sleep_prevention(guard_rx, &cx.background_executor)
+                await_idle_sleep_prevention(guard_rx, cx.background_executor())
                     .await
                     .err()
                     .expect("acquisition should fail")
@@ -2965,15 +2979,17 @@ mod tests {
         async fn late_guard_after_timeout_is_released(cx: &mut TestAppContext) {
             let released = Arc::new(AtomicUsize::new(0));
             let (guard_tx, guard_rx) = oneshot::channel();
-            let task = cx.background_executor.spawn({
-                let executor = cx.background_executor.clone();
+            let task = cx.background_executor().spawn({
+                let executor = cx.executor();
                 async move { await_idle_sleep_prevention(guard_rx, &executor).await }
             });
             cx.run_until_parked();
-            cx.executor().advance_clock(Duration::from_secs(9));
+            cx.background_executor()
+                .advance_clock(Duration::from_secs(9));
             cx.run_until_parked();
             assert!(!guard_tx.is_canceled());
-            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.background_executor()
+                .advance_clock(Duration::from_secs(1));
             assert_eq!(
                 task.await
                     .err()

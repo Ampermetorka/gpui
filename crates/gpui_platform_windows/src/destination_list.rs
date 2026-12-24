@@ -130,10 +130,20 @@ pub(crate) fn update_jump_list(
             Err(error) => return Err(error.into()),
         };
     let (list, removed) = create_destination_list()?;
-    add_recent_folders(&list, recent_workspaces, removed.as_ref())?;
-    add_dock_menu(&list, dock_menus)?;
-    unsafe { list.CommitList() }?;
+    fill_destination_list(&list, recent_workspaces, dock_menus, &removed)?;
     Ok(removed)
+}
+
+fn fill_destination_list(
+    list: &ICustomDestinationList,
+    recent_workspaces: &[SmallVec<[PathBuf; 2]>],
+    dock_menus: &[SharedString],
+    removed: &Vec<SmallVec<[PathBuf; 2]>>,
+) -> anyhow::Result<()> {
+    add_recent_folders(list, recent_workspaces, removed)?;
+    add_dock_menu(list, dock_menus)?;
+    unsafe { list.CommitList() }?;
+    Ok(())
 }
 
 // Copied from:
@@ -512,5 +522,106 @@ mod tests {
         let arguments =
             recent_folder_arguments(&[PathBuf::from(r"D:\"), PathBuf::from(r"C:\App Data")]);
         assert_eq!(arguments, HSTRING::from(r#""D:\\" "C:\App Data""#));
+    }
+}
+
+#[cfg(test)]
+mod category_tests {
+    use std::{cell::RefCell, ffi::c_void, rc::Rc};
+
+    use smallvec::smallvec;
+    use windows::{
+        Win32::{
+            Foundation::{E_FAIL, E_NOTIMPL},
+            System::Com::COINIT_MULTITHREADED,
+            UI::Shell::{ICustomDestinationList_Impl, KNOWNDESTCATEGORY},
+        },
+        core::{HRESULT, PCWSTR, Ref, Result, implement},
+    };
+
+    use super::*;
+    use crate::util::ComApartment;
+
+    /// A destination list that refuses custom categories and records what it accepts.
+    #[implement(ICustomDestinationList)]
+    struct RefusingList {
+        error: HRESULT,
+        accepted: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl ICustomDestinationList_Impl for RefusingList_Impl {
+        fn AppendCategory(&self, _: &PCWSTR, _: Ref<IObjectArray>) -> Result<()> {
+            Err(self.error.into())
+        }
+
+        fn AddUserTasks(&self, tasks: Ref<IObjectArray>) -> Result<()> {
+            // SAFETY: The caller passes a live array.
+            let count = unsafe { tasks.ok()?.GetCount()? };
+            self.accepted.borrow_mut().push(format!("{count} tasks"));
+            Ok(())
+        }
+
+        fn CommitList(&self) -> Result<()> {
+            self.accepted.borrow_mut().push("commit".into());
+            Ok(())
+        }
+
+        fn SetAppID(&self, _: &PCWSTR) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn BeginList(&self, _: *mut u32, _: *const GUID, _: *mut *mut c_void) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn AppendKnownCategory(&self, _: KNOWNDESTCATEGORY) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn GetRemovedDestinations(&self, _: *const GUID, _: *mut *mut c_void) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn DeleteList(&self, _: &PCWSTR) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+
+        fn AbortList(&self) -> Result<()> {
+            Err(E_NOTIMPL.into())
+        }
+    }
+
+    fn fill_refusing_list(error: HRESULT) -> (anyhow::Result<()>, Vec<String>) {
+        let accepted = Rc::new(RefCell::new(Vec::new()));
+        let list = RefusingList {
+            error,
+            accepted: accepted.clone(),
+        }
+        .into();
+        let result = fill_destination_list(
+            &list,
+            &[smallvec![PathBuf::from(r"C:\code\project")]],
+            &["New Window".into()],
+            &Vec::new(),
+        );
+        (result, accepted.take())
+    }
+
+    #[test]
+    fn dock_menu_is_kept_when_recent_items_are_turned_off() -> anyhow::Result<()> {
+        let _apartment = ComApartment::new(COINIT_MULTITHREADED)?;
+        let (result, accepted) = fill_refusing_list(E_ACCESSDENIED);
+        result?;
+        assert_eq!(accepted, ["1 tasks", "commit"]);
+        Ok(())
+    }
+
+    #[test]
+    fn other_category_errors_are_reported() -> anyhow::Result<()> {
+        let _apartment = ComApartment::new(COINIT_MULTITHREADED)?;
+        let (result, accepted) = fill_refusing_list(E_FAIL);
+        assert!(result.is_err());
+        assert!(accepted.is_empty(), "{accepted:?}");
+        Ok(())
     }
 }

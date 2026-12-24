@@ -17,9 +17,10 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    AnyWindowHandle, AppLifecyclePhase, ClipboardItem, CursorStyle, ForegroundExecutor,
-    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
-    PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance, WindowParams,
+    AnyWindowHandle, AppLifecyclePhase, ClipboardItem, ClipboardKind, CursorStyle,
+    ForegroundExecutor, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformTextSystem, PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance,
+    WindowParams,
 };
 use gpui_platform_apple::{
     AppleActivity, AppleDispatcher, keychain, main_thread_marker,
@@ -389,11 +390,13 @@ impl Platform for IosPlatform {
         true // iOS always auto-hides scrollbars
     }
 
-    fn write_to_clipboard(&self, item: ClipboardItem) {
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        let ClipboardKind::Standard = kind;
         pasteboard::write(&UIPasteboard::generalPasteboard(), &item);
     }
 
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
+        let ClipboardKind::Standard = kind;
         pasteboard::read(&UIPasteboard::generalPasteboard())
     }
 
@@ -540,8 +543,8 @@ mod tests {
             ClipboardItem::new_image(&Image::from_bytes(ImageFormat::WEBP, vec![4, 5, 6])),
             ClipboardItem::new_string("after the image".into()),
         ] {
-            platform.write_to_clipboard(item.clone());
-            assert_eq!(platform.read_from_clipboard(), Some(item));
+            platform.write_clipboard(ClipboardKind::Standard, item.clone());
+            assert_eq!(platform.read_clipboard(ClipboardKind::Standard), Some(item));
         }
     }
 }

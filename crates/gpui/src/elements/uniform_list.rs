@@ -959,7 +959,7 @@ mod test {
 
     #[gpui::test]
     fn uniform_rows_stay_adjacent_at_fractional_scale(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         cx.update(|window, _| window.set_scale_factor(1.5));
         let handle = UniformListScrollHandle::new();
         // One logical pixel of scrolling is one and a half device pixels.
@@ -990,7 +990,7 @@ mod test {
 
     #[gpui::test]
     fn uniform_row_bounds_include_padding_and_origin(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         let handle = UniformListScrollHandle::new();
         let base = handle.0.borrow().base_handle.clone();
         base.set_offset(point(px(0.), px(-46.)));
@@ -1017,7 +1017,7 @@ mod test {
 
     #[gpui::test]
     fn rows_are_rendered_behind_both_paddings(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = UniformListScrollHandle::new();
         let base = handle.0.borrow().base_handle.clone();
         // The 20px paddings leave room for three rows, and show one more on each side.
@@ -1044,7 +1044,7 @@ mod test {
     fn list_style_changes_after_layout_reach_prepaint(cx: &mut TestAppContext) {
         use crate::Element;
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         for via_interactivity in [false, true] {
             cx.draw(
                 point(px(0.), px(0.)),
@@ -1106,7 +1106,7 @@ mod test {
             }
         }
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let focus = cx.update(|window, cx| {
             let focus = cx.focus_handle();
             window.focus(&focus, cx);
@@ -1148,7 +1148,7 @@ mod test {
             }
         }
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let requests = Rc::new(RefCell::new(Vec::new()));
         cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
             cx.new(|_| AutoList(requests.clone())).into_any_element()
@@ -1196,7 +1196,7 @@ mod test {
             }
         }
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = UniformListScrollHandle::new();
         let base = handle.0.borrow().base_handle.clone();
         let ends = Rc::new(RefCell::new(Vec::new()));
@@ -1251,7 +1251,7 @@ mod test {
             }
         }
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = UniformListScrollHandle::new();
         let rows = Rc::new(RefCell::new(Vec::new()));
         cx.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, cx| {
@@ -1272,7 +1272,7 @@ mod test {
 
     #[gpui::test]
     fn base_handle_scrolls_to_unrendered_rows(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         for flipped in [false, true] {
             let handle = UniformListScrollHandle::new();
             let base = handle.0.borrow().base_handle.clone();
@@ -1293,7 +1293,7 @@ mod test {
 
     #[gpui::test]
     fn bottom_offset_reserves_rows_below_the_target(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = UniformListScrollHandle::new();
         let draw =
             |cx: &mut VisualTestContext| draw_list(cx, &handle, 100, px(100.), px(20.), false);
@@ -1334,7 +1334,7 @@ mod test {
     fn scrolling_matches_viewport(cx: &mut TestAppContext) {
         use ScrollStrategy::{Bottom, Center, Nearest, Top};
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         for flipped in [false, true] {
             for row in [px(20.), px(12.5)] {
                 let handle = UniformListScrollHandle::new();
@@ -1383,7 +1383,7 @@ mod test {
 
     #[gpui::test]
     fn scroll_to_bottom_in_flipped_list(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = UniformListScrollHandle::new();
         let draw =
             |cx: &mut VisualTestContext| draw_list(cx, &handle, 100, px(100.), px(20.), true);
@@ -1482,7 +1482,7 @@ mod test {
         use crate::{ScrollDelta, ScrollEvent};
 
         let rows = Rc::new(RefCell::new(Vec::new()));
-        let (view, cx) = cx.add_window_view(|_, _| FlipTestList {
+        let (view, mut cx) = cx.add_window_view(|_, _| FlipTestList {
             hidden: false,
             handle: None,
             flip: true,
@@ -1490,6 +1490,7 @@ mod test {
             height: px(30.),
             rows: rows.clone(),
         });
+        let cx = &mut cx;
         assert_eq!(*rows.borrow(), [(2, px(0.)), (1, px(10.)), (0, px(20.))]);
 
         cx.simulate_event(ScrollEvent {
@@ -1497,6 +1498,7 @@ mod test {
             delta: ScrollDelta::Pixels(point(px(0.), px(20.))),
             ..Default::default()
         });
+        cx.run_frame();
         let scrolled = [(4, px(0.)), (3, px(10.)), (2, px(20.))];
         assert_eq!(*rows.borrow(), scrolled);
 
@@ -1510,6 +1512,7 @@ mod test {
                 view.flip = flip;
                 cx.notify();
             });
+            cx.run_frame();
             cx.run_until_parked();
             assert_eq!(*rows.borrow(), expected);
         }
@@ -1519,7 +1522,7 @@ mod test {
                 view.hidden = hidden;
                 cx.notify();
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             if hidden {
                 assert!(rows.borrow().is_empty());
             } else {
@@ -1531,7 +1534,7 @@ mod test {
     #[gpui::test]
     fn hidden_empty_list_clears_tracked_children(cx: &mut TestAppContext) {
         let handle = UniformListScrollHandle::new();
-        let (view, cx) = cx.add_window_view(|_, _| FlipTestList {
+        let (view, mut cx) = cx.add_window_view(|_, _| FlipTestList {
             hidden: false,
             handle: Some(handle.clone()),
             flip: false,
@@ -1539,6 +1542,7 @@ mod test {
             height: px(30.),
             rows: Rc::default(),
         });
+        let cx = &mut cx;
         assert_eq!(handle.0.borrow().base_handle.children_count(), 100);
         assert!(handle.0.borrow().base_handle.bounds_for_item(0).is_some());
 
@@ -1547,7 +1551,7 @@ mod test {
             view.count = 0;
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let state = handle.0.borrow();
         assert_eq!(state.base_handle.children_count(), 0);
         assert!(state.base_handle.bounds_for_item(0).is_none());
@@ -1558,7 +1562,7 @@ mod test {
         for handle in [None, Some(UniformListScrollHandle::new())] {
             let tracked = handle.is_some();
             let rows = Rc::new(RefCell::new(Vec::new()));
-            let (view, cx) = cx.add_window_view(|_, _| FlipTestList {
+            let (view, mut cx) = cx.add_window_view(|_, _| FlipTestList {
                 hidden: false,
                 handle,
                 flip: true,
@@ -1566,6 +1570,7 @@ mod test {
                 height: px(30.),
                 rows: rows.clone(),
             });
+            let cx = &mut cx;
             assert!(rows.borrow().is_empty());
 
             for (flip, count, height, expected_indices) in [
@@ -1580,7 +1585,7 @@ mod test {
                     view.height = px(height);
                     cx.notify();
                 });
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
                 let expected_rows = expected_indices
                     .iter()
                     .enumerate()
@@ -1597,7 +1602,7 @@ mod test {
 
     #[gpui::test]
     fn scroll_position_clamps_when_list_or_viewport_changes(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = UniformListScrollHandle::new();
         handle.scroll_to_bottom();
         for (count, height, first, end) in [
@@ -1628,7 +1633,7 @@ mod test {
             }
         }
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         for scale_factor in [1.25, 1.5, 1.75] {
             cx.update(|window, _| window.set_scale_factor(scale_factor));
             for count in 1..40 {
@@ -1644,7 +1649,7 @@ mod test {
 
     #[gpui::test]
     fn dragging_the_scrollbar_to_the_end_is_scrolled_to_end(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         cx.update(|window, _| window.set_scale_factor(1.5));
         for count in 100..140 {
             let handle = UniformListScrollHandle::new();
@@ -1674,7 +1679,7 @@ mod test {
 
     #[gpui::test]
     fn nearest_scroll_stays_inside_a_row_taller_than_the_viewport(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = UniformListScrollHandle::new();
         let draw = |cx: &mut VisualTestContext| draw_list(cx, &handle, 5, px(60.), px(100.), false);
 
@@ -1690,7 +1695,7 @@ mod test {
     fn nearest_scroll_keeps_the_target_visible_when_the_offset_no_longer_fits(
         cx: &mut TestAppContext,
     ) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = UniformListScrollHandle::new();
         let draw = |cx: &mut VisualTestContext, height| {
             handle.scroll_to_item_with_offset(6, ScrollStrategy::Nearest, 3);
@@ -1774,7 +1779,7 @@ mod test {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|window, cx| {
+        let (view, ref mut cx) = cx.add_window_view(|window, cx| {
             let focus_handle = cx.focus_handle();
             window.focus(&focus_handle, cx);
             TestView {
@@ -1791,6 +1796,7 @@ mod test {
         // First 9 times selecting next item does not scroll
         for ix in 1..10 {
             cx.dispatch_action(SelectNext);
+            cx.run_frame();
             view.read_with(cx, |view, _| {
                 assert_eq!(view.index, ix);
                 assert_eq!(view.visible_range, 0..10);
@@ -1800,6 +1806,7 @@ mod test {
         // Now each time the list scrolls down by 1
         for ix in 10..47 {
             cx.dispatch_action(SelectNext);
+            cx.run_frame();
             view.read_with(cx, |view, _| {
                 assert_eq!(view.index, ix);
                 assert_eq!(view.visible_range, ix - 9..ix + 1);
@@ -1808,6 +1815,7 @@ mod test {
 
         // After the last item we move back to the start
         cx.dispatch_action(SelectNext);
+        cx.run_frame();
         view.read_with(cx, |view, _| {
             assert_eq!(view.index, 0);
             assert_eq!(view.visible_range, 0..10);
@@ -1815,6 +1823,7 @@ mod test {
 
         // Return to the last element
         cx.dispatch_action(SelectPrev);
+        cx.run_frame();
         view.read_with(cx, |view, _| {
             assert_eq!(view.index, 46);
             assert_eq!(view.visible_range, 37..47);
@@ -1823,6 +1832,7 @@ mod test {
         // First 9 times selecting previous does not scroll
         for ix in (37..46).rev() {
             cx.dispatch_action(SelectPrev);
+            cx.run_frame();
             view.read_with(cx, |view, _| {
                 assert_eq!(view.index, ix);
                 assert_eq!(view.visible_range, 37..47);
@@ -1832,6 +1842,7 @@ mod test {
         // Now each time the list scrolls up by 1
         for ix in (0..37).rev() {
             cx.dispatch_action(SelectPrev);
+            cx.run_frame();
             view.read_with(cx, |view, _| {
                 assert_eq!(view.index, ix);
                 assert_eq!(view.visible_range, ix..ix + 10);
@@ -1883,7 +1894,7 @@ mod test {
             }
         }
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let draw = |cx: &mut VisualTestContext, handle: Option<&UniformListScrollHandle>| {
             let rows = Rc::new(RefCell::new(Vec::new()));
             cx.draw(point(px(0.), px(0.)), size(px(100.), px(60.)), |_, cx| {
@@ -1953,11 +1964,12 @@ mod test {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|_, cx| TabbedLists {
+        let (view, mut cx) = cx.add_window_view(|_, cx| TabbedLists {
             outside: cx.focus_handle().tab_stop(true),
             rows: (0..100).map(|_| cx.focus_handle().tab_stop(true)).collect(),
             hidden: false,
         });
+        let cx = &mut cx;
         cx.simulate_accessibility_activation();
         cx.run_until_parked();
         let row_nodes = |cx: &mut VisualTestContext| {
@@ -1995,7 +2007,7 @@ mod test {
 
     #[gpui::test]
     fn small_wheel_deltas_move_distant_rows(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         cx.update(|window, _| window.set_scale_factor(4.));
         let handle = UniformListScrollHandle::new();
         let base = handle.0.borrow().base_handle.clone();
@@ -2025,7 +2037,7 @@ mod test {
 
     #[gpui::test]
     fn distant_scroll_targets_preserve_row_boundaries(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = UniformListScrollHandle::new();
         let base = handle.0.borrow().base_handle.clone();
         let draw = |cx: &mut VisualTestContext| {
@@ -2051,7 +2063,7 @@ mod test {
 
     #[gpui::test]
     fn test_item_positions_far_down_long_list(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let handle = UniformListScrollHandle::new();
 
         // Past 2^27px, f32 can only represent multiples of 16px. This offset is 16px into item
@@ -2070,7 +2082,7 @@ mod test {
 
     #[gpui::test]
     fn scroll_requests_wait_for_rows_with_height(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         for flipped in [false, true] {
             for target in [Some(50), None] {
                 let handle = UniformListScrollHandle::new();
@@ -2133,7 +2145,7 @@ mod test {
             }
         }
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let draw = |cx: &mut VisualTestContext,
                     handle: &UniformListScrollHandle,
                     count: usize,

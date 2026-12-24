@@ -23,7 +23,7 @@ use crate::{
     scene::{GlyphSprite, OpenLayer, PaintOperations, Primitive, SpriteAnimation, SpriteRecorder},
     text_system::LineLayoutIndex,
 };
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, all(debug_assertions, feature = "test-support")))]
 use crate::{Bounds, Pixels};
 use gpui_util::collections::{FxBuildHasher, FxHashMap, FxHashSet};
 
@@ -199,7 +199,7 @@ struct SparseMapRetention {
     native_view_hitboxes: BufferRetention,
     outer_groups: BufferRetention,
     drag_over_hover: BufferRetention,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
     debug_bounds: BufferRetention,
 }
 
@@ -638,7 +638,7 @@ pub(crate) struct FrameRecords {
     native_view_hitboxes: SparseMap<SmallVec<[(u32, (NativeViewId, usize)); 1]>>,
     outer_groups: SparseMap<SmallVec<[OuterGroupBinding; 1]>>,
     drag_over_hover: SparseMap<DragOverHoverBindings>,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
     debug_bounds: SparseMap<Vec<(String, Bounds<Pixels>)>>,
     sparse_retention: SparseMapRetention,
 }
@@ -682,7 +682,7 @@ impl Default for FrameRecords {
             native_view_hitboxes: SparseMap::with_hasher(FxBuildHasher),
             outer_groups: SparseMap::with_hasher(FxBuildHasher),
             drag_over_hover: SparseMap::with_hasher(FxBuildHasher),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
             debug_bounds: SparseMap::with_hasher(FxBuildHasher),
             sparse_retention: SparseMapRetention::default(),
         }
@@ -1115,7 +1115,7 @@ impl FrameRecords {
             &mut self.drag_over_hover,
             &mut self.sparse_retention.drag_over_hover,
         );
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
         shrink_sparse_map(
             &mut self.debug_bounds,
             &mut self.sparse_retention.debug_bounds,
@@ -1144,7 +1144,7 @@ impl FrameRecords {
         if !self.drag_over_hover.is_empty() {
             self.drag_over_hover.remove(&id);
         }
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
         if !self.debug_bounds.is_empty() {
             self.debug_bounds.remove(&id);
         }
@@ -1978,7 +1978,7 @@ impl FrameRecords {
         changed
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
     pub(crate) fn collect_debug_bounds(
         &self,
         out: &mut gpui_util::collections::FxHashMap<String, Bounds<Pixels>>,

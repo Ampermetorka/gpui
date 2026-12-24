@@ -1,4 +1,5 @@
-use crate::{Action, App, KeyBinding, Platform, SharedString};
+use crate::{Action, App, AppCell, KeyBinding, Platform, SharedString};
+use std::rc::Rc;
 
 /// A native command's availability and preferred shortcut in the current focus context.
 pub struct MenuCommandState {
@@ -271,67 +272,49 @@ pub enum OsAction {
     Redo,
 }
 
-pub(crate) fn init_app_menus(platform: &dyn Platform, cx: &App) {
+pub(crate) fn init_app_menus(platform: &dyn Platform, app: &Rc<AppCell>) {
     platform.on_will_open_app_menu(Box::new({
-        let cx = cx.to_async();
+        let app = Rc::downgrade(app);
         move || {
-            if let Some(app) = cx.app.upgrade() {
-                match app.try_borrow_mut() {
-                    Ok(mut app) => app.update(|cx| cx.clear_pending_keystrokes()),
-                    Err(_) => cx
-                        .spawn(async move |cx| {
-                            if let Some(app) = cx.app.upgrade() {
-                                app.borrow_mut().update(|cx| cx.clear_pending_keystrokes());
-                            }
-                        })
-                        .detach(),
-                }
+            if let Some(app) = app.upgrade() {
+                app.update_when_free(App::clear_pending_keystrokes);
             }
         }
     }));
 
     platform.on_validate_app_menu_command(Box::new({
-        let cx = cx.to_async();
+        let app = Rc::downgrade(app);
         move |action| {
-            let app = cx.app.upgrade()?;
-            let cx = app.try_borrow().ok()?;
-            if let Some(handle) = cx.active_window() {
-                let window = cx.windows.get(handle.window_id())?.as_ref()?;
-                return Some(MenuCommandState {
-                    enabled: window.is_action_available(action, &cx),
-                    binding: window.highest_precedence_binding_for_action(action),
-                });
-            }
-            Some(MenuCommandState {
-                enabled: cx.has_global_action_listener(action),
-                binding: cx
-                    .keymap
-                    .try_borrow()
-                    .ok()?
-                    .bindings_for_action_in_context(action, &[])
-                    .next_back()
-                    .cloned(),
+            let app = app.upgrade()?;
+            app.try_read(|cx| {
+                if let Some(handle) = cx.active_window() {
+                    let window = cx.windows.get(handle.window_id())?.as_ref()?;
+                    return Some(MenuCommandState {
+                        enabled: window.is_action_available(action, cx),
+                        binding: window.highest_precedence_binding_for_action(action),
+                    });
+                }
+                Some(MenuCommandState {
+                    enabled: cx.has_global_action_listener(action),
+                    binding: cx
+                        .keymap
+                        .try_borrow()
+                        .ok()?
+                        .bindings_for_action_in_context(action, &[])
+                        .next_back()
+                        .cloned(),
+                })
             })
+            .ok()?
         }
     }));
 
     platform.on_app_menu_action(Box::new({
-        let cx = cx.to_async();
+        let app = Rc::downgrade(app);
         move |action| {
-            if let Some(app) = cx.app.upgrade() {
-                match app.try_borrow_mut() {
-                    Ok(mut app) => app.update(|cx| cx.dispatch_action(action)),
-                    Err(_) => {
-                        let action = action.boxed_clone();
-                        cx.spawn(async move |cx| {
-                            if let Some(app) = cx.app.upgrade() {
-                                app.borrow_mut()
-                                    .update(|cx| cx.dispatch_action(action.as_ref()));
-                            }
-                        })
-                        .detach();
-                    }
-                }
+            if let Some(app) = app.upgrade() {
+                let action = action.boxed_clone();
+                app.update_when_free(move |cx| cx.dispatch_action(action.as_ref()));
             }
         }
     }));
@@ -385,8 +368,9 @@ mod tests {
             cx.run_until_parked();
             let mut callback = cx.platform().menu_command_state.borrow_mut();
             let validate = callback.as_mut().unwrap();
-            let binding = validate(&Run).unwrap().binding.unwrap();
+            let binding = cx.read(|_| validate(&Run)).unwrap().binding.unwrap();
             assert_eq!(binding.keystrokes()[0].key(), key);
+            cx.update(|_| assert!(validate(&Run).is_none()));
             let state = validate(&Override).unwrap();
             assert_eq!(state.enabled, index == 1);
             assert_eq!(state.binding.is_some(), index == 1);
@@ -420,12 +404,8 @@ mod tests {
 
         let mut callback = cx.platform().menu_command_state.borrow_mut();
         let validate = callback.as_mut().unwrap();
-        let app = cx.app.borrow();
-        assert!(validate(&Run).is_some());
-        drop(app);
-        let app = cx.app.borrow_mut();
-        assert!(validate(&Run).is_none());
-        drop(app);
+        cx.read(|_| assert!(validate(&Run).is_some()));
+        cx.update(|_| assert!(validate(&Run).is_none()));
     }
 
     #[gpui::test]
@@ -476,12 +456,8 @@ mod tests {
                 .unwrap()
         );
         {
-            let _app = cx.app.borrow();
-            cx.platform()
-                .will_open_app_menu
-                .borrow_mut()
-                .as_mut()
-                .unwrap()();
+            let platform = cx.platform();
+            cx.read(|_| platform.will_open_app_menu.borrow_mut().as_mut().unwrap()());
         }
         assert!(
             window
@@ -502,12 +478,8 @@ mod tests {
                 .unwrap()
         );
         {
-            let _app = cx.app.borrow_mut();
-            cx.platform()
-                .will_open_app_menu
-                .borrow_mut()
-                .as_mut()
-                .unwrap()();
+            let platform = cx.platform();
+            cx.update(|_| platform.will_open_app_menu.borrow_mut().as_mut().unwrap()());
         }
         assert!(
             window
@@ -560,16 +532,16 @@ mod tests {
         assert_eq!(runs.get(), 1);
 
         {
-            let _app = cx.app.borrow();
-            cx.platform().app_menu_action.borrow_mut().as_mut().unwrap()(&Run);
+            let platform = cx.platform();
+            cx.read(|_| platform.app_menu_action.borrow_mut().as_mut().unwrap()(&Run));
         }
         assert_eq!(runs.get(), 1);
         cx.run_until_parked();
         assert_eq!(runs.get(), 2);
 
         {
-            let _app = cx.app.borrow_mut();
-            cx.platform().app_menu_action.borrow_mut().as_mut().unwrap()(&Run);
+            let platform = cx.platform();
+            cx.update(|_| platform.app_menu_action.borrow_mut().as_mut().unwrap()(&Run));
         }
         assert_eq!(runs.get(), 2);
         cx.run_until_parked();

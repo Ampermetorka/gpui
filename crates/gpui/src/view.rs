@@ -507,10 +507,11 @@ mod tests {
 
     #[crate::test]
     fn records_type_names_for_child_views_and_cached_child_views(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, cx| RootView {
+        let (_, mut cx) = cx.add_window_view(|_, cx| RootView {
             child: cx.new(|_| ChildView),
             cached_child: cx.new(|_| ChildView),
         });
+        let cx = &mut cx;
         cx.simulate_accessibility_activation();
         cx.update(|window, cx| {
             window.refresh();

@@ -43,7 +43,7 @@ impl Rows {
 fn draw_next_frame(cx: &mut VisualTestContext) {
     cx.update(|window, cx| {
         #[allow(deprecated)]
-        window.simulate_next_frame(cx);
+        window.run_next_frame_callbacks(cx);
         window.refresh();
         window.draw(cx).clear(cx);
     });

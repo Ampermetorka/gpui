@@ -1060,7 +1060,7 @@ mod tests {
 
     #[gpui::test]
     fn justify_start_and_end_follow_a_reversed_main_axis(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let mut child_origin = |justify: fn(Div) -> Div| {
             cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
                 justify(div().flex().size(px(100.)))
@@ -1089,19 +1089,22 @@ mod tests {
 
     #[gpui::test]
     fn text_decoration_none_removes_the_underline_on_hover(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| Link);
+        let (_, mut cx) = cx.add_window_view(|_, _| Link);
+        let cx = &mut cx;
         // The simulated pointer starts at the origin, over the link.
         cx.simulate_mouse_move(point(px(300.), px(300.)), None, Modifiers::default());
+        cx.run_frame();
         assert_eq!(underline_count(cx), 1);
 
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::default());
+        cx.run_frame();
 
         assert_eq!(underline_count(cx), 0);
     }
 
     #[gpui::test]
     fn text_decoration_none_removes_an_inherited_strikethrough(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
 
         cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
             div()
@@ -1118,7 +1121,7 @@ mod tests {
         use crate::{FontFallbacks, canvas, font};
         use std::{cell::RefCell, rc::Rc};
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let mut parent_font = font("Parent");
         parent_font.fallbacks = Some(FontFallbacks::from_fonts(vec!["Fallback".into()]));
         let child_font = font("Child");
@@ -1139,7 +1142,7 @@ mod tests {
 
     #[gpui::test]
     fn text_decoration_none_removes_an_inherited_underline(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
 
         cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
             div()

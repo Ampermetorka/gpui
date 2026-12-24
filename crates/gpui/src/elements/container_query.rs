@@ -202,7 +202,7 @@ mod tests {
 
     #[gpui::test]
     fn query_styles_apply_to_the_element_and_its_contents(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let contents = Rc::new(Cell::new(None));
         cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
             let contents = contents.clone();
@@ -235,7 +235,7 @@ mod tests {
 
     #[gpui::test]
     fn contents_are_clipped_inside_a_border_rounded_to_device_pixels(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         cx.update(|window, _| window.set_scale_factor(1.75));
         cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
             container_query(|_, _, _| div().size_full().bg(black()))
@@ -259,7 +259,7 @@ mod tests {
 
     #[gpui::test]
     fn contents_fit_inside_the_border_and_padding(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let queried_size = Rc::new(Cell::new(None));
         cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
             let queried_size = queried_size.clone();
@@ -291,7 +291,7 @@ mod tests {
                 .p(relative(1. / 128.))
         }
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         for (scale_factor, content_width) in [(1., 44.), (1.25, 56.)] {
             cx.update(|window, _| {
                 window.set_rem_size(px(16.));
@@ -341,7 +341,7 @@ mod tests {
 
     #[gpui::test]
     fn query_contents_stay_inside_the_painted_border(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         cx.update(|window, _| {
             window.set_rem_size(px(16.));
             window.set_scale_factor(1.);
@@ -402,7 +402,7 @@ mod tests {
 
     #[gpui::test]
     fn query_preserves_intentional_negative_padding(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         cx.update(|window, _| window.set_scale_factor(1.));
         for (offset, border_on_padding_side) in [(10., false), (-10., true)] {
             let queried_size = Rc::new(Cell::new(None));
@@ -442,7 +442,7 @@ mod tests {
 
     #[gpui::test]
     fn hidden_and_invisible_queries_paint_nothing(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let cases: [(fn(ContainerQuery) -> ContainerQuery, usize, usize); 3] = [
             (|query| query, 1, 1),
             (Styled::hidden, 0, 0),
