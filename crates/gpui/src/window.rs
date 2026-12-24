@@ -42,16 +42,16 @@ use crate::{
     Action, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Asset,
     AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, BackdropEffect, Background,
     BorderStyle, Bounds, BoxShadow, Capslock, ContentMask, Context, CornerCurve, Corners,
-    CursorHideMode, CursorStyle, Decorations, DevicePixels, DisplayId, Edges, Entity, EntityId,
-    EventEmitter, FileDropEvent, FocusHandle, FocusId, FontId, Global, GlobalElementId, GlyphId,
-    GpuSpecs, HitboxId, Hsla, InputHandler, InputPreference, IsZero, KeyBinding, KeyContext,
-    KeyDownEvent, KeyEvent, Keystroke, LayoutId, Modifiers, ModifiersChangedEvent,
-    MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId,
-    OperatingSystem, PaintCustom, PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage, RenderSvgParams,
-    ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels,
-    Scene, Shadow, SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style,
+    CursorHideMode, CursorStyle, Decorations, DevicePixels, DisplayId, Edges, EffectEntryPoints,
+    EffectShader, Entity, EntityId, EventEmitter, FileDropEvent, FocusHandle, FocusId, FontId,
+    Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla, InputHandler, InputPreference,
+    IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, LayoutId, Modifiers,
+    ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent,
+    NativeViewId, OperatingSystem, PaintCustom, PaintedPath, Path, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
+    Priority, PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage,
+    RenderSvgParams, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y,
+    ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style,
     SubpixelSprite, Subscription, Task, TextInputConfiguration, TextInputStateChange,
     TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
     Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
@@ -10188,9 +10188,19 @@ impl Window {
     }
 
     /// Whether this window draws what is painted with [`Self::paint_backdrop_effect`]. Paint something else if it
-    /// doesn't. Ask when painting: the answer can change when the renderer recovers from a lost device.
+    /// doesn't. Ask when painting: the answer can change when the renderer recovers from a lost device, and with
+    /// Direct3D also when the effects' shaders are compiled, after which the window is drawn again.
     pub fn supports_backdrop_effects(&self) -> bool {
         self.platform_window.supports_backdrop_effects()
+    }
+
+    /// Starts to compile a shader of a [`crate::BackdropEffect`] in the background, before the effect is painted.
+    /// Call this when the app's first window opens, with the slowest shaders first: until a shader is compiled,
+    /// [`Self::supports_backdrop_effects`] is false for the frames that need it. All windows share the result. Only
+    /// Direct3D does this, the other renderers compile when they first draw.
+    pub fn prepare_effect_shader(&self, shader: EffectShader, entry_points: EffectEntryPoints) {
+        self.platform_window
+            .prepare_effect_shader(shader, entry_points);
     }
 
     /// Performs the platform's titlebar double-click action where supported.

@@ -1,4 +1,4 @@
-use std::{ffi::OsString, mem, path::PathBuf, sync::Arc};
+use std::{mem, path::PathBuf, sync::Arc};
 
 use itertools::Itertools;
 use parking_lot::Mutex;

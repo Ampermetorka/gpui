@@ -1,0 +1,610 @@
+//! Translates the WGSL of backdrop effects to HLSL and compiles it on other threads.
+//!
+//! Every window of the process shares the results. They don't belong to a device, so they outlive a lost one.
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    ffi::{CString, c_void},
+    panic::AssertUnwindSafe,
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    time::Instant,
+};
+
+use anyhow::{Context, Result};
+use gpui::{EffectEntryPoints, EffectShader};
+use naga::back::hlsl;
+use windows::{
+    Win32::{
+        Foundation::{FreeLibrary, HMODULE},
+        Graphics::Direct3D::ID3DBlob,
+        System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+    },
+    core::{HRESULT, PCSTR, s, w},
+};
+
+/// The constant buffer that says at which vertex a draw starts, which `SV_VertexID` leaves out.
+pub(super) const CONSTANTS_SLOT: u32 = 13;
+
+/// What a step runs. The address of the source stands for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Program {
+    source: usize,
+    entry_points: EffectEntryPoints,
+}
+
+impl Program {
+    pub(super) fn new(shader: &EffectShader, entry_points: EffectEntryPoints) -> Self {
+        Self {
+            source: shader.source.as_ptr() as usize,
+            entry_points,
+        }
+    }
+}
+
+/// Compiled shaders, in the order of [`EffectEntryPoints`].
+pub(super) type Bytecode = Vec<Vec<u8>>;
+type Compiled = Arc<Result<Bytecode, String>>;
+
+/// Compiles programs, each one once.
+pub(super) struct Compiler {
+    state: Mutex<State>,
+    finished: Condvar,
+}
+
+struct State {
+    /// `None` until it is compiled.
+    programs: Option<HashMap<Program, Option<Compiled>>>,
+    queue: VecDeque<(Program, EffectShader)>,
+    /// Programs that a frame needs and that aren't compiled yet. The rest of the queue is prepared for later.
+    needed: Option<HashSet<Program>>,
+    workers: usize,
+    /// Called when no needed program is left to compile.
+    waiting: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+pub(super) static COMPILER: Compiler = Compiler::new();
+
+impl Compiler {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(State {
+                programs: None,
+                queue: VecDeque::new(),
+                needed: None,
+                workers: 0,
+                waiting: Vec::new(),
+            }),
+            finished: Condvar::new(),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Has a program compiled after the ones asked for before it.
+    pub(super) fn prepare(&'static self, program: Program, shader: &EffectShader) {
+        let mut state = self.state();
+        let programs = state.programs.get_or_insert_default();
+        if programs.contains_key(&program) {
+            return;
+        }
+        programs.insert(program, None);
+        state.queue.push_back((program, *shader));
+        self.start_worker(state);
+    }
+
+    /// Returns the compiled program, or has it compiled next and returns `None`.
+    pub(super) fn get(&'static self, program: Program, shader: &EffectShader) -> Option<Compiled> {
+        let mut state = self.state();
+        let programs = state.programs.get_or_insert_default();
+        match programs.get(&program) {
+            Some(Some(compiled)) => return Some(compiled.clone()),
+            Some(None) => {
+                if state.needed.get_or_insert_default().insert(program)
+                    && let Some(place) = state
+                        .queue
+                        .iter()
+                        .position(|(queued, _)| *queued == program)
+                    && let Some(queued) = state.queue.remove(place)
+                {
+                    state.queue.push_front(queued);
+                }
+                return None;
+            }
+            None => _ = programs.insert(program, None),
+        }
+        state.needed.get_or_insert_default().insert(program);
+        state.queue.push_front((program, *shader));
+        self.start_worker(state);
+        None
+    }
+
+    fn start_worker(&'static self, mut state: MutexGuard<'_, State>) {
+        // Leave some processors to the app.
+        let most = std::thread::available_parallelism().map_or(1, |count| count.get() / 2);
+        if state.workers < most.clamp(1, 4) {
+            state.workers += 1;
+            drop(state);
+            let worker = std::thread::Builder::new()
+                .name("EffectShaders".to_owned())
+                .spawn(|| self.work());
+            if let Err(error) = worker {
+                log::warn!("compiling effect shaders on the drawing thread: {error}");
+                self.work();
+            }
+        }
+    }
+
+    /// Returns the compiled program, however long that takes.
+    pub(super) fn wait(&'static self, program: Program, shader: &EffectShader) -> Compiled {
+        if let Some(compiled) = self.get(program, shader) {
+            return compiled;
+        }
+        let mut state = self.state();
+        loop {
+            let compiled = state.programs.as_ref().and_then(|all| all.get(&program));
+            if let Some(Some(compiled)) = compiled {
+                return compiled.clone();
+            }
+            state = self
+                .finished
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Calls `then` as soon as everything that frames need is compiled, which can be right now.
+    pub(super) fn when_ready(&self, then: Box<dyn FnOnce() + Send>) {
+        let mut state = self.state();
+        if state
+            .needed
+            .as_ref()
+            .is_some_and(|needed| !needed.is_empty())
+        {
+            state.waiting.push(then);
+            return;
+        }
+        drop(state);
+        then();
+    }
+
+    fn work(&self) {
+        let library = ShaderLibrary::load().map_err(|error| format!("{error:#}"));
+        let mut state = self.state();
+        while let Some((program, shader)) = state.queue.pop_front() {
+            drop(state);
+            let started = Instant::now();
+            let compiled = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                let library = library
+                    .as_ref()
+                    .map_err(|error| anyhow::anyhow!("{error}"))?;
+                compile(library, shader.source, program.entry_points)
+            }))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("the translation panicked")))
+            .map_err(|error| format!("{}: {:?}: {error:#}", shader.label, program.entry_points));
+            log::debug!(
+                "compiled the effect shader {} {:?} in {:?}",
+                shader.label,
+                program.entry_points,
+                started.elapsed()
+            );
+            state = self.state();
+            let programs = state.programs.get_or_insert_default();
+            programs.insert(program, Some(Arc::new(compiled)));
+            let needed = state.needed.get_or_insert_default();
+            let was_last = needed.remove(&program) && needed.is_empty();
+            self.finished.notify_all();
+            if was_last {
+                let waiting = std::mem::take(&mut state.waiting);
+                drop(state);
+                for then in waiting {
+                    then();
+                }
+                state = self.state();
+            }
+        }
+        state.workers -= 1;
+    }
+}
+
+type CompileFn = unsafe extern "system" fn(
+    source: *const c_void,
+    source_size: usize,
+    source_name: PCSTR,
+    defines: *const c_void,
+    include: *mut c_void,
+    entry_point: PCSTR,
+    target: PCSTR,
+    flags: u32,
+    effect_flags: u32,
+    code: *mut Option<ID3DBlob>,
+    errors: *mut Option<ID3DBlob>,
+) -> HRESULT;
+
+/// Windows' own HLSL compiler. It is loaded only while there is something to compile, because most apps have no
+/// effects and it takes a few megabytes.
+struct ShaderLibrary {
+    module: HMODULE,
+    compile: CompileFn,
+}
+
+impl ShaderLibrary {
+    fn load() -> Result<Self> {
+        // SAFETY: the name is a valid string, and the search is limited to the system's folder.
+        let module =
+            unsafe { LoadLibraryExW(w!("d3dcompiler_47.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                .context("loading d3dcompiler_47.dll")?;
+        // SAFETY: the module was just loaded and the name is a valid string.
+        let Some(compile) = (unsafe { GetProcAddress(module, s!("D3DCompile")) }) else {
+            // SAFETY: nothing from the module is in use.
+            _ = unsafe { FreeLibrary(module) };
+            anyhow::bail!("d3dcompiler_47.dll has no D3DCompile");
+        };
+        Ok(Self {
+            module,
+            // SAFETY: this is the documented signature of `D3DCompile`.
+            compile: unsafe {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, CompileFn>(compile)
+            },
+        })
+    }
+
+    fn compile(&self, hlsl: &str, entry_point: &str, target: PCSTR) -> Result<Vec<u8>> {
+        let entry_point = CString::new(entry_point)?;
+        let mut code = None;
+        let mut errors = None;
+        // SAFETY: the strings and output slots outlive the call, and null means no name, defines or includes.
+        let result = unsafe {
+            (self.compile)(
+                hlsl.as_ptr().cast(),
+                hlsl.len(),
+                PCSTR::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                PCSTR(entry_point.as_ptr().cast()),
+                target,
+                0,
+                0,
+                &mut code,
+                &mut errors,
+            )
+        };
+        match code {
+            Some(code) if result.is_ok() => Ok(blob_bytes(&code)),
+            _ => {
+                let errors = errors.map(|errors| blob_bytes(&errors)).unwrap_or_default();
+                let errors = String::from_utf8_lossy(&errors);
+                anyhow::bail!("{result}: {}", errors.trim_end_matches(['\0', '\n']))
+            }
+        }
+    }
+}
+
+impl Drop for ShaderLibrary {
+    fn drop(&mut self) {
+        // SAFETY: the blobs were copied, so nothing from the module is in use.
+        _ = unsafe { FreeLibrary(self.module) };
+    }
+}
+
+fn blob_bytes(blob: &ID3DBlob) -> Vec<u8> {
+    // SAFETY: a blob's pointer is valid for its size for as long as the blob lives.
+    unsafe {
+        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+    }
+    .to_vec()
+}
+
+fn compile(
+    library: &ShaderLibrary,
+    source: &str,
+    entry_points: EffectEntryPoints,
+) -> Result<Bytecode> {
+    translate(source, entry_points)?
+        .iter()
+        .map(|shader| library.compile(&shader.hlsl, &shader.entry_point, shader.target))
+        .collect()
+}
+
+struct Translated {
+    hlsl: String,
+    entry_point: String,
+    target: PCSTR,
+}
+
+fn translate(source: &str, entry_points: EffectEntryPoints) -> Result<Vec<Translated>> {
+    let module = naga::front::wgsl::parse_str(source)
+        .map_err(|error| anyhow::anyhow!("{}", error.emit_to_string(source)))?;
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&module)
+    .map_err(|error| anyhow::anyhow!("{}", error.emit_to_string(source)))?;
+    let write = |stage, name: &str, next: Option<&hlsl::FragmentEntryPoint<'_>>, target| {
+        let mut output = String::new();
+        let options = options(&module);
+        let pipeline_options = hlsl::PipelineOptions {
+            entry_point: Some((stage, name.to_owned())),
+            ..Default::default()
+        };
+        let mut names = hlsl::Writer::new(&mut output, &options, &pipeline_options)
+            .write(&module, &info, next)?
+            .entry_point_names;
+        anyhow::ensure!(names.len() == 1, "naga wrote {} entry points", names.len());
+        Ok(Translated {
+            hlsl: declare_for_shader_model_5(&output)?,
+            entry_point: names.remove(0)?,
+            target,
+        })
+    };
+    match entry_points {
+        EffectEntryPoints::Draw { vertex, fragment } => {
+            let next = hlsl::FragmentEntryPoint::new(&module, fragment)
+                .with_context(|| format!("no fragment entry point {fragment}"))?;
+            Ok(vec![
+                write(naga::ShaderStage::Vertex, vertex, Some(&next), s!("vs_5_0"))?,
+                write(naga::ShaderStage::Fragment, fragment, None, s!("ps_5_0"))?,
+            ])
+        }
+        EffectEntryPoints::Compute(entry) => Ok(vec![write(
+            naga::ShaderStage::Compute,
+            entry,
+            None,
+            s!("cs_5_0"),
+        )?]),
+    }
+}
+
+/// A resource's register is its binding number. The only storage texture is the target, which takes the first slot
+/// because Direct3D 11.0 has just eight.
+fn options(module: &naga::Module) -> hlsl::Options {
+    let target = |register| hlsl::BindTarget {
+        register,
+        ..Default::default()
+    };
+    hlsl::Options {
+        shader_model: hlsl::ShaderModel::V5_0,
+        binding_map: module
+            .global_variables
+            .iter()
+            .filter_map(|(_, variable)| Some((variable.binding?, variable.ty)))
+            .filter(|(binding, _)| binding.group == 0)
+            .map(|(binding, ty)| {
+                let is_target = matches!(
+                    module.types[ty].inner,
+                    naga::TypeInner::Image {
+                        class: naga::ImageClass::Storage { .. },
+                        ..
+                    }
+                );
+                (binding, target(if is_target { 0 } else { binding.binding }))
+            })
+            .collect(),
+        sampler_buffer_binding_map: [(hlsl::SamplerIndexBufferKey { group: 0 }, target(0))].into(),
+        special_constants_binding: Some(target(CONSTANTS_SLOT)),
+        fake_missing_bindings: false,
+        zero_initialize_workgroup_memory: false,
+        // Direct3D 11 defines what happens to an access out of bounds.
+        restrict_indexing: false,
+        force_loop_bounding: false,
+        ..Default::default()
+    }
+}
+
+/// Rewrites the declarations that naga writes for Direct3D 12: a sampler that is looked up in a heap, and a constant
+/// buffer in the syntax of shader model 5.1.
+///
+/// Fails if naga writes them in another form, because a wrong binding would only show in the picture.
+fn declare_for_shader_model_5(hlsl: &str) -> Result<String> {
+    use std::fmt::Write as _;
+
+    let mut output = String::with_capacity(hlsl.len());
+    for line in hlsl.lines() {
+        if line.starts_with("SamplerState nagaSamplerHeap[")
+            || line.starts_with("SamplerComparisonState nagaComparisonSamplerHeap[")
+            || line.starts_with("StructuredBuffer<uint> nagaGroup0SamplerIndexArray ")
+        {
+            continue;
+        }
+        if let Some((name, register)) = line
+            .strip_prefix("static const SamplerState ")
+            .and_then(|rest| rest.strip_suffix("]];"))
+            .and_then(|rest| rest.split_once(" = nagaSamplerHeap[nagaGroup0SamplerIndexArray["))
+        {
+            let register: u32 = register.parse().context("reading a sampler's register")?;
+            writeln!(output, "SamplerState {name} : register(s{register});")?;
+        } else if let Some(register) =
+            line.strip_prefix("ConstantBuffer<NagaConstants> _NagaConstants: ")
+        {
+            let register = register.trim_end_matches(';');
+            writeln!(
+                output,
+                "cbuffer _NagaConstantsBuffer : {register} {{ NagaConstants _NagaConstants; }}"
+            )?;
+        } else {
+            output.push_str(line);
+            output.push('\n');
+        }
+    }
+    for unknown in [
+        "SamplerHeap",
+        "DescriptorHeap",
+        "SamplerIndexArray",
+        "ConstantBuffer<",
+        ", space",
+    ] {
+        anyhow::ensure!(
+            !output.contains(unknown),
+            "naga wrote a declaration with `{unknown}` that Direct3D 11 doesn't know"
+        );
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SOURCE: &str = "
+        @group(0) @binding(0) var source: texture_2d<f32>;
+        @group(0) @binding(2) var smooth_edges: sampler;
+        @group(0) @binding(4) var<uniform> params: vec4<f32>;
+        @group(0) @binding(5) var<storage, read> values: array<vec4<f32>, 3>;
+        @group(0) @binding(6) var target_texture: texture_storage_2d<rgba16float, write>;
+
+        struct Corner { @builtin(position) position: vec4<f32>, @location(0) at: vec2<f32> }
+
+        @vertex
+        fn corner(@builtin(vertex_index) index: u32) -> Corner {
+            let at = vec2<f32>(f32(index & 1u), f32(index >> 1u));
+            return Corner(vec4<f32>(at * params.xy, 0.0, 1.0), at);
+        }
+
+        @fragment
+        fn color(@location(0) at: vec2<f32>) -> @location(0) vec4<f32> {
+            return textureSampleLevel(source, smooth_edges, at, 0.0) + values[1];
+        }
+
+        @compute @workgroup_size(8, 8)
+        fn store(@builtin(global_invocation_id) id: vec3<u32>) {
+            textureStore(target_texture, id.xy, textureLoad(source, vec2<i32>(id.xy), 0));
+        }
+    ";
+    const DRAW: EffectEntryPoints = EffectEntryPoints::Draw {
+        vertex: "corner",
+        fragment: "color",
+    };
+
+    /// The renderer binds by these registers. If this fails after an update of naga, check how it declares samplers
+    /// and constants now, and change `declare_for_shader_model_5` to match.
+    #[test]
+    fn resources_get_the_registers_that_the_renderer_binds() -> Result<()> {
+        let draw = translate(SOURCE, DRAW)?;
+        let compute = translate(SOURCE, EffectEntryPoints::Compute("store"))?;
+        for shader in draw.iter().chain(&compute) {
+            let declarations: Vec<&str> = shader
+                .hlsl
+                .lines()
+                .filter(|line| line.contains("register("))
+                .collect();
+            assert_eq!(
+                declarations,
+                [
+                    "cbuffer _NagaConstantsBuffer : register(b13) { NagaConstants _NagaConstants; }",
+                    "Texture2D<float4> source : register(t0);",
+                    "SamplerState smooth_edges : register(s2);",
+                    "cbuffer params : register(b4) { float4 params; }",
+                    "ByteAddressBuffer values : register(t5);",
+                    "RWTexture2D<float4> target_texture : register(u0);",
+                ]
+            );
+        }
+        let library = ShaderLibrary::load()?;
+        assert_eq!(compile(&library, SOURCE, DRAW)?.len(), 2);
+        assert_eq!(
+            compile(&library, SOURCE, EffectEntryPoints::Compute("store"))?.len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn declarations_in_another_form_are_refused() {
+        let known =
+            "static const SamplerState s = nagaSamplerHeap[nagaGroup0SamplerIndexArray[2]];";
+        assert_eq!(
+            declare_for_shader_model_5(known).unwrap(),
+            "SamplerState s : register(s2);\n"
+        );
+        for changed in [
+            "static const SamplerState s = nagaSamplerHeap[nagaGroup1SamplerIndexArray[2]];",
+            "static const SamplerState s = nagaSamplerHeap[NonUniformResourceIndex(2)];",
+            "static const SamplerState s = SamplerDescriptorHeap[2];",
+            "ConstantBuffer<NagaDrawConstants> _NagaConstants: register(b13);",
+            "Texture2D<float4> source : register(t0, space1);",
+        ] {
+            assert!(declare_for_shader_model_5(changed).is_err(), "{changed}");
+        }
+    }
+
+    #[test]
+    fn errors_name_the_shader_and_what_is_wrong() {
+        let shader = |source| EffectShader {
+            label: "broken",
+            source,
+            half_source: None,
+        };
+        for (source, entry_points, expected) in [
+            ("fn", DRAW, "expected"),
+            (SOURCE, EffectEntryPoints::Compute("missing"), "missing"),
+            (SOURCE, EffectEntryPoints::Compute("corner"), "corner"),
+        ] {
+            let shader = shader(source);
+            let compiled = COMPILER.wait(Program::new(&shader, entry_points), &shader);
+            let error = compiled.as_ref().as_ref().unwrap_err();
+            assert!(
+                error.starts_with("broken: ") && error.contains(expected),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_program_is_compiled_away_from_the_thread_that_asks_for_it() {
+        let shader = EffectShader {
+            label: "elsewhere",
+            source: Box::leak(SOURCE.to_owned().into()),
+            half_source: None,
+        };
+        let program = Program::new(&shader, DRAW);
+        assert!(COMPILER.get(program, &shader).is_none());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        COMPILER.when_ready(Box::new(move || sender.send(()).unwrap()));
+        receiver.recv().unwrap();
+        assert!(
+            COMPILER
+                .get(program, &shader)
+                .is_some_and(|compiled| compiled.is_ok())
+        );
+    }
+
+    #[test]
+    fn a_program_that_a_frame_needs_overtakes_the_prepared_ones() {
+        let compiler: &'static Compiler = Box::leak(Box::new(Compiler::new()));
+        // No thread starts, so the order is seen before anything is compiled.
+        compiler.state().workers = usize::MAX;
+        let shader = |label| EffectShader {
+            label,
+            source: Box::leak(SOURCE.to_owned().into()),
+            half_source: None,
+        };
+        let programs = [shader("first"), shader("needed"), shader("last")]
+            .map(|shader| (Program::new(&shader, DRAW), shader));
+        for (program, shader) in &programs {
+            compiler.prepare(*program, shader);
+            compiler.prepare(*program, shader);
+        }
+        compiler.when_ready(Box::new(|| {}));
+        assert!(compiler.state().waiting.is_empty(), "no frame waits");
+
+        let (needed, shader) = &programs[1];
+        assert!(compiler.get(*needed, shader).is_none());
+        let order = |state: &State| {
+            let labels = state.queue.iter().map(|(_, shader)| shader.label);
+            labels.collect::<Vec<_>>()
+        };
+        assert_eq!(order(&compiler.state()), ["needed", "first", "last"]);
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        compiler.when_ready(Box::new(move || {
+            sender.send(order(&compiler.state())).unwrap();
+        }));
+        compiler.work();
+        assert_eq!(receiver.try_recv().unwrap(), ["first", "last"]);
+        for (program, shader) in &programs {
+            assert!(compiler.wait(*program, shader).is_ok());
+        }
+    }
+}
