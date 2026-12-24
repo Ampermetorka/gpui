@@ -704,6 +704,7 @@ struct MacWindowState {
     close_callback: Option<Box<dyn FnOnce()>>,
     appearance_changed_callback: Option<Box<dyn FnMut()>>,
     input_handler: Option<PlatformInputHandler>,
+    input_handler_generation: u64,
     last_key_equivalent: Option<KeyDownEvent>,
     // Whether the input context has yet to see the "key down" of `last_key_equivalent`.
     key_equivalent_skipped_input_context: bool,
@@ -1266,6 +1267,7 @@ impl MacWindow {
                     close_callback: None,
                     appearance_changed_callback: None,
                     input_handler: None,
+                    input_handler_generation: 0,
                     last_key_equivalent: None,
                     key_equivalent_skipped_input_context: false,
                     last_left_mouse_down_event: None,
@@ -1594,6 +1596,7 @@ impl Drop for MacWindow {
         unsafe {
             let _: () = msg_send![this.native_window, setDelegate: ptr::null_mut::<AnyObject>()];
         }
+        this.input_handler_generation += 1;
         this.input_handler.take();
         // A delivery task queued by `report_visibility` may still run after the
         // GPUI window is gone; without a callback it has nothing to notify.
@@ -1998,7 +2001,15 @@ impl PlatformWindow for MacWindow {
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
-        self.0.as_ref().lock().input_handler = Some(input_handler);
+        let mut state = self.0.lock();
+        state.input_handler_generation += 1;
+        state.input_handler = Some(input_handler);
+    }
+
+    fn text_input_state_changed(&self, change: gpui::TextInputStateChange) {
+        if matches!(change, gpui::TextInputStateChange::FocusLost) {
+            self.0.lock().input_handler_generation += 1;
+        }
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
@@ -4733,14 +4744,15 @@ where
 {
     let window_state = unsafe { get_window_state(window) };
     let mut lock = window_state.as_ref().lock();
-    if let Some(mut input_handler) = lock.input_handler.take() {
-        drop(lock);
-        let result = f(&mut input_handler);
-        window_state.lock().input_handler = Some(input_handler);
-        Some(result)
-    } else {
-        None
+    let mut input_handler = lock.input_handler.take()?;
+    let generation = lock.input_handler_generation;
+    drop(lock);
+    let result = f(&mut input_handler);
+    let mut lock = window_state.lock();
+    if lock.input_handler_generation == generation {
+        lock.input_handler = Some(input_handler);
     }
+    Some(result)
 }
 
 fn display_id_for_screen(screen: *mut AnyObject) -> Option<CGDirectDisplayID> {
