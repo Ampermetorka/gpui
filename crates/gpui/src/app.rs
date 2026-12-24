@@ -1307,6 +1307,12 @@ impl App {
             cx.power_mode = cx.platform.power_mode();
         }));
 
+        // Views read the scale while they render.
+        app.read(|cx| {
+            cx.on_text_scale_factor_change(|cx| cx.update(|cx| cx.refresh_windows()))
+                .detach()
+        });
+
         platform.on_quit(Box::new({
             let cx = Rc::downgrade(&app);
             move || cx.upgrade().is_none_or(|app| app.try_shutdown())
@@ -3481,6 +3487,23 @@ impl App {
         self.asset_entry::<A>(source).get()
     }
 
+    /// Redraws the views that show the fallback of a failed image, so that they load it again.
+    /// A view that removes the image while it renders would otherwise retry without end.
+    pub(crate) fn redraw_failed_images(&mut self) {
+        if !crate::window::draw_in_progress() {
+            self.refresh_windows();
+        }
+    }
+
+    /// Returns the result of a finished load without starting one.
+    pub(crate) fn loaded_asset<A: Asset>(&self, source: &A::Source) -> Option<A::Output> {
+        let asset_id = (TypeId::of::<A>(), hash(source));
+        self.loading_assets
+            .get(&asset_id)?
+            .downcast_ref::<CachedLoad<A::Output>>()?
+            .get()
+    }
+
     pub(crate) fn asset_entry<A: Asset>(&mut self, source: &A::Source) -> &CachedLoad<A::Output> {
         let asset_id = (TypeId::of::<A>(), hash(source));
         if !self.loading_assets.contains_key(&asset_id) {
@@ -5400,6 +5423,32 @@ mod test {
                 file!()
             )));
         });
+    }
+
+    #[gpui::test]
+    fn windows_redraw_when_a_desktop_setting_changes(cx: &mut TestAppContext) {
+        let renders = Rc::new(Cell::new(0));
+        let (_, mut cx) = cx.add_window_view(|_, _| RenderCounter(renders.clone()));
+        let changes: [fn(&mut Window, &mut crate::App); 2] = [
+            |window, cx| window.button_layout_changed(cx),
+            |_, cx| {
+                cx.text_scale_factor_observers
+                    .clone()
+                    .retain(|callback| callback(cx))
+            },
+        ];
+        let redraws = changes.map(|change| {
+            cx.run_until_parked_with_frame();
+            renders.set(0);
+            cx.update(change);
+            cx.run_until_parked_with_frame();
+            renders.get()
+        });
+        assert_eq!(
+            redraws,
+            [1, 1],
+            "after a button layout and a text scale change"
+        );
     }
 
     struct RenderCounter(Rc<Cell<usize>>);

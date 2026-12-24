@@ -4313,6 +4313,7 @@ impl Window {
     }
 
     pub(crate) fn button_layout_changed(&mut self, cx: &mut App) {
+        self.refresh();
         self.button_layout_observers
             .clone()
             .retain(|callback| callback(self, cx));
@@ -4957,7 +4958,9 @@ impl Window {
 
     /// Releases any active pointer capture.
     pub fn release_pointer(&mut self) {
-        self.captured_hitbox = None;
+        if self.captured_hitbox.take().is_some() {
+            self.refresh();
+        }
     }
 
     /// Returns the hitbox that has captured the pointer, if any.
@@ -8817,6 +8820,7 @@ impl Window {
                 scroll_wheel.modifiers = self.modifiers;
                 self.mouse_position = scroll_wheel.position;
                 cx.propagate();
+                self.default_prevented = false;
                 self.dispatch_mouse_event(&scroll_wheel, cx);
             }
             RecognizedTouchGesture::Tap { mut down, mut up } => {
@@ -8826,7 +8830,10 @@ impl Window {
                 cx.propagate();
                 self.dispatch_mouse_event(&down, cx);
                 cx.propagate();
+                // The platform gets one result for the whole tap.
+                let press_prevented = mem::replace(&mut self.default_prevented, false);
                 self.dispatch_mouse_event(&up, cx);
+                self.default_prevented |= press_prevented;
             }
             RecognizedTouchGesture::TouchDrag(touch_drag) => {
                 self.mouse_position = touch_drag.start_position;
@@ -8999,6 +9006,8 @@ impl Window {
         let scrolls_beside_pointer = self.follow_scroll_gesture(event, cx);
         self.locked_scroll_axis = None;
 
+        let had_capture = self.captured_hitbox.is_some();
+
         // Capture phase, events bubble from back to front. Handlers for this phase are used for
         // special purposes, such as detecting events outside of a given Bounds.
         self.dispatch_mouse_listeners_capture(root, event, cx);
@@ -9061,6 +9070,11 @@ impl Window {
         // Runs after the listeners so that a drag they start takes effect in this event. Resolving
         // the cursor any earlier would briefly select whatever is under the pointer instead.
         self.reset_cursor_style(cx);
+
+        // The hitbox was hovered wherever the pointer was, and no mouse move reports the change.
+        if had_capture && self.captured_hitbox.is_none() {
+            self.refresh();
+        }
     }
 
     fn dispatch_mouse_listeners_capture(
@@ -9762,6 +9776,7 @@ impl Window {
         let keystroke_count = replay.prefix.len() + 1;
         let flags = key_flags[keystroke_count - 1];
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
+        let default_prevented = self.default_prevented;
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
         let context_stack = self.context_stack();
 
@@ -9807,6 +9822,9 @@ impl Window {
         key_flags.remove(0);
         if flags.is_key_down {
             self.dispatch_key_down_up_event(&event, &dispatch_path, cx);
+            // The key dispatched next has a default of its own, which an interceptor may have
+            // prevented already.
+            self.default_prevented = default_prevented;
             if !cx.is_propagating() {
                 return;
             }
@@ -16345,6 +16363,87 @@ mod tests {
     }
 
     #[gpui::test]
+    fn tap_release_is_not_prevented_by_its_press(cx: &mut TestAppContext) {
+        struct TapTarget {
+            focus_handle: FocusHandle,
+            releases: Rc<RefCell<Vec<bool>>>,
+        }
+
+        impl Render for TapTarget {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let releases = self.releases.clone();
+                div()
+                    .size_full()
+                    .track_focus(&self.focus_handle)
+                    .on_mouse_up(MouseButton::Left, move |_, window, _| {
+                        releases.borrow_mut().push(window.default_prevented())
+                    })
+            }
+        }
+
+        let releases = Rc::new(RefCell::new(Vec::new()));
+        let (_, mut cx) = cx.add_window_view(|_, cx| TapTarget {
+            focus_handle: cx.focus_handle(),
+            releases: releases.clone(),
+        });
+
+        let position = point(px(10.), px(10.));
+        cx.simulate_click(position, Default::default());
+        for phase in [TouchPhase::Started, TouchPhase::Ended] {
+            cx.simulate_event(TouchEvent {
+                id: TouchId(1),
+                phase,
+                position,
+                ..Default::default()
+            });
+        }
+        assert_eq!(*releases.borrow(), [false, false]);
+    }
+
+    #[gpui::test]
+    fn a_fling_step_is_not_prevented_before_it_is_dispatched(cx: &mut TestAppContext) {
+        struct Page(Rc<RefCell<Vec<bool>>>);
+
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let scrolls = self.0.clone();
+                div().size_full().on_scroll(move |_, window, _| {
+                    scrolls.borrow_mut().push(window.default_prevented());
+                    window.prevent_default();
+                    window.refresh();
+                })
+            }
+        }
+
+        let scrolls = Rc::new(RefCell::new(Vec::new()));
+        let (_, mut cx) = cx.add_window_view(|_, _| Page(scrolls.clone()));
+        let started = cx.executor().now() - Duration::from_millis(80);
+        for (step, y) in [300., 267., 234., 201., 200.].into_iter().enumerate() {
+            cx.simulate_event(TouchEvent {
+                id: TouchId(1),
+                phase: match step {
+                    0 => TouchPhase::Started,
+                    4 => TouchPhase::Ended,
+                    _ => TouchPhase::Moved,
+                },
+                position: point(px(100.), px(y)),
+                timestamp: Some(started + Duration::from_millis(20) * step as u32),
+                ..Default::default()
+            });
+        }
+        let dragged = scrolls.take();
+        assert!(!dragged.is_empty() && !dragged.contains(&true));
+
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.update(|window, cx| {
+            for callback in window.next_frame_callbacks.take() {
+                callback(window, cx);
+            }
+        });
+        assert_eq!(scrolls.take(), [false]);
+    }
+
+    #[gpui::test]
     fn stale_default_prevention_does_not_claim_long_press(cx: &mut TestAppContext) {
         let phases = Rc::new(RefCell::new(Vec::new()));
         let window = cx.add_window({
@@ -16366,6 +16465,61 @@ mod tests {
         dispatch_touch(window, cx, TouchId(1), TouchPhase::Moved, 2.);
 
         assert_eq!(phases.borrow().as_slice(), [TouchPhase::Started]);
+    }
+
+    #[gpui::test]
+    fn releasing_a_captured_pointer_updates_hover(cx: &mut TestAppContext) {
+        struct Thumb {
+            painted_hovered: Rc<Cell<bool>>,
+        }
+
+        impl Render for Thumb {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let painted_hovered = self.painted_hovered.clone();
+                canvas(
+                    |bounds, window, _| window.insert_hitbox(bounds, crate::HitboxBehavior::Normal),
+                    move |_, hitbox, window, _| {
+                        // Every frame has a new hitbox.
+                        if window.captured_hitbox().is_some() {
+                            window.capture_pointer(hitbox.id);
+                        }
+                        painted_hovered.set(hitbox.is_hovered(window));
+                        window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _| {
+                            if phase.bubble() && hitbox.is_hovered(window) {
+                                window.capture_pointer(hitbox.id);
+                            }
+                        });
+                    },
+                )
+                .size(px(50.))
+            }
+        }
+
+        let painted_hovered = Rc::new(Cell::new(false));
+        let (view, mut cx) = cx.add_window_view(|_, _| Thumb {
+            painted_hovered: painted_hovered.clone(),
+        });
+        let inside = point(px(10.), px(10.));
+        let outside = point(px(200.), px(10.));
+        let none = crate::Modifiers::none();
+
+        for release_early in [false, true] {
+            cx.simulate_mouse_move(inside, None, none);
+            cx.simulate_mouse_down(inside, MouseButton::Left, none);
+            cx.simulate_mouse_move(outside, Some(MouseButton::Left), none);
+            view.update(&mut cx, |_, cx| cx.notify());
+            cx.run_until_parked_with_frame();
+            assert!(painted_hovered.get());
+
+            if release_early {
+                cx.update(|window, _| window.release_pointer());
+            } else {
+                cx.simulate_mouse_up(outside, MouseButton::Left, none);
+            }
+            cx.run_until_parked_with_frame();
+            assert!(!painted_hovered.get(), "release_early: {release_early}");
+            cx.simulate_mouse_up(outside, MouseButton::Left, none);
+        }
     }
 
     #[gpui::test]

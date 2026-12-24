@@ -755,6 +755,8 @@ struct WgpuRendererCore {
     pipeline_compilations: u64,
     uses_texture_instance_data: bool,
     rendering_params: RenderingParameters,
+    /// Whether the target is a window that nothing behind it shows through.
+    is_opaque: bool,
     is_bgr: bool,
     gamma_dirty: bool,
     dual_source_blending: bool,
@@ -801,6 +803,8 @@ pub struct WgpuRenderer {
     atlas: Rc<WgpuAtlas>,
     transparent_alpha_mode: wgpu::CompositeAlphaMode,
     opaque_alpha_mode: wgpu::CompositeAlphaMode,
+    /// What the window asked for, because a surface can have one alpha mode for both.
+    transparent: bool,
     max_texture_size: u32,
     is_bgr: bool,
     failed_frame_count: u32,
@@ -1162,6 +1166,7 @@ impl WgpuRenderer {
             atlas,
             transparent_alpha_mode,
             opaque_alpha_mode,
+            transparent: config.transparent,
             max_texture_size,
             is_bgr: false,
             failed_frame_count: 0,
@@ -1886,11 +1891,12 @@ impl WgpuRenderer {
         } else {
             self.opaque_alpha_mode
         };
-        if new_alpha_mode == self.surface_config.alpha_mode {
+        if new_alpha_mode == self.surface_config.alpha_mode && transparent == self.transparent {
             return;
         }
         self.shown = None;
         self.surface_config.alpha_mode = new_alpha_mode;
+        self.transparent = transparent;
         let format = SurfaceFormats::of(&self.surface_config).view;
 
         let Some(core) = self.core_mut() else {
@@ -1978,6 +1984,7 @@ impl WgpuRenderer {
         let core = self
             .core_mut()
             .context("render_to_image unavailable without GPU resources")?;
+        core.is_opaque = opaque;
         let target = core.create_render_target(size);
         let pixels = core
             .render_frame(
@@ -2053,14 +2060,20 @@ impl WgpuRenderer {
             self.failed_frame_count = 0;
         }
 
-        let frame = match surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                // Textures must be destroyed before the surface can be reconfigured.
-                drop(frame);
-                surface.configure(&core.resources.device, &self.surface_config);
-                return false;
-            }
+        let mut texture = surface.get_current_texture();
+        if matches!(
+            texture,
+            wgpu::CurrentSurfaceTexture::Suboptimal(_) | wgpu::CurrentSurfaceTexture::Outdated
+        ) {
+            // Textures must be destroyed before the surface can be reconfigured.
+            drop(texture);
+            surface.configure(&core.resources.device, &self.surface_config);
+            // This one is suboptimal too if the window is larger than a texture can be.
+            texture = surface.get_current_texture();
+        }
+        let frame = match texture {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 surface.configure(&core.resources.device, &self.surface_config);
                 return false;
@@ -2074,6 +2087,7 @@ impl WgpuRenderer {
             }
         };
 
+        core.is_opaque = !self.transparent;
         // The acquired texture is the authority on frame dimensions; the surface
         // configuration is only a request.
         let size = Size {
@@ -2258,6 +2272,7 @@ impl WgpuRendererCore {
             pipeline_compilations: 0,
             uses_texture_instance_data,
             rendering_params,
+            is_opaque: false,
             is_bgr: false,
             gamma_dirty: true,
             dual_source_blending,
@@ -2375,6 +2390,13 @@ impl WgpuRendererCore {
             "render target size {size:?} exceeds maximum texture dimension {}",
             self.max_texture_size
         );
+
+        // X11 compositors blend windows that have an alpha channel, whatever the alpha mode is.
+        let clear_color = if self.is_opaque {
+            wgpu::Color::BLACK
+        } else {
+            clear_color
+        };
 
         self.atlas.before_frame();
 
@@ -3919,6 +3941,7 @@ impl WgpuRenderer {
         self.surface_config.width = width;
         self.surface_config.height = height;
         self.surface_config.alpha_mode = alpha_mode;
+        self.transparent = config.transparent;
         if let Some(mode) = config.preferred_present_mode {
             self.surface_config.present_mode = mode;
         }
@@ -4042,6 +4065,7 @@ impl WgpuRenderer {
         self.atlas.handle_device_lost(context);
 
         let is_bgr = self.is_bgr;
+        let transparent = self.transparent;
         *self = Self::new_internal(
             Some(gpu_context.clone()),
             context,
@@ -4052,6 +4076,7 @@ impl WgpuRenderer {
             self.atlas.clone(),
         )?;
         self.set_subpixel_layout(is_bgr);
+        self.update_transparency(transparent);
 
         log::info!("GPU recovery complete");
         Ok(())

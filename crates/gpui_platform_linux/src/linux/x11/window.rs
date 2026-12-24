@@ -532,6 +532,8 @@ pub(crate) struct X11WindowState {
     /// The window was opened with `show: false` and is mapped when it is activated.
     hidden_until_activated: bool,
     hovered: bool,
+    /// Window managers don't manage pop-ups, so these get the focus only from the app.
+    override_redirect: bool,
     redraw_requested: bool,
     client_side_decorations_supported: bool,
     supports_net_moveresize_window: bool,
@@ -555,7 +557,9 @@ impl X11WindowState {
     }
 
     fn is_transparent(&self) -> bool {
-        self.background_appearance != WindowBackgroundAppearance::Opaque
+        // What an app draws for client decorations includes shadows and round corners.
+        self.decorations == WindowDecorations::Client
+            || self.background_appearance != WindowBackgroundAppearance::Opaque
     }
 
     fn update_transparency(&mut self) {
@@ -1072,7 +1076,7 @@ impl X11WindowState {
                     // the sizes are immediately invalidated.
                     size: render_extent(xcb.get_geometry(x_window))?,
                     // We set it to transparent by default, even if we have client-side
-                    // decorations, since those seem to work on X11 even without `true` here.
+                    // decorations, since an app requests those after it opened the window.
                     // If the window appearance changes, then the renderer will get updated
                     // too
                     transparent: false,
@@ -1172,6 +1176,7 @@ impl X11WindowState {
                 focused: false,
                 hidden_until_activated: !params.show,
                 hovered: false,
+                override_redirect: params.kind == WindowKind::PopUp,
                 redraw_requested: false,
                 appearance,
                 handle,
@@ -1446,6 +1451,12 @@ impl X11Window {
             || "X11 QueryPointer before move/resize of window failed.",
             self.0.xcb.query_pointer(self.0.x_window),
         )?;
+        // Without a button to release, the window would follow the pointer until the next click.
+        let buttons =
+            xproto::KeyButMask::BUTTON1 | xproto::KeyButMask::BUTTON2 | xproto::KeyButMask::BUTTON3;
+        if !pointer.mask.intersects(buttons) {
+            return Ok(());
+        }
         let message = ClientMessageEvent::new(
             32,
             self.0.x_window,
@@ -1486,10 +1497,16 @@ impl X11WindowStatePtr {
         let state = self.state.borrow_mut();
         if event.atom == state.atoms._NET_WM_STATE {
             let was_fullscreen = state.wm_state.fullscreen;
+            let was_vertical = state.wm_state.maximized_vertical;
+            let was_horizontal = state.wm_state.maximized_horizontal;
             self.set_wm_properties(state)?;
             if self.state.borrow().wm_state.fullscreen != was_fullscreen {
                 self.notify_resize();
             }
+            // The app draws other decorations at tiled edges, even if the size stays the same.
+            let mut state = self.state.borrow_mut();
+            state.redraw_requested |= state.wm_state.maximized_vertical != was_vertical
+                || state.wm_state.maximized_horizontal != was_horizontal;
         } else if event.atom == state.atoms._GTK_EDGE_CONSTRAINTS {
             self.set_edge_constraints(state)?;
         }
@@ -2344,6 +2361,17 @@ impl PlatformWindow for X11Window {
                 message,
             )
             .log_err();
+        if self.0.state.borrow().override_redirect {
+            check_reply(
+                || "X11 SetInputFocus to activate a pop-up failed.",
+                self.0.xcb.set_input_focus(
+                    xproto::InputFocus::PARENT,
+                    self.0.x_window,
+                    x11rb::CURRENT_TIME,
+                ),
+            )
+            .log_err();
+        }
         xcb_flush(&self.0.xcb);
     }
 
@@ -2893,6 +2921,7 @@ impl PlatformWindow for X11Window {
     fn play_system_bell(&self) {
         // Volume 0% means don't increase or decrease from system volume
         let _ = self.0.xcb.bell(0);
+        xcb_flush(&self.0.xcb);
     }
 
     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
@@ -2980,6 +3009,9 @@ fn blur_region(size: Size<u32>, [left, right, top, bottom]: [u32; 4]) -> Vec<u32
     let height = size.height.saturating_sub(top + bottom);
     vec![left, top, width, height]
 }
+
+#[cfg(test)]
+mod window_manager_tests;
 
 #[cfg(test)]
 mod tests {

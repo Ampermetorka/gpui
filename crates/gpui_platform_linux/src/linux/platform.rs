@@ -794,6 +794,8 @@ impl Platform for LinuxPlatform {
         // Pass dynamic values as positional parameters to avoid shell interpolation issues.
         let script = r#"
             while kill -0 "$0" 2>/dev/null; do
+                # The process stays as a zombie until its parent waits for it.
+                grep -q "^State:[[:space:]]*Z" "/proc/$0/status" 2>/dev/null && break
                 sleep 0.1
             done
 
@@ -807,7 +809,7 @@ impl Platform for LinuxPlatform {
             reason = "We are restarting ourselves, using std command thus is fine"
         )]
         let restart_process = new_std_command("/usr/bin/env")
-            .arg("bash")
+            .arg("sh")
             .arg("-c")
             .arg(script)
             .arg(&app_pid)
@@ -1011,6 +1013,12 @@ impl Platform for LinuxPlatform {
         self.foreground_executor()
             .background_executor()
             .spawn(async move {
+                #[cfg(any(feature = "wayland", feature = "x11"))]
+                if !has_program("xdg-open") {
+                    let environment = environment.unwrap_or_else(GraphicalEnvironment::detect);
+                    run_open_commands(path.as_os_str(), None, &environment).await;
+                    return;
+                }
                 let mut command = new_std_command("xdg-open");
                 command.arg(path);
                 if let Some(mut token) = activation_token
@@ -1272,6 +1280,12 @@ async fn run_open_commands(
 }
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
+fn has_program(name: &str) -> bool {
+    let search_path = env::var_os("PATH").unwrap_or_default();
+    env::split_paths(&search_path).any(|directory| directory.join(name).is_file())
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) fn open_uri_internal(
     executor: BackgroundExecutor,
     uri: &str,
@@ -1334,6 +1348,23 @@ pub(super) fn reveal_path_internal(
 ) {
     executor
         .spawn(async move {
+            // The portal takes files and folders that the user may read. Opening a named pipe for it
+            // would wait for a writer.
+            let is_file_or_folder = std::fs::metadata(&path)
+                .is_ok_and(|metadata| metadata.is_file() || metadata.is_dir());
+            if !is_file_or_folder || File::open(&path).is_err() {
+                let folder = path
+                    .parent()
+                    .filter(|folder| !folder.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                run_open_commands(
+                    folder.as_os_str(),
+                    activation_token.as_deref(),
+                    &environment,
+                )
+                .await;
+                return;
+            }
             if let Some(dir) = File::open(path.clone()).log_err() {
                 match ashpd::desktop::open_uri::OpenDirectoryRequest::default()
                     .activation_token(activation_token.clone().map(ashpd::ActivationToken::from))
@@ -1939,7 +1970,19 @@ pub(super) fn keystroke_from_xkb(
             } else if let Some(key_en) = guess_ascii(keycode, modifiers.shift) {
                 String::from(key_en)
             } else {
-                name
+                // A key without a US symbol is named after the character it types, such as `ü`.
+                // `ß` keeps its name, because it types another symbol with Shift.
+                let mut characters = key_utf8.chars();
+                match (characters.next(), characters.next()) {
+                    (Some(character), None)
+                        if !character.is_whitespace()
+                            && !character.is_control()
+                            && character.to_uppercase().count() == 1 =>
+                    {
+                        character.to_lowercase().collect()
+                    }
+                    _ => name,
+                }
             }
         }
     };
@@ -2916,6 +2959,49 @@ mod tests {
                 .collect();
             let expected = [first, "2", "3", "4", "5", "6", "7", "8", "9", "0"];
             assert_eq!(keys, expected, "{layouts}");
+        }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn keys_without_a_us_symbol_are_named_after_their_character() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        for (layout, key_name, binding, held_names) in [
+            ("hu", "AE11", "alt-ü", &[xkb::MOD_NAME_ALT][..]),
+            (
+                "hu",
+                "AE11",
+                "alt-shift-ü",
+                &[xkb::MOD_NAME_ALT, xkb::MOD_NAME_SHIFT],
+            ),
+            ("hu", "AE11", "ctrl-ü", &[xkb::MOD_NAME_CTRL]),
+            ("hu", "AE12", "alt-ó", &[xkb::MOD_NAME_ALT]),
+            ("is", "AE11", "alt-ö", &[xkb::MOD_NAME_ALT]),
+            ("es", "AE12", "alt-¡", &[xkb::MOD_NAME_ALT]),
+        ] {
+            let keymap = xkb::Keymap::new_from_names(
+                &context,
+                "",
+                "pc105",
+                layout,
+                "",
+                None,
+                xkb::COMPILE_NO_FLAGS,
+            )
+            .expect("test keymap should compile");
+            let mut state = State::new(&keymap);
+            let held = held_names
+                .iter()
+                .fold(0, |held, name| held | 1 << keymap.mod_get_index(name));
+            state.update_mask(held, 0, 0, 0, 0, 0);
+            let keycode = keymap.key_by_name(key_name).expect("the key exists");
+            let typed = keystroke_from_xkb(&state, modifiers_from_xkb(&state), keycode);
+            let binding = gpui::Keystroke::parse(binding).expect(binding);
+            assert_eq!(
+                (typed.key, typed.modifiers),
+                (binding.key, binding.modifiers),
+                "{layout} {key_name}"
+            );
         }
     }
 

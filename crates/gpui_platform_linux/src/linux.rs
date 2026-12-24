@@ -4,6 +4,10 @@ mod dispatcher;
 mod display_connection;
 mod keyboard;
 mod platform;
+#[cfg(all(test, any(feature = "wayland", feature = "x11")))]
+mod platform_open_tests;
+#[cfg(test)]
+mod platform_restart_tests;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod power;
 #[cfg(any(feature = "x11", feature = "wayland"))]
