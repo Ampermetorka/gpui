@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     fs::File,
     io::{ErrorKind, Write},
     os::fd::{AsRawFd, BorrowedFd, OwnedFd},
@@ -76,6 +77,7 @@ impl ReceiveData for ZwpPrimarySelectionOfferV1 {
 pub(crate) struct DataOffer<T: ReceiveData> {
     pub(super) inner: T,
     mime_types: Vec<String>,
+    stalled: Cell<bool>,
 }
 
 impl<T: ReceiveData> DataOffer<T> {
@@ -83,6 +85,7 @@ impl<T: ReceiveData> DataOffer<T> {
         Self {
             inner: offer,
             mime_types: Vec::new(),
+            stalled: Cell::new(false),
         }
     }
 
@@ -95,6 +98,9 @@ impl<T: ReceiveData> DataOffer<T> {
     }
 
     fn read_bytes(&self, connection: &Connection, mime_type: &str) -> Option<Vec<u8>> {
+        if self.stalled.get() {
+            return None;
+        }
         let pipe = Pipe::new().ok()?;
         self.inner.receive_data(mime_type.to_string(), unsafe {
             // SAFETY: The write end stays open through the receive request.
@@ -109,6 +115,7 @@ impl<T: ReceiveData> DataOffer<T> {
             Ok(bytes) => Some(bytes),
             Err(err) => {
                 log::error!("error reading clipboard pipe: {err:?}");
+                self.stalled.set(true);
                 None
             }
         }
@@ -405,6 +412,7 @@ impl Clipboard {
         if let Some(cached) = self.cached_read.clone() {
             return Some(cached);
         }
+        offer.stalled.set(false);
 
         if let Some(source) = self.offered_source(offer)
             && let Some(item) = self.source_contents(source)
@@ -432,6 +440,7 @@ impl Clipboard {
         if let Some(cached) = self.cached_primary_read.clone() {
             return Some(cached);
         }
+        offer.stalled.set(false);
 
         if offer.has_mime_type(&self.self_mime) {
             return self.primary_contents.clone();
@@ -485,6 +494,59 @@ impl Clipboard {
                 )
                 .log_err();
         }
+    }
+}
+
+#[cfg(test)]
+mod stalled_source_tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn a_stalled_source_ends_the_paste_but_not_the_next_one() {
+        #[derive(Default)]
+        struct Source {
+            thawed: Cell<bool>,
+            requests: std::cell::RefCell<Vec<(String, File)>>,
+        }
+
+        impl ReceiveData for Source {
+            fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+                let mut file = File::from(fd.try_clone_to_owned().unwrap());
+                file.write_all(b"text").unwrap();
+                if !self.thawed.get() {
+                    self.requests.borrow_mut().push((mime_type, file));
+                }
+            }
+        }
+
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let mut offer = DataOffer::new(Source::default());
+        for mime_type in [TEXT_MIME_TYPES[0], "image/png", "image/jpeg", "image/webp"] {
+            offer.add_mime_type(mime_type.into());
+        }
+        let preferences = ClipboardImagePreferences::new(&[]);
+        let paste = |offer: &DataOffer<Source>| {
+            offer.stalled.set(false);
+            offer
+                .read_text(&connection)
+                .or_else(|| offer.read_image(&connection, &preferences))
+        };
+
+        assert_eq!(paste(&offer), None);
+        let mut requests = offer.inner.requests.take();
+        assert_eq!(requests.len(), 1);
+        let (mime_type, file) = &mut requests[0];
+        assert_eq!(mime_type, TEXT_MIME_TYPES[0]);
+        let error = file.write_all(b"late").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+
+        offer.inner.thawed.set(true);
+        assert_eq!(
+            paste(&offer),
+            Some(ClipboardItem::new_string("text".into()))
+        );
     }
 }
 
