@@ -4153,6 +4153,39 @@ mod tests {
     }
 
     #[test]
+    fn fractional_scroll_at_large_valuator_positions() {
+        let mut pointer = PointerDeviceState {
+            horizontal: ScrollAxisState::default(),
+            vertical: scroll_data_to_axis_state(
+                &xinput::DeviceClassDataScroll {
+                    number: 3,
+                    scroll_type: xinput::ScrollType::VERTICAL,
+                    flags: xinput::ScrollFlags::default(),
+                    increment: xinput::Fp3232 {
+                        integral: 1,
+                        frac: 0,
+                    },
+                },
+                None,
+            ),
+        };
+        let mut motion = |step: u32| {
+            let mut event = xinput::MotionEvent::default();
+            event.valuator_mask = vec![1 << 3];
+            event.axisvalues = vec![xinput::Fp3232 {
+                integral: (1 << 21) + (step / 8) as i32,
+                frac: (step % 8) << 29,
+            }];
+            get_scroll_delta_and_update_state(&mut pointer, &event).map(|delta| delta.y)
+        };
+        assert_eq!(motion(0), None);
+        for step in 1..=8 {
+            assert_eq!(motion(step), Some(-SCROLL_LINES / 8.0));
+        }
+        assert_eq!(motion(7), Some(SCROLL_LINES / 8.0));
+    }
+
+    #[test]
     fn xdnd_enter_prefers_uri_list_for_inline_and_property_offers() {
         let source = 100;
         let destination = 200;

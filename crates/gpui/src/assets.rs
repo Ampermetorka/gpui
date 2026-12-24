@@ -1,17 +1,3 @@
-use crate::{DevicePixels, ImageFormat, ParsedSvg, Pixels, Result, SharedString, Size, size};
-use smallvec::SmallVec;
-
-use std::{
-    borrow::Cow,
-    fmt,
-    hash::Hash,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
-
 #[cfg(test)]
 mod failed_image_tests;
 mod image;
@@ -28,6 +14,20 @@ pub use image_cache::{
 };
 pub use image_loader::{ImageAssetLoader, ImageCacheError, ImgResourceLoader};
 pub use image_source::ImageSource;
+
+use crate::{DevicePixels, ImageFormat, ParsedSvg, Pixels, Result, SharedString, Size, size};
+use smallvec::SmallVec;
+
+use std::{
+    borrow::Cow,
+    fmt,
+    hash::Hash,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 /// Allocation limits a decoder must enforce before allocating pixel buffers.
 #[derive(Clone, Copy, Debug)]

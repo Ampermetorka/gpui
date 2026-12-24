@@ -199,6 +199,7 @@ impl fmt::Display for KeyBindingContextPredicate {
             Self::Identifier(name) => write!(f, "{name}"),
             Self::Equal(left, right) => write!(f, "{left} == {right}"),
             Self::NotEqual(left, right) => write!(f, "{left} != {right}"),
+            // `>` groups to the left, so only a nested child needs parentheses.
             Self::Descendant(parent, child) => match child.as_ref() {
                 Self::Descendant(..) => write!(f, "{parent} > ({child})"),
                 Self::Identifier(_)
@@ -1203,6 +1204,10 @@ mod tests {
                 "a || (b && c) || d",
             ),
             (
+                and(descendant(ident("a"), ident("b")), ident("c")),
+                "(a > b) && c",
+            ),
+            (
                 and(ident("a"), descendant(ident("b"), ident("c"))),
                 "a && (b > c)",
             ),
@@ -1211,12 +1216,16 @@ mod tests {
                 "(a > b) || c",
             ),
             (
-                descendant(ident("a"), descendant(ident("b"), ident("c"))),
-                "a > (b > c)",
+                or(ident("a"), descendant(ident("b"), ident("c"))),
+                "a || (b > c)",
             ),
             (
                 descendant(descendant(ident("a"), ident("b")), ident("c")),
                 "a > b > c",
+            ),
+            (
+                descendant(ident("a"), descendant(ident("b"), ident("c"))),
+                "a > (b > c)",
             ),
         ];
 

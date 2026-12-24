@@ -1841,6 +1841,47 @@ mod tests {
     }
 
     #[gpui::test]
+    fn svg_image_object_fit_uses_the_display_size(cx: &mut TestAppContext) {
+        // The SVG is 24x24, and is rasterized at twice that size.
+        let image = test_svg_image(cx);
+        let window = &mut cx.add_empty_window();
+        let cases: [(&str, fn() -> ObjectFit, Bounds<Pixels>); 2] = [
+            (
+                "none",
+                || ObjectFit::None,
+                Bounds::new(point(px(0.), px(0.)), size(px(24.), px(24.))),
+            ),
+            (
+                "scale down",
+                || ObjectFit::ScaleDown,
+                Bounds::new(point(px(3.), px(3.)), size(px(24.), px(24.))),
+            ),
+        ];
+        for (name, object_fit, expected) in cases {
+            let paint = |window: &mut crate::VisualTestContext| {
+                window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                    img(ImageSource::Render(image.clone()))
+                        .size(px(30.))
+                        .object_fit(object_fit())
+                        .into_any_element()
+                })
+            };
+            paint(window);
+            window.run_until_parked();
+            paint(window);
+            window.update(|window, _| {
+                let sprites = &window.rendered_frame.scene.polychrome_sprites;
+                let sprite = sprites.last().expect("the image should paint a sprite");
+                assert_eq!(
+                    sprite.bounds,
+                    expected.scale(window.scale_factor()),
+                    "{name}"
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
     fn image_object_fit_cover_clamps_corner_radii_to_visible_bounds(cx: &mut TestAppContext) {
         let mut window = cx.add_empty_window();
         window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {

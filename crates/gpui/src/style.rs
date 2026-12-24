@@ -864,6 +864,9 @@ impl From<Rgba> for HighlightStyle {
 }
 
 /// Combine and merge the highlights and ranges in the two iterators.
+///
+/// Where ranges overlap, later highlights are applied on top of earlier ones,
+/// and those in `b` on top of those in `a`.
 pub fn combine_highlights(
     a: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
     b: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
@@ -1378,6 +1381,23 @@ mod tests {
                 .collect::<Vec<_>>()
         });
         assert_eq!(factors, [[0.625], [0.625], [0.5], [1.]]);
+    }
+
+    #[test]
+    fn combine_highlights_applies_later_highlights_last() {
+        let colors = [red(), green(), blue(), yellow()];
+        for first in colors {
+            for second in colors {
+                for third in colors {
+                    let combined = combine_highlights(
+                        [(0..4, first.into()), (0..4, second.into())],
+                        [(0..4, third.into())],
+                    )
+                    .collect::<Vec<_>>();
+                    assert_eq!(combined, [(0..4, third.into())]);
+                }
+            }
+        }
     }
 
     #[test]

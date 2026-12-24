@@ -1,9 +1,8 @@
 use crate::{PlatformDispatcher, RunnableMeta};
-use async_task::Runnable;
 use futures::channel::oneshot;
 use gpui_scheduler::{
-    Clock, DedicatedExecutor, DedicatedOptions, LocalDispatch, Priority, Scheduler, SessionId,
-    ThreadPriority, Timer,
+    Clock, DedicatedExecutor, DedicatedOptions, LocalDispatch, Priority, Runnable, RunnableBuilder,
+    Scheduler, SessionId, Timer,
 };
 use gpui_scheduler::{Instant, SystemTime};
 #[cfg(not(target_family = "wasm"))]
@@ -140,17 +139,6 @@ impl Scheduler for PlatformScheduler {
         self.dispatcher.dispatch_blocking(runnable);
     }
 
-    fn spawn_dedicated_thread(
-        &self,
-        name: String,
-        priority: ThreadPriority,
-        body: Box<dyn FnOnce() + Send>,
-    ) {
-        self.dispatcher
-            .spawn_dedicated_thread(name, priority, body)
-            .expect("failed to spawn dedicated thread");
-    }
-
     #[track_caller]
     fn timer(&self, duration: Duration) -> Timer {
         let (tx, rx) = oneshot::channel();
@@ -158,7 +146,7 @@ impl Scheduler for PlatformScheduler {
 
         // Create a runnable that will send the completion signal
         let location = std::panic::Location::caller();
-        let (runnable, _task) = async_task::Builder::new()
+        let (runnable, _task) = RunnableBuilder::new()
             .metadata(RunnableMeta {
                 location,
                 spawned: gpui_scheduler::SpawnTime(Instant::now()),
@@ -182,7 +170,11 @@ impl Scheduler for PlatformScheduler {
 
     fn start_dedicated_session(self: Arc<Self>, options: DedicatedOptions) -> DedicatedExecutor {
         let session_id = self.next_session_id();
-        DedicatedExecutor::start_thread(self, session_id, options)
+        DedicatedExecutor::start_thread(session_id, options, |name, priority, body| {
+            self.dispatcher
+                .spawn_dedicated_thread(name, priority, body)
+                .expect("failed to spawn dedicated thread")
+        })
     }
 }
 
@@ -205,7 +197,7 @@ impl Clock for PlatformClock {
 mod tests {
     use super::*;
     use crate::RunnableVariant;
-    use gpui_scheduler::BackgroundExecutor;
+    use gpui_scheduler::{BackgroundExecutor, ThreadPriority};
 
     #[derive(Default)]
     struct SmokeDispatcher {

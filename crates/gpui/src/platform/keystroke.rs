@@ -1260,4 +1260,24 @@ mod tests {
             assert!(parsed.is_err(), "{source:?} parsed as {parsed:?}");
         }
     }
+
+    #[test]
+    fn parses_dash_as_a_key() {
+        for (source, modifiers) in [
+            ("-", Modifiers::none()),
+            ("ctrl--", Modifiers::control()),
+            ("ctrl-shift--", Modifiers::control_shift()),
+        ] {
+            let keystroke = Keystroke::parse(source).unwrap();
+            assert_eq!(keystroke.key, "-", "{source}");
+            assert_eq!(keystroke.modifiers, modifiers, "{source}");
+        }
+    }
+
+    #[test]
+    fn rejects_a_dash_after_the_key() {
+        for source in ["a-", "ctrl-k-", "ctrl-k--", "enter-"] {
+            assert!(Keystroke::parse(source).is_err(), "parsed {source:?}");
+        }
+    }
 }

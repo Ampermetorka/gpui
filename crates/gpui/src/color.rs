@@ -44,9 +44,10 @@ pub fn swap_rgba_pa_to_bgra(color: &mut [u8]) {
 pub(crate) fn unpremultiply(color: &mut [u8]) {
     if color[3] > 0 && color[3] < 255 {
         let a = color[3] as f32 / 255.;
-        color[0] = (color[0] as f32 / a).round() as u8;
-        color[1] = (color[1] as f32 / a).round() as u8;
-        color[2] = (color[2] as f32 / a).round() as u8;
+        // Not `round()`, since SSE2 has no rounding instruction.
+        color[0] = (color[0] as f32 / a + 0.5) as u8;
+        color[1] = (color[1] as f32 / a + 0.5) as u8;
+        color[2] = (color[2] as f32 / a + 0.5) as u8;
     }
 }
 
@@ -1362,6 +1363,33 @@ mod tests {
             ..rgb(0x000000)
         };
         assert_eq!(u32::from(overshot), 0x00ff00ff);
+    }
+
+    #[test]
+    fn test_hex_round_trips_through_hsla() {
+        for hex in [0x3b82f6ff, 0x000001ff, 0xf5f5f5ff, 0x12345678] {
+            assert_eq!(u32::from(Rgba::from(Hsla::from(rgba(hex)))), hex);
+        }
+    }
+
+    #[test]
+    fn test_hex_saturates_out_of_range_channels() {
+        let color = Rgba {
+            r: 1.5,
+            g: -0.5,
+            b: 0.0,
+            a: 1.0,
+        };
+        assert_eq!(u32::from(color), 0xff0000ff);
+    }
+
+    #[test]
+    fn test_unpremultiply_keeps_white() {
+        for alpha in 1..=u8::MAX {
+            let mut pixel = [alpha; 4];
+            unpremultiply(&mut pixel);
+            assert_eq!(pixel, [u8::MAX, u8::MAX, u8::MAX, alpha]);
+        }
     }
 
     #[test]

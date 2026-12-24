@@ -574,9 +574,9 @@ fn restart_command(powershell: &str, script: &str) -> std::process::Command {
     command
 }
 
-pub(crate) fn encode_arguments(arguments: &[OsString]) -> OsString {
-    // `Start-Process` and shell links take a single native command line, so quote each argument
-    // according to the Windows argv parsing rules.
+/// Joins arguments into a single native command line, quoting each one according to the Windows argv
+/// parsing rules.
+pub(crate) fn encode_arguments(arguments: &[impl AsRef<OsStr>]) -> OsString {
     let mut encoded = Vec::new();
 
     for (index, argument) in arguments.iter().enumerate() {
@@ -586,7 +586,7 @@ pub(crate) fn encode_arguments(arguments: &[OsString]) -> OsString {
         encoded.push(b'"' as u16);
 
         let mut backslash_count = 0;
-        for code_unit in argument.encode_wide() {
+        for code_unit in argument.as_ref().encode_wide() {
             if code_unit == b'\\' as u16 {
                 backslash_count += 1;
             } else {
@@ -778,6 +778,7 @@ impl Platform for WindowsPlatform {
         self.foreground_executor
             .spawn(async move {
                 let mut command = restart_command(&powershell, script);
+                // `Start-Process` accepts a single native command line.
                 let arguments = encode_arguments(&arguments);
                 command
                     .env("GPUI_RESTART_PID", pid.to_string())
@@ -2835,7 +2836,7 @@ mod tests {
 
     #[test]
     fn test_encode_arguments() {
-        assert_eq!(encode_arguments(&[]), OsStr::new(""));
+        assert_eq!(encode_arguments(&[] as &[OsString]), OsStr::new(""));
         assert_eq!(
             encode_arguments(&[
                 OsString::from("--user-data-dir"),

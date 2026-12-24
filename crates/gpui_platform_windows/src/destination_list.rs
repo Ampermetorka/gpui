@@ -292,11 +292,7 @@ fn add_recent_folders(
 }
 
 fn recent_folder_arguments(folder_path: &[PathBuf]) -> HSTRING {
-    let arguments: Vec<OsString> = folder_path
-        .iter()
-        .map(|path| path.as_os_str().to_owned())
-        .collect();
-    HSTRING::from(encode_arguments(&arguments).as_os_str())
+    HSTRING::from(encode_arguments(folder_path))
 }
 
 fn create_shell_link(
@@ -532,9 +528,9 @@ mod category_tests {
     use smallvec::smallvec;
     use windows::{
         Win32::{
-            Foundation::{E_FAIL, E_NOTIMPL},
+            Foundation::{E_FAIL, E_NOTIMPL, HLOCAL, LocalFree, S_OK},
             System::Com::COINIT_MULTITHREADED,
-            UI::Shell::{ICustomDestinationList_Impl, KNOWNDESTCATEGORY},
+            UI::Shell::{CommandLineToArgvW, ICustomDestinationList_Impl, KNOWNDESTCATEGORY},
         },
         core::{HRESULT, PCWSTR, Ref, Result, implement},
     };
@@ -542,16 +538,30 @@ mod category_tests {
     use super::*;
     use crate::util::ComApartment;
 
-    /// A destination list that refuses custom categories and records what it accepts.
+    /// A destination list that answers custom categories with `category_result` and records what it
+    /// accepts.
     #[implement(ICustomDestinationList)]
-    struct RefusingList {
-        error: HRESULT,
+    struct FakeList {
+        category_result: HRESULT,
         accepted: Rc<RefCell<Vec<String>>>,
     }
 
-    impl ICustomDestinationList_Impl for RefusingList_Impl {
-        fn AppendCategory(&self, _: &PCWSTR, _: Ref<IObjectArray>) -> Result<()> {
-            Err(self.error.into())
+    impl ICustomDestinationList_Impl for FakeList_Impl {
+        fn AppendCategory(&self, _: &PCWSTR, links: Ref<IObjectArray>) -> Result<()> {
+            self.category_result.ok()?;
+            let links = links.ok()?;
+            // SAFETY: The caller passes a live array of shell links.
+            for index in 0..unsafe { links.GetCount()? } {
+                let mut arguments = [0; 1024];
+                unsafe {
+                    let link: IShellLinkW = links.GetAt(index)?;
+                    link.GetArguments(&mut arguments)?;
+                }
+                self.accepted
+                    .borrow_mut()
+                    .push(format!("{:?}", parse_arguments(&arguments)));
+            }
+            Ok(())
         }
 
         fn AddUserTasks(&self, tasks: Ref<IObjectArray>) -> Result<()> {
@@ -591,35 +601,67 @@ mod category_tests {
         }
     }
 
-    fn fill_refusing_list(error: HRESULT) -> (anyhow::Result<()>, Vec<String>) {
+    /// The arguments an app started with this null-terminated command line receives.
+    fn parse_arguments(arguments: &[u16]) -> Vec<String> {
+        let command_line = [&*HSTRING::from("app.exe "), arguments].concat();
+        let mut count = 0;
+        // SAFETY: The command line is null-terminated. The returned array holds `count` strings and
+        // is freed after they're copied.
+        unsafe {
+            let parsed = CommandLineToArgvW(PCWSTR(command_line.as_ptr()), &mut count);
+            assert!(!parsed.is_null());
+            let arguments = std::slice::from_raw_parts(parsed, count as usize)[1..]
+                .iter()
+                .map(|argument| argument.to_string().unwrap())
+                .collect();
+            LocalFree(Some(HLOCAL(parsed.cast())));
+            arguments
+        }
+    }
+
+    fn fill_fake_list(
+        category_result: HRESULT,
+        folders: SmallVec<[PathBuf; 2]>,
+    ) -> (anyhow::Result<()>, Vec<String>) {
         let accepted = Rc::new(RefCell::new(Vec::new()));
-        let list = RefusingList {
-            error,
+        let list = FakeList {
+            category_result,
             accepted: accepted.clone(),
         }
         .into();
-        let result = fill_destination_list(
-            &list,
-            &[smallvec![PathBuf::from(r"C:\code\project")]],
-            &["New Window".into()],
-            &Vec::new(),
-        );
+        let result = fill_destination_list(&list, &[folders], &["New Window".into()], &Vec::new());
         (result, accepted.take())
     }
 
     #[test]
     fn dock_menu_is_kept_when_recent_items_are_turned_off() -> anyhow::Result<()> {
         let _apartment = ComApartment::new(COINIT_MULTITHREADED)?;
-        let (result, accepted) = fill_refusing_list(E_ACCESSDENIED);
+        let (result, accepted) = fill_fake_list(E_ACCESSDENIED, smallvec![r"C:\code".into()]);
         result?;
         assert_eq!(accepted, ["1 tasks", "commit"]);
         Ok(())
     }
 
     #[test]
+    fn recent_folders_open_with_their_exact_paths() -> anyhow::Result<()> {
+        let _apartment = ComApartment::new(COINIT_MULTITHREADED)?;
+        for folders in [
+            vec![r"C:\my code\project"],
+            vec![r"D:\"],
+            vec![r"D:\", r"\\server\share\", r"C:\code"],
+        ] {
+            let (result, accepted) =
+                fill_fake_list(S_OK, folders.iter().map(PathBuf::from).collect());
+            result?;
+            assert_eq!(accepted, [&format!("{folders:?}"), "1 tasks", "commit"]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn other_category_errors_are_reported() -> anyhow::Result<()> {
         let _apartment = ComApartment::new(COINIT_MULTITHREADED)?;
-        let (result, accepted) = fill_refusing_list(E_FAIL);
+        let (result, accepted) = fill_fake_list(E_FAIL, smallvec![r"C:\code".into()]);
         assert!(result.is_err());
         assert!(accepted.is_empty(), "{accepted:?}");
         Ok(())

@@ -1,3 +1,33 @@
+pub(crate) mod a11y;
+mod dispatch;
+#[cfg(test)]
+mod dispatch_node_tests;
+mod focus;
+mod frame_records;
+mod hover_readers;
+mod image_atlas;
+mod native_view;
+mod painted_lines;
+mod prompts;
+#[cfg(test)]
+mod redraw_tests;
+mod replay;
+#[cfg(test)]
+mod scroll_tests;
+mod style;
+mod tab_reveal;
+mod tab_stop;
+mod waiting_text;
+
+pub use a11y::A11ySubtreeBuilder;
+pub(crate) use focus::FocusGeneration;
+pub use focus::{FocusOutEvent, Focusable};
+pub use native_view::NativeView;
+pub use prompts::*;
+pub(crate) use replay::PrepaintedView;
+#[cfg(debug_assertions)]
+pub use style::DebugBelow;
+
 #[cfg(feature = "profiler")]
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -79,41 +109,13 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(crate) mod a11y;
-mod dispatch;
-#[cfg(test)]
-mod dispatch_node_tests;
-mod focus;
-mod frame_records;
-mod hover_readers;
-mod image_atlas;
-mod native_view;
-mod painted_lines;
-mod prompts;
-#[cfg(test)]
-mod redraw_tests;
-mod replay;
-#[cfg(test)]
-mod scroll_tests;
-mod style;
-mod tab_reveal;
-mod tab_stop;
-mod waiting_text;
-
-pub use a11y::A11ySubtreeBuilder;
 use focus::AnyWindowFocusListener;
-pub(crate) use focus::FocusGeneration;
-pub use focus::{FocusOutEvent, Focusable};
 use frame_records::{
     CheckoutSlot, DeferredDrawId, DragOverHoverBinding, ElementStateId, FrameRecordId,
     FrameRecords, FrameRecordsCheckpoint, FreedRecords,
 };
 use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
-pub use native_view::NativeView;
 use native_view::NativeViewState;
-pub(crate) use replay::PrepaintedView;
-#[cfg(debug_assertions)]
-pub use style::DebugBelow;
 use tab_stop::TabStopMap;
 
 use self::a11y::A11y;
@@ -123,7 +125,6 @@ use crate::util::{
     ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
     round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel,
 };
-pub use prompts::*;
 
 /// Default window size used when no explicit size is provided.
 pub const DEFAULT_WINDOW_SIZE: Size<Pixels> = size(px(1536.), px(1095.));
@@ -1705,6 +1706,19 @@ pub(crate) struct PreparedGlyphRun {
     color: Hsla,
     /// Without a glyph and its subpixel variant.
     params: RenderGlyphParams,
+}
+
+/// The radius of a shadow's corner whose edges are `spread` outside the element's, as in
+/// [CSS](https://drafts.csswg.org/css-backgrounds/#shadow-shape).
+fn spread_corner_radius(radius: Pixels, spread: Pixels) -> Pixels {
+    // A radius smaller than the spread grows by less, so that sharp corners stay sharp.
+    let growth = if radius < spread {
+        1. + (radius / spread - 1.).powi(3)
+    } else {
+        1.
+    };
+    // A negative radius would break the SDF in the shader.
+    (radius + spread * growth).max(Pixels::ZERO)
 }
 
 /// Subpixel text needs both platform support and an opaque background to blend against.
@@ -4382,7 +4396,8 @@ impl Window {
             target_os = "macos",
             target_os = "windows",
             target_os = "linux",
-            target_os = "freebsd"
+            target_os = "freebsd",
+            target_family = "wasm"
         )) {
             self.hovered.get()
         } else {
@@ -6824,7 +6839,8 @@ impl Window {
                 corner_radii: Corners::default(),
                 color,
                 shape_bounds,
-                shape_corner_radii: Self::spread_corner_radii(corner_radii, shadow.spread_radius)
+                shape_corner_radii: corner_radii
+                    .map(|radius| spread_corner_radius(*radius, shadow.spread_radius))
                     .scale(scale_factor),
                 inset: false.into(),
                 corner_curve: self.corner_curve,
@@ -6862,7 +6878,8 @@ impl Window {
                 continue;
             }
             let hole = (snapped_bounds + shadow.offset).dilate(-shadow.spread_radius);
-            let hole_corner_radii = Self::spread_corner_radii(corner_radii, -shadow.spread_radius);
+            let hole_corner_radii =
+                corner_radii.map(|radius| spread_corner_radius(*radius, -shadow.spread_radius));
             self.rendered_frame.insert_primitive(Shadow {
                 order: 0,
                 blur_radius: shadow.blur_radius.scale(scale_factor),
@@ -6877,24 +6894,6 @@ impl Window {
                 pad: 0,
             });
         }
-    }
-
-    /// The corner radii of a shadow's shape, once `spread` has moved its edges outward.
-    ///
-    /// As in CSS, the corners stay parallel to the element's, except that sharp corners
-    /// stay sharp and radii smaller than the spread grow less.
-    /// <https://drafts.csswg.org/css-backgrounds-3/#shadow-shape>
-    fn spread_corner_radii(corner_radii: Corners<Pixels>, spread: Pixels) -> Corners<Pixels> {
-        corner_radii.map(|&radius| {
-            let growth = if radius < spread {
-                1. + (radius / spread - 1.).powi(3)
-            } else {
-                1.
-            };
-            // Clamp at zero so a large negative spread can't produce negative radii,
-            // which would break the SDF in the shader.
-            (radius + spread * growth).max(Pixels::ZERO)
-        })
     }
 
     fn largest_border_interior(quad: &Quad) -> Bounds<ScaledPixels> {
@@ -8379,7 +8378,8 @@ impl Window {
     }
 
     fn reset_cursor_style(&self, cx: &mut App) {
-        if self.is_window_hovered() {
+        // The web cursor is set on the page body, so a focused page also changes it off the canvas.
+        if self.is_window_hovered() || (cfg!(target_family = "wasm") && self.is_window_active()) {
             // A drag can start before the next paint records its cursor in the frame.
             let style = cx
                 .active_drag_cursor_style()
@@ -17380,6 +17380,45 @@ mod tests {
                 [ScaledPixels(scale.floor()); 4],
                 "scale={scale}"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn test_shadow_spread_keeps_the_shape_of_corners(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let bounds = Bounds::new(point(px(30.), px(40.)), size(px(80.), px(80.)));
+            // Each case is the element's radius, how far the spread moves the edge
+            // outward, and the radius CSS gives the shadow.
+            for (radius, outward, expected) in [
+                (px(12.), px(0.), px(12.)),
+                (px(12.), px(8.), px(20.)),
+                (px(12.), px(-8.), px(4.)),
+                (px(12.), px(-16.), px(0.)),
+                (px(4.), px(8.), px(11.)),
+                (px(0.), px(8.), px(0.)),
+                (px(0.), px(-8.), px(0.)),
+            ] {
+                let radii = Corners::all(radius);
+                let shadow = crate::BoxShadow::new(px(0.), px(0.), crate::red());
+                window.clear_painted_scene();
+                window.paint_drop_shadows(bounds, radii, &[shadow.clone().spread_radius(outward)]);
+                window.paint_inset_shadows(
+                    bounds,
+                    radii,
+                    &[shadow.spread_radius(-outward).inset()],
+                );
+                let scale = window.scale_factor();
+                let shadows = &window.flatten_painted_scene().shadows;
+                assert_eq!(shadows.len(), 2);
+                for shadow in shadows {
+                    assert_eq!(
+                        shadow.shape_corner_radii,
+                        Corners::all(expected.scale(scale)),
+                        "scale={scale}, radius={radius:?}, outward={outward:?}, inset={}",
+                        shadow.inset.as_bool()
+                    );
+                }
+            }
         });
     }
 

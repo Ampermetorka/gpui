@@ -338,19 +338,13 @@ impl DedicatedBuilder {
         Fut::Output: Send + 'static,
     {
         let executor = self.scheduler.clone().start_dedicated_session(self.options);
-        // A simulated session lives in the scheduler's own queue. Retaining
-        // the scheduler there would form a cycle before the first poll.
-        let weak = Arc::downgrade(&self.scheduler);
-        let scheduler = (!self.scheduler.is_test()).then_some(self.scheduler);
+        let scheduler = self.scheduler;
         // The task outlives this executor, so submit it without tracking it.
         let session = &executor.session;
         let session_id = session.session_id;
         let location = Location::caller();
         let dispatch = session.dispatch.clone();
         let (runnable, task) = session.prepare(async move {
-            let scheduler = scheduler
-                .or_else(|| weak.upgrade())
-                .expect("test scheduler is polling its queue");
             let local =
                 LocalExecutor::new(session_id, scheduler, move |runnable| dispatch(runnable));
             thread_bound(f(local), location).await
@@ -616,12 +610,14 @@ impl DedicatedExecutor {
         Self::with_panic_target(session_id, dispatch, PanicTarget::TestScheduler)
     }
 
-    /// Starts a thread-backed session with an ID allocated by `scheduler`.
+    /// Starts a session on its own thread. `spawn_thread` receives the thread's
+    /// name, its priority to apply where supported, and the body to run on it.
+    /// It must not block until the body runs. Dropping the body cancels the work.
     /// The caller can submit work immediately, before the thread starts.
     pub fn start_thread(
-        scheduler: Arc<dyn Scheduler>,
         session_id: SessionId,
         options: DedicatedOptions,
+        spawn_thread: impl FnOnce(String, ThreadPriority, Box<dyn FnOnce() + Send>),
     ) -> Self {
         use futures::{StreamExt, channel::mpsc, executor::block_on};
         let DedicatedOptions { name, priority } = options;
@@ -631,7 +627,7 @@ impl DedicatedExecutor {
         let (sender, mut receiver) = mpsc::unbounded::<Runnable<RunnableMeta>>();
         let thread = Arc::new(OnceLock::new());
         let worker = thread.clone();
-        scheduler.spawn_dedicated_thread(
+        spawn_thread(
             name,
             priority,
             Box::new(move || {
@@ -748,7 +744,7 @@ impl<T> Task<T> {
         Task(TaskState::Ready(Some(val)))
     }
 
-    /// Creates a Task from an async_task::Task
+    /// Creates a Task from an [`AsyncTask`](crate::AsyncTask).
     pub fn from_async_task(task: async_task::Task<T, RunnableMeta>) -> Self {
         Task(TaskState::Spawned(task))
     }

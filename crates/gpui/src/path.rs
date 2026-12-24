@@ -1,15 +1,13 @@
 mod winding;
 
+pub(crate) use winding::PathTiles;
+
 use anyhow::{Error, bail};
 use etagere::euclid::{Point2D, Vector2D};
 use lyon_path::geom::{Angle, CubicBezierSegment, QuadraticBezierSegment, SvgArc};
-use lyon_path::math::{Vector, vector};
+use lyon_path::math::{Transform, Vector, vector};
 use lyon_path::traits::SvgPathBuilder;
-use lyon_path::{ArcFlags, Event, Polygon};
-pub(crate) use winding::PathTiles;
-
-pub use lyon_path::math::Transform;
-pub use lyon_path::{FillRule, LineCap, LineJoin};
+use lyon_path::{ArcFlags, Event, FillRule, LineCap, LineJoin, Polygon};
 
 use crate::{Bounds, Pixels, Point, ScaledPixels, point, px};
 use gpui_util::canonical_float_bits;

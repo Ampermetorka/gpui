@@ -1,11 +1,18 @@
 //! Observe the edits delivered to a focused text client, not the keyboard
 //! events used to produce them. Ranges in this interface count UTF-16 units.
 use super::{driver, input_window, test};
+use crate::macos::native_view;
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
     App, AsyncApp, Bounds, FocusHandle, InputHandler, Pixels, Point, UTF16Selection, Window,
     canvas, div, prelude::*,
 };
+use objc2::{
+    msg_send,
+    rc::{Retained, Weak, autoreleasepool},
+    runtime::AnyObject,
+};
+use objc2_foundation::{NSAttributedString, NSRange, NSString};
 
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
@@ -184,12 +191,9 @@ async fn composed_character_reaches_the_focused_text_client(cx: &mut AsyncApp) {
 
 #[test]
 async fn appkit_reports_the_range_of_each_returned_substring(cx: &mut AsyncApp) {
-    use objc2::{msg_send, rc::Retained};
-    use objc2_foundation::{NSAttributedString, NSRange, NSString};
-
     let (handle, _edits) = field(cx).await;
     let view = handle
-        .update(cx, |_, window, _| crate::macos::native_view(window))
+        .update(cx, |_, window, _| native_view(window))
         .unwrap();
     let text = NSString::from_str("🦀");
     let marked = NSRange::new(3, 2);
@@ -206,4 +210,24 @@ async fn appkit_reports_the_range_of_each_returned_substring(cx: &mut AsyncApp) 
         let result: Option<Retained<NSAttributedString>> = msg_send![&*view, attributedSubstringForProposedRange: marked, actualRange: std::ptr::null_mut::<NSRange>()];
         assert_eq!(result.unwrap().string(), text);
     }
+}
+
+#[test]
+async fn attributed_substring_is_autoreleased(cx: &mut AsyncApp) {
+    let (handle, _edits) = field(cx).await;
+    let view = handle
+        .update(cx, |_, window, _| native_view(window))
+        .unwrap();
+    let substring = autoreleasepool(|_| {
+        let text = NSString::from_str("hello");
+        let mut actual_range = NSRange::new(0, 0);
+        // SAFETY: GPUI's NSView implements these NSTextInputClient methods, and
+        // `actual_range` outlives the synchronous call.
+        let substring: Retained<AnyObject> = unsafe {
+            let _: () = msg_send![&*view, setMarkedText: &*text, selectedRange: NSRange::new(5, 0), replacementRange: NSRange::new(0, 0)];
+            msg_send![&*view, attributedSubstringForProposedRange: NSRange::new(0, 5), actualRange: &mut actual_range]
+        };
+        Weak::from_retained(&substring)
+    });
+    assert!(substring.load().is_none(), "the substring leaked");
 }
