@@ -15,6 +15,27 @@ pub(crate) trait Paint {
 
     /// Draws over the four pixels from column `x` on, of which the shape covers only a part.
     fn cover(&mut self, pixels: &mut [u32; 4], x: i32, y: i32, coverage: &[f32; 4]);
+
+    /// Draws over a row where every pixel has the same partial coverage.
+    fn fill_uniform(&mut self, row: &mut [u32], x: i32, y: i32, coverage: f32) {
+        cover_row(self, row, x, y, coverage);
+    }
+}
+
+fn cover_row<P: Paint + ?Sized>(paint: &mut P, row: &mut [u32], x: i32, y: i32, coverage: f32) {
+    let length = row.len();
+    for offset in (0..length).step_by(4) {
+        let coverage = std::array::from_fn(|index| {
+            if offset + index < length {
+                coverage
+            } else {
+                0.0
+            }
+        });
+        blend::with_four(row, offset, |pixels| {
+            paint.cover(pixels, x + offset as i32, y, &coverage);
+        });
+    }
 }
 
 /// Four pixels in a row.
@@ -121,6 +142,16 @@ impl Paint for BackgroundPaint {
     fn cover(&mut self, pixels: &mut [u32; 4], x: i32, y: i32, coverage: &[f32; 4]) {
         let Four { channels, alpha } = self.four(x, y);
         blend::blend_covered(pixels, channels, alpha, coverage);
+    }
+
+    fn fill_uniform(&mut self, row: &mut [u32], x: i32, y: i32, coverage: f32) {
+        match self {
+            Self::Solid { color, .. } => {
+                let [b, g, r, a] = *color;
+                Wash::new([b, g, r, a * coverage]).blend(row);
+            }
+            Self::Varied(_) => cover_row(self, row, x, y, coverage),
+        }
     }
 }
 
