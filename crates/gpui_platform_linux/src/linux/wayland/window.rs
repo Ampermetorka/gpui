@@ -163,7 +163,11 @@ pub(super) struct WaylandWindowState {
     /// `Hidden` while the `xdg_toplevel` `suspended` state (xdg-shell v6) is set.
     visibility: WindowVisibility,
     tiling: Tiling,
+    /// The last bounds the window had while neither tiled, maximized nor fullscreen.
     window_bounds: Bounds<Pixels>,
+    /// Whether the compositor ever left the window untiled. Some report each window as tiled, and
+    /// then `window_bounds` follows the tiled size.
+    was_untiled: bool,
     client: WaylandClientStatePtr,
     handle: AnyWindowHandle,
     active: bool,
@@ -831,6 +835,7 @@ impl WaylandWindowState {
             visibility: WindowVisibility::Visible,
             tiling: Tiling::default(),
             window_bounds: bounds,
+            was_untiled: false,
             in_progress_configure: None,
             deferred_configure: None,
             resize_throttle: false,
@@ -1645,7 +1650,11 @@ impl WaylandWindowStatePtr {
                         configure.size = Some(state.bounds.size);
                     }
                 }
-                if let Some(size) = configure.size {
+                let is_untiled = configure.tiling == Tiling::default();
+                state.was_untiled |= is_untiled;
+                if let Some(size) = configure.size
+                    && (is_untiled || !state.was_untiled)
+                {
                     state.window_bounds = Bounds {
                         origin: Point::default(),
                         size: state.pending_client_resize.unwrap_or(size),
