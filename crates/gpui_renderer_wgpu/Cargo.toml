@@ -43,6 +43,7 @@ smallvec.workspace = true
 swash.workspace = true
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 unicode-bidi.workspace = true
+unicode-linebreak = "0.1.5"
 unicode-properties = "0.1.3"
 unicode-script.workspace = true
 unicode-segmentation.workspace = true
