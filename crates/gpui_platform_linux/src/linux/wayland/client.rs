@@ -5389,6 +5389,46 @@ mod tests {
     }
 
     #[test]
+    fn a_late_answer_to_an_older_resize_keeps_the_newer_size() {
+        use xdg_toplevel::State;
+
+        let mut client = TestClient::connect_with_foreground_executor(&[]);
+        let mut window = client.open_window();
+        configure_resize_test_window(&client, &window, 1, (800, 600), State::Activated);
+        let [first, second] = [size(px(1000.), px(700.)), size(px(900.), px(650.))];
+        let resize_twice = |client: &mut TestClient, window: &mut WaylandWindow| {
+            for requested in [first, second] {
+                window.resize(requested);
+                client.dispatch();
+                assert_eq!(window.content_size(), requested);
+            }
+        };
+
+        resize_twice(&mut client, &mut window);
+        configure_resize_test_window(&client, &window, 2, (1000, 700), State::Activated);
+        assert_eq!(window.content_size(), second);
+        assert!(window.0.redraws());
+        configure_resize_test_window(&client, &window, 3, (900, 650), State::Activated);
+        assert_eq!(window.content_size(), second);
+        // Nothing is left to answer, so this is a new size.
+        configure_resize_test_window(&client, &window, 4, (1000, 700), State::Activated);
+        assert_eq!(window.content_size(), first);
+
+        // The compositor chooses the size of a tiled window, one that the user drags, and one
+        // that it doesn't let the app resize.
+        for (configured, state, expected) in [
+            ((1000, 700), State::TiledLeft, first),
+            ((1000, 700), State::Resizing, first),
+            ((800, 600), State::Activated, size(px(800.), px(600.))),
+        ] {
+            configure_resize_test_window(&client, &window, 5, (850, 610), State::Activated);
+            resize_twice(&mut client, &mut window);
+            configure_resize_test_window(&client, &window, 6, configured, state);
+            assert_eq!(window.content_size(), expected, "{state:?}");
+        }
+    }
+
+    #[test]
     fn windows_opened_from_a_popup_belong_to_the_window_below_it() {
         // A window with a menu open, and a submenu open from that menu.
         let popup_parent = |window: &&str| match *window {

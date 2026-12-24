@@ -59,6 +59,7 @@ impl WaylandWindow {
             is_bgr: false,
             bounds,
             pending_client_resize: None,
+            unanswered_resizes: Vec::new(),
             scale: 1.0,
             input_handler: None,
             ime_focus: None,

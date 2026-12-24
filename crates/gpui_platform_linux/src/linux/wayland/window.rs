@@ -147,6 +147,8 @@ pub(super) struct WaylandWindowState {
     is_bgr: bool,
     bounds: Bounds<Pixels>,
     pending_client_resize: Option<Size<Pixels>>,
+    /// Sizes that the app gave the window and the compositor hasn't answered, oldest first.
+    unanswered_resizes: Vec<Size<Pixels>>,
     scale: f32,
     input_handler: Option<PlatformInputHandler>,
     ime_focus: Option<FocusId>,
@@ -174,6 +176,8 @@ pub(super) struct WaylandWindowState {
     client_corner_radii: Corners<Pixels>,
     accesskit_adapter: Option<accesskit_unix::Adapter>,
 }
+
+const MAX_UNANSWERED_RESIZES: usize = 16;
 
 const FRACTIONAL_SCALE_DENOMINATOR: f32 = 120.0;
 
@@ -810,6 +814,7 @@ impl WaylandWindowState {
             is_bgr: false,
             bounds,
             pending_client_resize: None,
+            unanswered_resizes: Vec::new(),
             scale: 1.0,
             input_handler: None,
             ime_focus: None,
@@ -907,6 +912,23 @@ impl WaylandWindowState {
             window_geometry.size.width,
             window_geometry.size.height,
         );
+    }
+
+    /// Whether a configure with this size answers a resize by the app that a newer one replaced.
+    /// Sway answers each of them, and the window would get the older size back.
+    fn answers_older_resize(&mut self, size: Size<Pixels>) -> bool {
+        match self
+            .unanswered_resizes
+            .iter()
+            .position(|resize| *resize == size)
+        {
+            Some(index) => {
+                self.unanswered_resizes.drain(..=index);
+            }
+            // The compositor chose another size.
+            None => self.unanswered_resizes.clear(),
+        }
+        !self.unanswered_resizes.is_empty()
     }
 
     /// Repositions a popup that was resized or got a shadow since the last positioner. Returns
@@ -1461,6 +1483,11 @@ impl WaylandWindowStatePtr {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn redraws(&self) -> bool {
+        self.state.borrow().redraw_requested
+    }
+
     pub(crate) fn is_configured(&self) -> bool {
         !matches!(
             self.frame_loop.get(),
@@ -1591,6 +1618,13 @@ impl WaylandWindowStatePtr {
                         was_fullscreen,
                         state.window_bounds.size,
                     );
+                    if mode_changed || configure.tiling != Tiling::default() || configure.resizing {
+                        state.unanswered_resizes.clear();
+                    } else if let Some(size) = configure.size
+                        && state.answers_older_resize(size)
+                    {
+                        configure.size = Some(state.bounds.size);
+                    }
                 }
                 if let Some(size) = configure.size {
                     state.window_bounds = Bounds {
@@ -1641,6 +1675,7 @@ impl WaylandWindowStatePtr {
             let shown_already = !looks_different
                 && !state.redraw_requested
                 && !state.resize_throttle
+                && state.unanswered_resizes.is_empty()
                 && !state.presentation.requires_presentation();
             update_window(state);
             if initial_configure {
@@ -2407,6 +2442,13 @@ impl PlatformWindow for WaylandWindow {
                 };
                 // Пока запрос ждал, configure мог повторно отправить геометрию текущей поверхности.
                 state.set_window_geometry(size);
+                if size != state.bounds.size {
+                    // Not every compositor answers.
+                    if state.unanswered_resizes.len() == MAX_UNANSWERED_RESIZES {
+                        state.unanswered_resizes.remove(0);
+                    }
+                    state.unanswered_resizes.push(size);
+                }
                 drop(state);
                 state_ptr.resize(size);
             })
