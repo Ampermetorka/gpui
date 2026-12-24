@@ -33,7 +33,7 @@ use crate::system_settings::WheelScrollAmount;
 use crate::util::{HiLoWord, get_window_long, logical_point};
 use crate::window::{
     CaptionButton, CaptionButtonPress, WindowsWindowInner, WindowsWindowState,
-    is_window_presentable, start_file_drag,
+    is_window_presentable, request_foreground, start_file_drag,
 };
 use gpui::*;
 
@@ -409,8 +409,10 @@ impl WindowsWindowInner {
         if let Some(owner) = self.modal_owner {
             let registry = &self.resources.registry;
             let target = if registry.has_modal_dialog(owner) {
+                // A dialog that another one blocks leaves the focus where it is.
                 registry
                     .activation_target(registry.get(owner))
+                    .filter(|window| window.can_activate())
                     .map(|window| window.hwnd)
             } else {
                 // SAFETY: The dialog is being destroyed before its native owner.
@@ -420,10 +422,7 @@ impl WindowsWindowInner {
                 Some(owner)
             };
             if let Some(target) = target {
-                // SAFETY: The target is a live window of this UI thread.
-                unsafe {
-                    let _ = SetForegroundWindow(target);
-                }
+                request_foreground(target);
             }
         }
 
