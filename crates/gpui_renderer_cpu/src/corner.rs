@@ -203,8 +203,11 @@ impl CornerShape {
             -(outer + border[0])
         } else {
             // An approximation of the distance from an ellipse.
-            let [x, y] = [from_middle[0] / radii[0], from_middle[1] / radii[1]];
-            ((x * x + y * y).sqrt() - 1.0) * (radii[0] + radii[1]) * -0.5
+            let radii = radii.map(|radius| radius.max(1e-3));
+            let circle: [f32; 2] = std::array::from_fn(|axis| from_middle[axis] / radii[axis]);
+            let length = circle[0].hypot(circle[1]);
+            let gradient = (circle[0] / radii[0]).hypot(circle[1] / radii[1]) / length;
+            (1.0 - length) / gradient
         };
         Cover {
             whole,

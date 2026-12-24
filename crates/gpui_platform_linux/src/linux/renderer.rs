@@ -370,6 +370,20 @@ mod tests {
     }
 
     #[test]
+    fn a_working_gpu_never_leads_to_the_processor() {
+        for requested in [None, Some(RendererKind::Wgpu)] {
+            let context = context(requested);
+            for _ in 0..2 {
+                let chosen = context.choose(
+                    |_| Ok("GPU"),
+                    || -> anyhow::Result<()> { panic!("the processor was asked to draw") },
+                );
+                assert_eq!(chosen.unwrap(), Chosen::Wgpu("GPU"));
+            }
+        }
+    }
+
+    #[test]
     fn a_window_that_does_not_open_decides_nothing() {
         let fail = || anyhow::bail!("the window can't be drawn");
         for requested in [None, Some(RendererKind::Cpu), Some(RendererKind::Wgpu)] {

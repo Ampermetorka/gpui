@@ -217,7 +217,7 @@ mod tests {
         assert!(availability.available());
         availability.submit();
         assert!(!availability.available());
-        availability.clone().released();
+        availability.released();
         assert!(availability.available());
     }
 

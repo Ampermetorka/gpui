@@ -1,11 +1,11 @@
 mod client;
 mod clipboard;
 mod compound_text;
+mod cpu_surface;
 mod display;
 #[cfg(test)]
 mod display_tests;
 mod event;
-mod cpu_surface;
 mod window;
 mod xim_handler;
 mod xim_messages;

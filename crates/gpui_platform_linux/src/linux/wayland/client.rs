@@ -91,6 +91,8 @@ use super::{
     window::WaylandWindowStatePtr,
 };
 
+use super::cpu_surface::BufferAvailability;
+use crate::linux::RendererContext;
 use crate::linux::{
     ClickState, ImeInput, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT, SCROLL_LINES,
     apply_composed_text, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
@@ -118,8 +120,6 @@ use gpui::{
     WindowButtonLayout, WindowKind, WindowParams, point, px, size,
 };
 use gpui_renderer_wgpu::CompositorGpuHint;
-use super::cpu_surface::BufferAvailability;
-use crate::linux::RendererContext;
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1,
 };

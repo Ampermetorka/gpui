@@ -520,9 +520,14 @@ const NO_EXCEPTIONS: Exceptions = Exceptions {
 };
 
 /// Positions between two texels are rounded to 1/256 of the distance between them. What is left
-/// of the position after scaling or rotating can make it round the other way.
+/// of the position after scaling or rotating can make it round the other way. Mesa's software
+/// renderers round more of them differently on ARM.
 const ROUNDED_TEXTURE_POSITIONS: Exceptions = Exceptions {
-    pixels: 10,
+    pixels: if cfg!(target_arch = "aarch64") {
+        1000
+    } else {
+        10
+    },
     difference: 5,
 };
 

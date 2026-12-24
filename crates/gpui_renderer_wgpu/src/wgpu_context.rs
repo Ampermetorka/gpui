@@ -614,6 +614,7 @@ impl WgpuContext {
                     "Vulkan adapter {:?} might not be the best one, trying every backend",
                     context.adapter.get_info().name
                 ),
+                Err(error) if reject_software && !gpu_possible => return Err(error),
                 Err(error) => {
                     log::info!("No suitable Vulkan adapter ({error:#}), trying every backend")
                 }
@@ -695,7 +696,7 @@ impl WgpuContext {
         for adapter in adapters {
             let info = adapter.get_info();
 
-            if reject_software && info.device_type == wgpu::DeviceType::Cpu {
+            if reject_software && !is_gpu(info.device_type) {
                 log::info!(
                     "Skipping software renderer: {} ({:?})",
                     info.name,
@@ -1078,12 +1079,29 @@ fn is_virtio_without_3d(device: &Path) -> bool {
     })
 }
 
+/// Whether an adapter draws on a GPU. Mesa's llvmpipe and lavapipe draw on the processor.
+#[cfg(not(target_family = "wasm"))]
+fn is_gpu(device_type: wgpu::DeviceType) -> bool {
+    device_type != wgpu::DeviceType::Cpu
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        CompositorGpuHint, DeviceErrorState, gl_supports_instance_buffers, parse_pci_id,
+        CompositorGpuHint, DeviceErrorState, gl_supports_instance_buffers, is_gpu, parse_pci_id,
         required_limits, vulkan_choice_is_final,
     };
+
+    #[test]
+    fn only_software_adapters_do_not_count_as_a_gpu() {
+        use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other, VirtualGpu};
+
+        assert!(!is_gpu(Cpu));
+        // OpenGL drivers report their GPU as `Other`.
+        for device_type in [DiscreteGpu, IntegratedGpu, VirtualGpu, Other] {
+            assert!(is_gpu(device_type), "{device_type:?}");
+        }
+    }
 
     #[test]
     fn gl_requires_texture_instances_for_16_byte_only_bindings() {

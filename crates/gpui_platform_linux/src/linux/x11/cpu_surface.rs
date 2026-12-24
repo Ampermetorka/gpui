@@ -7,8 +7,8 @@ use std::{
 
 use anyhow::Context as _;
 use gpui::{Bounds, DevicePixels, Scene, Size, point, size};
-use gpui_renderer_cpu::{DamageRegion, MAX_DAMAGE_REGIONS};
 use gpui_renderer_cpu::{Canvas, CpuRenderer};
+use gpui_renderer_cpu::{DamageRegion, MAX_DAMAGE_REGIONS};
 use gpui_util::ResultExt as _;
 use smallvec::SmallVec;
 use x11rb::{

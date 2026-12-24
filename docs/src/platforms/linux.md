@@ -66,7 +66,8 @@ system, so you don't need `font-kit` on Linux or FreeBSD.
 GPUI looks for a GPU when your app opens its first window. If none can
 present to that window, GPUI tries to draw on the processor. X11 can copy
 pixels to the server even without shared memory. Wayland uses shared buffers
-and waits for the compositor to release a buffer before reusing it.
+and waits for the compositor to release a buffer before reusing it. A software
+implementation of Vulkan or OpenGL, such as llvmpipe, doesn't count as a GPU.
 
 On the processor, `Window::gpu_specs` reports a software renderer. Custom
 shader passes and backdrop effects are unavailable.

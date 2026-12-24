@@ -32,9 +32,11 @@ use wayland_protocols::{
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 
+use super::cpu_surface::WaylandCpuSurface;
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{
-    Globals, ImeInput, Output, PendingActivation, Renderer, RendererContext, WaylandClientStatePtr, get_window,
+    Globals, ImeInput, Output, PendingActivation, Renderer, RendererContext, WaylandClientStatePtr,
+    get_window,
 };
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
@@ -49,7 +51,6 @@ use gpui::{
     px, size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuSurfaceConfig, wgpu};
-use super::cpu_surface::WaylandCpuSurface;
 
 #[derive(Default)]
 pub(crate) struct Callbacks {
@@ -716,9 +717,13 @@ impl WaylandWindowState {
                 // Prefer Mailbox to avoid blocking. Falls back to FIFO if Mailbox is unsupported.
                 preferred_present_mode: Some(wgpu::PresentMode::Mailbox),
             };
-            Renderer::new(&renderer_context, &raw_window, config, compositor_gpu, || {
-                Ok(WaylandCpuSurface::new(surface.clone(), globals.clone()))
-            })?
+            Renderer::new(
+                &renderer_context,
+                &raw_window,
+                config,
+                compositor_gpu,
+                || Ok(WaylandCpuSurface::new(surface.clone(), globals.clone())),
+            )?
         };
 
         if let WaylandSurfaceState::Xdg(ref xdg_state) = surface_state {
@@ -2259,7 +2264,10 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
-        self.borrow().renderer.as_ref().is_some_and(Renderer::supports_subpixel_text)
+        self.borrow()
+            .renderer
+            .as_ref()
+            .is_some_and(Renderer::supports_subpixel_text)
     }
 
     fn minimize(&self) {
