@@ -121,7 +121,7 @@ impl RenderTargetKind {
 /// Renders GPUI scenes into a window using Direct3D 11.
 pub struct D3D11Renderer {
     target: RenderTargetKind,
-    atlas: Rc<DirectXAtlas>,
+    pub(super) atlas: Rc<DirectXAtlas>,
     resources: Option<DirectXResources>,
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,

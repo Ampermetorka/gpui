@@ -958,6 +958,60 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_drawn_texture_is_destroyed_with_its_last_tile_without_another_frame() -> Result<()> {
+        const MARKER: GUID = GUID::from_u128(0x2f5c1f0e_7d0b_4b0e_9a53_5b1f5e0c8a41);
+
+        let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
+        renderer.try_resize(device_size(64, 64))?;
+        let keys = [image_key(1), image_key(2)];
+        let tile = insert_image(&renderer, &keys[0], [0, 0, 255, 255])?;
+        let other = insert_image(&renderer, &keys[1], [255, 0, 0, 255])?;
+        assert_eq!(tile.texture_id, other.texture_id);
+
+        // The view holds a reference to its private data until D3D11 destroys it.
+        // SAFETY: the call has no preconditions.
+        let marker: IUnknown = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }?.cast()?;
+        let reference_count = || {
+            let reference = std::mem::ManuallyDrop::new(marker.clone());
+            // SAFETY: this releases the reference that `clone` just added.
+            unsafe { (Interface::vtable(&*reference).Release)(Interface::as_raw(&*reference)) }
+        };
+        let unmarked = reference_count();
+        let [view] = renderer
+            .atlas
+            .get_texture_view(tile.texture_id)
+            .context("the texture has tiles")?;
+        // SAFETY: the view retains the marker.
+        unsafe {
+            view.context("the texture has a view")?
+                .SetPrivateDataInterface(&MARKER, &marker)?
+        };
+
+        let bounds = scaled_bounds(0.0, 0.0, 16.0, 16.0);
+        let sprite = gpui::PolychromeSprite {
+            order: 0,
+            corner_curve: Default::default(),
+            pad: 0,
+            tile,
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radii: Corners::default(),
+        };
+        renderer.render(&scene(&[sprite.into()]), CLEAR_COLOR)?;
+
+        renderer.atlas.remove(&keys[0]);
+        assert!(
+            reference_count() > unmarked,
+            "the other tile still needs the texture"
+        );
+        renderer.atlas.remove(&keys[1]);
+        assert_eq!(reference_count(), unmarked);
+        Ok(())
+    }
+
     #[cfg(feature = "bench-support")]
     #[test]
     fn headless_renderer_measures_each_rendered_frame_on_the_gpu() -> Result<()> {
