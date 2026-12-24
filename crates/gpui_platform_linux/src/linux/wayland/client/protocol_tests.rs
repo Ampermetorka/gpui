@@ -22,7 +22,8 @@ use wayland_client::{
     protocol::{
         wl_data_device,
         wl_data_device_manager::{self, DndAction},
-        wl_data_source, wl_display, wl_pointer, wl_registry, wl_seat, wl_shm, wl_surface,
+        wl_data_offer, wl_data_source, wl_display, wl_pointer, wl_registry, wl_seat, wl_shm,
+        wl_surface,
     },
 };
 use wayland_protocols::{
@@ -341,6 +342,47 @@ fn dragged_files_are_offered_for_copying_only() {
     let source = session.last_request(manager, new_source)[0];
     let actions = session.requests(source, wl_data_source::REQ_SET_ACTIONS_OPCODE);
     assert_eq!(actions, [[DndAction::Copy.bits()]]);
+}
+
+#[test]
+fn a_window_behind_a_dialog_takes_no_files() {
+    let mut session = Session::connect(&[("wl_data_device_manager", 3)]);
+    let _window = session.open_window(1, WindowKind::Normal);
+    let wm_base = session.bound("xdg_wm_base");
+    let surface = session.last_request(wm_base, xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE)[1];
+    let _dialog = session.open_window(2, WindowKind::Normal);
+    let manager = session.bound("wl_data_device_manager");
+    let get_device = wl_data_device_manager::REQ_GET_DATA_DEVICE_OPCODE;
+    let device = session.last_request(manager, get_device)[0];
+
+    // Drags files over the window. Returns how often the client accepted and refused them.
+    let drag = |session: &mut Session, offer: u32| {
+        session.emit(device, wl_data_device::EVT_DATA_OFFER_OPCODE, &[offer]);
+        let mime_type = string_arguments("text/uri-list");
+        session.emit(offer, wl_data_offer::EVT_OFFER_OPCODE, &mime_type);
+        let enter = [offer, surface, 0, 0, offer];
+        session.emit(device, wl_data_device::EVT_ENTER_OPCODE, &enter);
+        let count = |opcode| session.requests(offer, opcode).len();
+        (
+            count(wl_data_offer::REQ_ACCEPT_OPCODE),
+            count(wl_data_offer::REQ_DESTROY_OPCODE),
+        )
+    };
+    // The first number that a compositor can give to an object.
+    let offer = 0xff00_0000;
+    assert_eq!(drag(&mut session, offer), (1, 0));
+    session.emit(device, wl_data_device::EVT_LEAVE_OPCODE, &[]);
+
+    {
+        let state = session.client.0.borrow();
+        let window = |of_window: bool| {
+            let mut windows = state.windows.iter();
+            let found = windows.find(|(id, _)| (id.protocol_id() == surface) == of_window);
+            found.unwrap()
+        };
+        window(true).1.add_child(window(false).0.clone(), true);
+    }
+    assert_eq!(drag(&mut session, offer + 1), (0, 1));
 }
 
 #[test]

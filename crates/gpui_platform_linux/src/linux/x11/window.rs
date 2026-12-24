@@ -479,11 +479,14 @@ impl WmState {
         self.maximized_vertical && self.maximized_horizontal
     }
 
-    fn zoom_action(&self) -> WmHintPropertyState {
-        if self.maximized_vertical != self.maximized_horizontal {
-            WmHintPropertyState::Add
+    /// A fullscreen window isn't zoomed. It would only be seen after it leaves fullscreen.
+    fn zoom_action(&self) -> Option<WmHintPropertyState> {
+        if self.fullscreen {
+            None
+        } else if self.maximized_vertical != self.maximized_horizontal {
+            Some(WmHintPropertyState::Add)
         } else {
-            WmHintPropertyState::Toggle
+            Some(WmHintPropertyState::Toggle)
         }
     }
 }
@@ -505,8 +508,19 @@ fn zoom_completes_single_axis_maximization() {
         (&[vertical, horizontal], 2),
     ] {
         let state = WmState::from_atoms(&atoms, values.iter().copied());
-        assert_eq!(state.zoom_action() as u32, action, "state atoms {values:?}");
+        let zoom = state.zoom_action().map(|action| action as u32);
+        assert_eq!(zoom, Some(action), "state atoms {values:?}");
     }
+}
+
+#[test]
+fn a_fullscreen_window_is_not_zoomed() {
+    let atoms = XcbAtoms {
+        _NET_WM_STATE_FULLSCREEN: 1,
+        ..Default::default()
+    };
+    let state = WmState::from_atoms(&atoms, [atoms._NET_WM_STATE_FULLSCREEN]);
+    assert_eq!(state.zoom_action().map(|action| action as u32), None);
 }
 
 pub(crate) struct X11WindowState {
@@ -2730,9 +2744,12 @@ impl PlatformWindow for X11Window {
 
     fn zoom(&self) {
         let state = self.0.state.borrow();
+        let Some(action) = state.wm_state.zoom_action() else {
+            return;
+        };
         self.set_wm_hints(
             || "X11 SendEvent to maximize a window failed.",
-            state.wm_state.zoom_action(),
+            action,
             state.atoms._NET_WM_STATE_MAXIMIZED_VERT,
             state.atoms._NET_WM_STATE_MAXIMIZED_HORZ,
         )

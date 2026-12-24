@@ -1007,7 +1007,8 @@ impl WaylandWindowState {
         }
     }
 
-    /// The geometry of a new window that is larger than the space that the compositor has for it.
+    /// The geometry of a new window that is smaller than its minimum or larger than the space that
+    /// the compositor has for it.
     fn limited_opening_geometry(&self) -> Option<Size<Pixels>> {
         let WaylandSurfaceState::Xdg(xdg) = &self.surface_state else {
             return None;
@@ -1016,9 +1017,11 @@ impl WaylandWindowState {
         if fixed_sizes.contains_key(&self.surface.id()) {
             return None;
         }
-        let limit = xdg.configure_bounds?.max(&xdg.min_size);
         let geometry = inset_by_tiling(self.bounds, self.inset(), self.tiling).size;
-        let limited = geometry.min(&limit);
+        let limited = xdg
+            .configure_bounds
+            .map_or(geometry, |bounds| geometry.min(&bounds))
+            .max(&xdg.min_size);
         (limited != geometry).then_some(limited)
     }
 
