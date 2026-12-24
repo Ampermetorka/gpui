@@ -14,7 +14,9 @@
 //! Each benchmark measures one kind of frame that dominates real use: a full
 //! refresh, a cursor blink, typing with a completion menu open, scrolling an editor,
 //! moving the selection in the file tree, streaming a chat reply, hovering,
-//! drag-resizing the window, and zooming the font size.
+//! drag-resizing the window, zooming the font size, pressing a key and moving the
+//! pointer in turn, moving the pointer along a message with a link, and drawing
+//! new one-line previews of long messages.
 //! Set `GPUI_BENCH_SCENE_STATS=1` to print the scene's primitive counts.
 //!
 //! Text needs the platform's real text system: `--features bench-support` enables
@@ -1669,6 +1671,44 @@ impl Render for Workspace {
     }
 }
 
+struct Message(Entity<Workspace>);
+impl Render for Message {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let text =
+            "A message with one link in it, long enough for the pointer to travel along it. "
+                .repeat(3);
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .font_family(UI_FONT)
+            .child(
+                div().h(px(24.)).whitespace_nowrap().child(
+                    gpui::InteractiveText::new("message", StyledText::new(text))
+                        .on_click(vec![15..23], |_, _, _| {}),
+                ),
+            )
+            .child(div().flex_1().child(cached(self.0.clone())))
+    }
+}
+
+struct Previews(usize);
+impl Render for Previews {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let step = self.0;
+        div()
+            .flex()
+            .flex_col()
+            .w(px(320.))
+            .font_family(UI_FONT)
+            .children((0..20).map(|row| {
+                let text = format!("{step} {row} ")
+                    + &"Words of a long message that a chat list shows in one line. ".repeat(68);
+                div().w_full().h(px(20.)).truncate().child(text)
+            }))
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Scenario {
     FullRefresh,
@@ -1680,6 +1720,9 @@ enum Scenario {
     Hover,
     WindowResize,
     FontZoom,
+    KeyHover,
+    LinkHover,
+    Previews,
 }
 
 impl fmt::Display for Scenario {
@@ -1694,6 +1737,9 @@ impl fmt::Display for Scenario {
             Scenario::Hover => "hover",
             Scenario::WindowResize => "window-resize",
             Scenario::FontZoom => "font-zoom",
+            Scenario::KeyHover => "key-hover",
+            Scenario::LinkHover => "link-hover",
+            Scenario::Previews => "previews",
         })
     }
 }
@@ -1709,6 +1755,9 @@ fn scenarios() -> Vec<Scenario> {
         Scenario::Hover,
         Scenario::WindowResize,
         Scenario::FontZoom,
+        Scenario::KeyHover,
+        Scenario::LinkHover,
+        Scenario::Previews,
     ]
 }
 
@@ -1852,6 +1901,51 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
                 cx,
             );
         }),
+        Scenario::KeyHover => window.bench_window(|window| {
+            window.update(|window, cx| {
+                step += 1;
+                let event = if step.is_multiple_of(2) {
+                    PlatformInput::KeyDown(gpui::KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse("a").unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    })
+                } else {
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position: hover_position(step / 2),
+                        pressed_button: None,
+                        modifiers: Modifiers::default(),
+                    })
+                };
+                window.dispatch_event(event, cx);
+            })
+        }),
+        Scenario::LinkHover => {
+            window.update(|window, cx| window.replace_root(cx, |_, _| Message(workspace.clone())));
+            cx.run_until_idle();
+            window.bench_window(|window| {
+                window.update(|window, cx| {
+                    step += 1;
+                    window.dispatch_event(
+                        PlatformInput::MouseMove(MouseMoveEvent {
+                            position: point(px(4. + (step % 160) as f32 * 7.), px(8.)),
+                            pressed_button: None,
+                            modifiers: Modifiers::default(),
+                        }),
+                        cx,
+                    );
+                })
+            })
+        }
+        Scenario::Previews => {
+            let root = window.update(|window, cx| window.replace_root(cx, |_, _| Previews(0)));
+            cx.run_until_idle();
+            cx.bench_renderer(root, |view, _, cx| {
+                step += 1;
+                view.0 += 1;
+                cx.notify();
+            })
+        }
         Scenario::WindowResize => window.bench_window(|window| {
             step += 1;
             window.simulate_resize(resize_viewport(step));
@@ -1875,7 +1969,12 @@ fn workspace(scenario: &Scenario, cx: &mut BenchAppContext) {
                 assert_eq!(window.viewport_size(), resize_viewport(step));
                 step
             }
-            Scenario::FullRefresh | Scenario::CursorBlink | Scenario::Hover => step,
+            Scenario::FullRefresh
+            | Scenario::CursorBlink
+            | Scenario::Hover
+            | Scenario::KeyHover
+            | Scenario::LinkHover
+            | Scenario::Previews => step,
         };
         assert_eq!(completed, step, "{scenario} skipped or repeated work");
     });
