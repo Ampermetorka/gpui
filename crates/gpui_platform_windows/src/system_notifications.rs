@@ -7,6 +7,8 @@
 //! handles commands in order, so a dismissal never overtakes the toast it
 //! dismisses.
 
+mod buttons;
+
 use gpui_util::collections::FxHashMap;
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
@@ -346,6 +348,15 @@ fn action_id(actions: &[gpui::SystemNotificationAction], argument: &str) -> Opti
 }
 
 fn toast_document(notification: &SystemNotification) -> windows::core::Result<XmlDocument> {
+    let mut visible = buttons::visible(notification);
+    let document = build_toast_document(&visible)?;
+    if buttons::shorten_if_needed(&mut visible, &document)? {
+        return build_toast_document(&visible);
+    }
+    Ok(document)
+}
+
+fn build_toast_document(notification: &SystemNotification) -> windows::core::Result<XmlDocument> {
     let document = XmlDocument::new()?;
     let toast = document.CreateElement(h!("toast"))?;
     document.AppendChild(&toast)?;
