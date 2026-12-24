@@ -5,7 +5,13 @@ use gpui::{
 };
 use parking_lot::Mutex;
 use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 use x11rb::{
     COPY_DEPTH_FROM_PARENT, CURRENT_TIME, NONE,
     connection::Connection as _,
@@ -76,6 +82,21 @@ impl Client {
 
     /// Offers `entries` on the clipboard until another program takes it.
     fn copy(entries: &'static [(&'static str, &'static [u8])]) {
+        Self::copy_with(entries, None);
+    }
+
+    /// Like `copy`, but the program names its targets and then never answers a request. Returns the
+    /// number of those requests.
+    fn copy_and_go_silent(entries: &'static [(&'static str, &'static [u8])]) -> Arc<AtomicUsize> {
+        let unanswered = Arc::new(AtomicUsize::new(0));
+        Self::copy_with(entries, Some(unanswered.clone()));
+        unanswered
+    }
+
+    fn copy_with(
+        entries: &'static [(&'static str, &'static [u8])],
+        unanswered: Option<Arc<AtomicUsize>>,
+    ) {
         let client = Self::connect();
         let window = client.0.generate_id().unwrap();
         let root = client.0.setup().roots[0].root;
@@ -102,10 +123,10 @@ impl Client {
             .unwrap()
             .check()
             .unwrap();
-        std::thread::spawn(move || client.serve_clipboard(entries));
+        std::thread::spawn(move || client.serve_clipboard(entries, unanswered));
     }
 
-    fn serve_clipboard(&self, entries: &[(&str, &[u8])]) {
+    fn serve_clipboard(&self, entries: &[(&str, &[u8])], unanswered: Option<Arc<AtomicUsize>>) {
         let targets_atom = self.atom("TARGETS");
         let atoms = entries.iter().map(|(target, _)| self.atom(target));
         let atoms = atoms.collect::<Vec<_>>();
@@ -117,6 +138,12 @@ impl Client {
             };
             let (requestor, property, target) =
                 (request.requestor, request.property, request.target);
+            if target != targets_atom
+                && let Some(unanswered) = &unanswered
+            {
+                unanswered.fetch_add(1, Ordering::SeqCst);
+                continue;
+            }
             let mode = PropMode::REPLACE;
             let entry = atoms.iter().position(|atom| *atom == target);
             if target == targets_atom {
@@ -376,5 +403,21 @@ fn copied_text_is_offered_to_programs_that_only_know_string_and_text() {
             assert_eq!(reply.type_, client.atom("UTF8_STRING"));
             assert_eq!(reply.value, text.as_bytes());
         }
+    });
+}
+
+#[test]
+#[ignore = "requires an X11 display"]
+fn a_program_that_goes_silent_after_naming_its_files_is_waited_for_once() {
+    const FILES: &[u8] = b"file:///tmp/a.txt\r\n";
+
+    let _display = DISPLAY.lock();
+    run_app(GraphicalEnvironment::detect(), async |cx| {
+        let unanswered =
+            Client::copy_and_go_silent(&[("text/uri-list", FILES), ("UTF8_STRING", b"text")]);
+        let item = cx.update(|cx| cx.read_clipboard(gpui::ClipboardKind::Standard));
+        assert!(item.is_none());
+        // Every request waits 4 seconds. The files, and then the text, were asked for in turn.
+        assert_eq!(unanswered.load(Ordering::SeqCst), 1);
     });
 }
