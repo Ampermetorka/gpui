@@ -2300,7 +2300,6 @@ mod tests {
         let outcome = Rc::new(Cell::new(None));
 
         Application::with_platform(platform.clone()).run({
-            let platform = platform.clone();
             let calls = calls.clone();
             let outcome = outcome.clone();
             move |cx| {

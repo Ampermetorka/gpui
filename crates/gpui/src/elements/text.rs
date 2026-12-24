@@ -1342,8 +1342,15 @@ impl TextLayout {
                     break;
                 }
                 if last_bottom > mask_top && line_top < mask_bottom {
-                    line.paint_background(line_origin, line_height, align, Some(bounds), window, cx)
-                        .log_err();
+                    line.paint_background(
+                        line_origin,
+                        line_height,
+                        align,
+                        Some(bounds),
+                        window,
+                        cx,
+                    )
+                    .log_err();
                 }
             }
             if matches!(pass, TextPaintPass::All | TextPaintPass::Foreground) {

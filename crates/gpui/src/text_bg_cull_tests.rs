@@ -199,7 +199,8 @@ fn styled_text_paint_culls_offscreen_backgrounds(cx: &mut crate::TestAppContext)
 
     impl Render for View {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            let styled = StyledText::new(self.text.clone()).with_highlights(self.highlights.clone());
+            let styled =
+                StyledText::new(self.text.clone()).with_highlights(self.highlights.clone());
             let mut container = div().w(px(300.)).text_size(px(15.)).line_height(px(20.));
             if self.clipped {
                 container = container.h(px(60.)).overflow_hidden();
