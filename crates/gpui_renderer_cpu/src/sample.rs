@@ -49,6 +49,65 @@ impl Texel for u8 {
     }
 }
 
+#[inline(always)]
+fn mix_u8_le127(base: u8, other: u8, weight: i16) -> u8 {
+    (i16::from(base) + (((i16::from(other) - i16::from(base)) * weight + 128) >> 8)) as u8
+}
+
+#[inline(never)]
+fn mix_rows_le127(row: &mut [u32], base: &[u32], other: &[u32], weight: i16) {
+    let (blocks, rest) = row.as_chunks_mut::<16>();
+    let (base_blocks, rest_base) = base.as_chunks::<16>();
+    let (other_blocks, rest_other) = other.as_chunks::<16>();
+    for ((texels, base), other) in blocks.iter_mut().zip(base_blocks).zip(other_blocks) {
+        let mut bytes = base.map(u32::to_le_bytes);
+        let other = other.map(u32::to_le_bytes);
+        for (byte, other) in bytes
+            .as_flattened_mut()
+            .iter_mut()
+            .zip(other.as_flattened())
+        {
+            *byte = mix_u8_le127(*byte, *other, weight);
+        }
+        *texels = bytes.map(u32::from_le_bytes);
+    }
+    for ((texel, base), other) in rest.iter_mut().zip(rest_base).zip(rest_other) {
+        let mut bytes = base.to_le_bytes();
+        let other = other.to_le_bytes();
+        for (byte, other) in bytes.iter_mut().zip(other) {
+            *byte = mix_u8_le127(*byte, other, weight);
+        }
+        *texel = u32::from_le_bytes(bytes);
+    }
+}
+
+#[inline(never)]
+fn mix_rows_half(row: &mut [u32], above: &[u32], below: &[u32]) {
+    let (blocks, rest) = row.as_chunks_mut::<16>();
+    let (above_blocks, rest_above) = above.as_chunks::<16>();
+    let (below_blocks, rest_below) = below.as_chunks::<16>();
+    for ((texels, above), below) in blocks.iter_mut().zip(above_blocks).zip(below_blocks) {
+        let mut bytes = above.map(u32::to_le_bytes);
+        let below = below.map(u32::to_le_bytes);
+        for (byte, below) in bytes
+            .as_flattened_mut()
+            .iter_mut()
+            .zip(below.as_flattened())
+        {
+            *byte = ((u16::from(*byte) + u16::from(*below) + 1) >> 1) as u8;
+        }
+        *texels = bytes.map(u32::from_le_bytes);
+    }
+    for ((texel, above), below) in rest.iter_mut().zip(rest_above).zip(rest_below) {
+        let mut bytes = above.to_le_bytes();
+        let below = below.to_le_bytes();
+        for (byte, below) in bytes.iter_mut().zip(below) {
+            *byte = ((u16::from(*byte) + u16::from(below) + 1) >> 1) as u8;
+        }
+        *texel = u32::from_le_bytes(bytes);
+    }
+}
+
 impl Texel for u32 {
     /// Handles two channels at a time.
     #[inline(always)]
@@ -75,23 +134,18 @@ impl Texel for u32 {
     }
 
     fn mix_rows(row: &mut [Self], above: &[Self], below: &[Self], weight: u16) {
-        let (blocks, rest) = row.as_chunks_mut::<4>();
-        let (above, rest_above) = above.as_chunks::<4>();
-        let (below, rest_below) = below.as_chunks::<4>();
-        for ((texels, above), below) in blocks.iter_mut().zip(above).zip(below) {
-            let mut bytes = above.map(u32::to_le_bytes);
-            let below = below.map(u32::to_le_bytes);
-            for (byte, below) in bytes
-                .as_flattened_mut()
-                .iter_mut()
-                .zip(below.as_flattened())
-            {
-                *byte = byte.mix(*below, weight);
-            }
-            *texels = bytes.map(u32::from_le_bytes);
-        }
-        for ((texel, above), below) in rest.iter_mut().zip(rest_above).zip(rest_below) {
-            *texel = above.mix(*below, weight);
+        let len = row.len().min(above.len()).min(below.len());
+        let (row, above, below) = (&mut row[..len], &above[..len], &below[..len]);
+        if weight == 0 {
+            row.copy_from_slice(above);
+        } else if weight >= 256 {
+            row.copy_from_slice(below);
+        } else if weight == 128 {
+            mix_rows_half(row, above, below);
+        } else if weight < 128 {
+            mix_rows_le127(row, above, below, weight as i16);
+        } else {
+            mix_rows_le127(row, below, above, (256 - weight) as i16);
         }
     }
 }
@@ -134,9 +188,9 @@ pub(crate) struct Tile<'a, T> {
 /// Two neighboring texels along one axis and the weight of the second, out of 256.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Position {
-    first: u32,
-    second: u32,
-    weight: u16,
+    pub(crate) first: u32,
+    pub(crate) second: u32,
+    pub(crate) weight: u16,
 }
 
 impl Position {
@@ -306,15 +360,21 @@ impl<T: Texel> Scaler<T> {
         if below.number == Some(y.first) {
             std::mem::swap(above, below);
         }
-        for (stretched, number) in [(&mut *above, y.first), (&mut *below, y.second)] {
-            if stretched.number == Some(number) {
-                continue;
-            }
-            stretched.number = Some(number);
-            stretched.texels.resize(row.len(), T::default());
+        if above.number != Some(y.first) {
+            above.number = Some(y.first);
+            above.texels.resize(row.len(), T::default());
+            T::mix_columns(&mut above.texels, tile.row(y.first as usize), &self.columns);
+        }
+        if y.weight == 0 || y.first == y.second {
+            row.copy_from_slice(&above.texels[..row.len()]);
+            return;
+        }
+        if below.number != Some(y.second) {
+            below.number = Some(y.second);
+            below.texels.resize(row.len(), T::default());
             T::mix_columns(
-                &mut stretched.texels,
-                tile.row(number as usize),
+                &mut below.texels,
+                tile.row(y.second as usize),
                 &self.columns,
             );
         }
@@ -383,6 +443,27 @@ mod tests {
             tile.halve_row(1..4, y, &mut halved);
             scaler.sample_row(&tile, row, &mut sampled);
             assert_eq!(halved, sampled);
+        }
+    }
+
+    #[test]
+    fn mix_rows_matches_per_pixel_mix_across_all_weights_and_lengths() {
+        for w in 0..=256u16 {
+            for a in [0u8, 1, 127, 128, 254, 255] {
+                for b in [0u8, 1, 127, 128, 254, 255] {
+                    let expected = a.mix(b, w);
+                    let above = [u32::from_le_bytes([a, b, a ^ 0x55, b ^ 0xaa]); 19];
+                    let below = [u32::from_le_bytes([b, a, b ^ 0xaa, a ^ 0x55]); 19];
+                    let mut got = [0u32; 19];
+                    u32::mix_rows(&mut got, &above, &below, w);
+                    let expected_pixel = above[0].mix(below[0], w);
+                    assert_eq!(got[0].to_le_bytes()[0], expected, "w={w} a={a} b={b}");
+                    assert!(
+                        got.iter().all(|&p| p == expected_pixel),
+                        "w={w} a={a} b={b}"
+                    );
+                }
+            }
         }
     }
 }

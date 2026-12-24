@@ -8,7 +8,7 @@ use crate::{
     corner::StraightEdges,
     paint::Paint,
     renderer::covered,
-    sample::{Position, Scaler, Tile},
+    sample::{Position, Scaler, Texel, Tile},
     shape::Shapes,
 };
 
@@ -61,6 +61,8 @@ struct ImagePaint<'a> {
 enum Placement {
     /// Every pixel shows the texel that is this far to the left and up.
     Aligned { left: i32, top: i32 },
+    /// Columns align 1:1 with texels, only rows are filtered vertically.
+    ScaledY { left: i32, top: f32, height: f32 },
     Scaled {
         scaler: Scaler<u32>,
         top: f32,
@@ -85,10 +87,32 @@ impl<'a> ImagePaint<'a> {
         size.height *= tile.height as f32 / (tile.height as f32 - top - bottom);
         origin.x -= left * size.width / tile.width as f32;
         origin.y -= top * size.height / tile.height as f32;
-        let is_aligned = origin.x.fract() == 0.0
-            && origin.y.fract() == 0.0
-            && size.width == tile.width as f32
-            && size.height == tile.height as f32;
+        let x_aligned = origin.x.fract() == 0.0 && size.width == tile.width as f32;
+        let y_aligned = origin.y.fract() == 0.0 && size.height == tile.height as f32;
+        let placement = if x_aligned && y_aligned {
+            Placement::Aligned {
+                left: origin.x as i32,
+                top: origin.y as i32,
+            }
+        } else if x_aligned
+            && area.left >= origin.x as i32
+            && area.right <= origin.x as i32 + tile.width as i32
+        {
+            Placement::ScaledY {
+                left: origin.x as i32,
+                top: origin.y,
+                height: size.height,
+            }
+        } else {
+            Placement::Scaled {
+                scaler: Scaler::new(
+                    Position::along(area.left..area.right, origin.x, size.width, tile.width),
+                    tile.width,
+                ),
+                top: origin.y,
+                height: size.height,
+            }
+        };
         Self {
             tile,
             opacity,
@@ -96,21 +120,7 @@ impl<'a> ImagePaint<'a> {
             is_premultiplied: sprite.pad != 0,
             is_opaque: is_opaque && opacity >= 1.0,
             area,
-            placement: if is_aligned {
-                Placement::Aligned {
-                    left: origin.x as i32,
-                    top: origin.y as i32,
-                }
-            } else {
-                Placement::Scaled {
-                    scaler: Scaler::new(
-                        Position::along(area.left..area.right, origin.x, size.width, tile.width),
-                        tile.width,
-                    ),
-                    top: origin.y,
-                    height: size.height,
-                }
-            },
+            placement,
             row: Vec::new(),
             row_number: None,
         }
@@ -123,6 +133,14 @@ impl<'a> ImagePaint<'a> {
         {
             return &self.tile.row((y - top) as usize)[(x - left) as usize..];
         }
+        if let Placement::ScaledY { left, top, height } = self.placement
+            && !self.is_grayscale
+        {
+            let pos = Position::new((y as f32 + 0.5 - top) / height, self.tile.height);
+            if pos.weight == 0 || pos.first == pos.second {
+                return &self.tile.row(pos.first as usize)[(x - left) as usize..];
+            }
+        }
         if self.row_number != Some(y) {
             self.row_number = Some(y);
             match self.placement {
@@ -132,6 +150,15 @@ impl<'a> ImagePaint<'a> {
                     self.row.clear();
                     self.row
                         .extend_from_slice(&self.tile.row((y - top) as usize)[columns]);
+                }
+                Placement::ScaledY { left, top, height } => {
+                    let pos = Position::new((y as f32 + 0.5 - top) / height, self.tile.height);
+                    let columns =
+                        (self.area.left - left) as usize..(self.area.right - left) as usize;
+                    self.row.resize(columns.len(), 0);
+                    let above = &self.tile.row(pos.first as usize)[columns.clone()];
+                    let below = &self.tile.row(pos.second as usize)[columns];
+                    u32::mix_rows(&mut self.row, above, below, pos.weight);
                 }
                 Placement::Scaled {
                     ref mut scaler,
@@ -154,6 +181,41 @@ impl<'a> ImagePaint<'a> {
 
 impl Paint for ImagePaint<'_> {
     fn fill(&mut self, row: &mut [u32], x: i32, y: i32) {
+        if self.is_opaque
+            && !self.is_grayscale
+            && x == self.area.left
+            && row.len() == (self.area.right - self.area.left) as usize
+        {
+            match &mut self.placement {
+                Placement::Aligned { left, top } => {
+                    let src = &self.tile.row((y - *top) as usize)[(x - *left) as usize..];
+                    row.copy_from_slice(&src[..row.len()]);
+                    return;
+                }
+                Placement::ScaledY { left, top, height } => {
+                    let pos = Position::new((y as f32 + 0.5 - *top) / *height, self.tile.height);
+                    let start = (x - *left) as usize;
+                    let end = start + row.len();
+                    if pos.weight == 0 || pos.first == pos.second {
+                        row.copy_from_slice(&self.tile.row(pos.first as usize)[start..end]);
+                    } else {
+                        let above = &self.tile.row(pos.first as usize)[start..end];
+                        let below = &self.tile.row(pos.second as usize)[start..end];
+                        u32::mix_rows(row, above, below, pos.weight);
+                    }
+                    return;
+                }
+                Placement::Scaled {
+                    scaler,
+                    top,
+                    height,
+                } => {
+                    let pos = Position::new((y as f32 + 0.5 - *top) / *height, self.tile.height);
+                    scaler.sample_row(&self.tile, pos, row);
+                    return;
+                }
+            }
+        }
         let (opacity, is_opaque, is_premultiplied) =
             (self.opacity, self.is_opaque, self.is_premultiplied);
         let pixels = &self.pixels(x, y)[..row.len()];
@@ -169,6 +231,13 @@ impl Paint for ImagePaint<'_> {
         let is_premultiplied = self.is_premultiplied;
         let source = four_or_fewer(self.pixels(x, y));
         blend_covered(pixels, &source, &opacity, is_premultiplied);
+    }
+
+    fn fill_uniform(&mut self, row: &mut [u32], x: i32, y: i32, coverage: f32) {
+        let weight = blend::weight(coverage * self.opacity);
+        let is_premultiplied = self.is_premultiplied;
+        let pixels = &self.pixels(x, y)[..row.len()];
+        blend_pixels(row, pixels, weight, is_premultiplied);
     }
 }
 
