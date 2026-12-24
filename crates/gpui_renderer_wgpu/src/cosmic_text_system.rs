@@ -1,6 +1,7 @@
 mod choose_fallback;
 #[cfg(all(feature = "fontconfig", target_os = "linux", not(target_env = "ohos")))]
 mod fontconfig;
+mod simple_line;
 #[cfg(test)]
 mod system_fallback_tests;
 
@@ -51,6 +52,7 @@ use unicode_script::{Script, UnicodeScript as _};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{color_bitmap::ColorBitmaps, paint_graph};
+use simple_line::SimpleWords;
 
 /// How much text is shaped before words unused since the last trim leave the shaped word cache.
 const SHAPED_TEXT_BEFORE_TRIM: usize = 32 * 1024;
@@ -624,7 +626,9 @@ struct CosmicTextSystemState {
     faces_of_preferred_families: FxHashMap<SystemFallbackProbeKey, Option<PreferredFace>>,
     scratch: ShapeBuffer,
     scratch_line: Option<ShapeLine>,
-    /// Bytes of text shaped since `FontSystem::shape_run_cache` was last trimmed.
+    simple_words: SimpleWords,
+    /// Bytes of text shaped since `FontSystem::shape_run_cache` and `simple_words` were last
+    /// trimmed.
     shaped_text_len: usize,
     /// Contains all already loaded fonts, including all faces. Indexed by `FontId`.
     loaded_fonts: Vec<LoadedFont>,
@@ -833,6 +837,7 @@ impl CosmicTextSystem {
                 faces_of_preferred_families: FxHashMap::default(),
                 scratch: ShapeBuffer::default(),
                 scratch_line: None,
+                simple_words: SimpleWords::default(),
                 shaped_text_len: 0,
                 loaded_fonts: Vec::new(),
                 loaded_font_ids_by_key: FxHashMap::default(),
@@ -1845,7 +1850,7 @@ impl CosmicTextSystemState {
         if contains_paragraph_separator(text) {
             self.layout_line_with_separators(text, font_size, font_runs)
         } else {
-            self.layout_line_no_separators(text, font_size, font_runs, true)
+            self.layout_segment(text, font_size, font_runs, true)
         }
     }
 
@@ -1909,7 +1914,7 @@ impl CosmicTextSystemState {
         }
 
         let segment_font_runs = take_font_runs(font_runs, range.len());
-        let segment = self.layout_line_no_separators(
+        let segment = self.layout_segment(
             &text[range.clone()],
             font_size,
             &segment_font_runs,
@@ -1937,15 +1942,26 @@ impl CosmicTextSystemState {
         layout.descent = layout.descent.max(segment.descent);
     }
 
-    fn layout_line_no_separators(
+    fn layout_segment(
         &mut self,
         text: &str,
         font_size: Pixels,
         font_runs: &[FontRun],
         first_segment: bool,
     ) -> LineLayout {
-        let mut attrs_list = AttrsList::new(&Attrs::new());
-        let mut offs = 0;
+        self.layout_simple_line(text, font_size, font_runs)
+            .unwrap_or_else(|| {
+                self.layout_line_no_separators(text, font_size, font_runs, first_segment)
+            })
+    }
+
+    /// The largest ascent and descent of the fonts of a line.
+    fn ascent_and_descent(
+        &self,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+    ) -> (f32, f32) {
         let mut max_ascent = 0.0f32;
         let mut max_descent = 0.0f32;
         let mut prev_font_id = None;
@@ -1953,8 +1969,6 @@ impl CosmicTextSystemState {
             if run.len == 0 && !text.is_empty() {
                 continue;
             }
-            let run_end = offs + run.len;
-
             if prev_font_id != Some(run.font_id) {
                 prev_font_id = Some(run.font_id);
                 let metrics = self.loaded_font(run.font_id).font.metrics();
@@ -1964,6 +1978,25 @@ impl CosmicTextSystemState {
                     max_descent = max_descent.max(f32::from(font_size) * (-metrics.descent / upem));
                 }
             }
+        }
+        (max_ascent, max_descent)
+    }
+
+    fn layout_line_no_separators(
+        &mut self,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+        first_segment: bool,
+    ) -> LineLayout {
+        let mut attrs_list = AttrsList::new(&Attrs::new());
+        let mut offs = 0;
+        let (max_ascent, max_descent) = self.ascent_and_descent(text, font_size, font_runs);
+        for run in font_runs {
+            if run.len == 0 && !text.is_empty() {
+                continue;
+            }
+            let run_end = offs + run.len;
 
             let Some(properties) = self.font_match_properties(run.font_id) else {
                 offs = run_end;
@@ -2339,12 +2372,14 @@ impl CosmicTextSystemState {
             self.clear_shaped_words();
         } else if self.shaped_text_len > SHAPED_TEXT_BEFORE_TRIM {
             self.font_system.shape_run_cache.trim(0);
+            self.simple_words.trim();
             self.shaped_text_len = 0;
         }
     }
 
     fn clear_shaped_words(&mut self) {
         self.font_system.shape_run_cache = Default::default();
+        self.simple_words = Default::default();
         self.shaped_text_len = 0;
     }
 
@@ -5224,14 +5259,15 @@ mod tests {
             };
             state.font_system.shape_run_cache.get(&key).is_some()
         };
-        layout_text(&text_system, "first")?;
+        // A tab keeps these lines out of the cache of simple ones.
+        layout_text(&text_system, "first\t")?;
         assert!(is_cached("first"));
         for line in 0..4_000 {
-            layout_text(&text_system, &format!("line {line} of the text"))?;
+            layout_text(&text_system, &format!("line {line} of the text\t"))?;
         }
         assert!(is_cached("text"));
         assert!(!is_cached("first"));
-        layout_text(&text_system, &"word ".repeat(SHAPED_TEXT_BEFORE_TRIM))?;
+        layout_text(&text_system, &"word\t".repeat(SHAPED_TEXT_BEFORE_TRIM))?;
         assert!(!is_cached("word"));
 
         let has_missing_glyph = || -> Result<bool> {
