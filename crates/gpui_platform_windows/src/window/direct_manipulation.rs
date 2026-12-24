@@ -302,8 +302,12 @@ pub(crate) struct DirectManipulationEventHandler {
     last_x_offset: Cell<f32>,
     last_y_offset: Cell<f32>,
     scroll_phase: Cell<TouchPhase>,
+    glides: Cell<bool>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
 }
+
+#[cfg(test)]
+mod lift_tests;
 
 impl DirectManipulationEventHandler {
     fn new(
@@ -321,6 +325,7 @@ impl DirectManipulationEventHandler {
             last_x_offset: Cell::new(0.0),
             last_y_offset: Cell::new(0.0),
             scroll_phase: Cell::new(TouchPhase::Started),
+            glides: Cell::new(false),
             pending_events,
         }
     }
@@ -335,7 +340,21 @@ impl DirectManipulationEventHandler {
             .log_err();
     }
 
+    /// Ends the scroll when the fingers lift. The inertia that follows belongs
+    /// to the same gesture and doesn't end it again.
+    fn lift(&self) {
+        if self.gesture_kind.get() == GestureKind::Scroll && !self.glides.get() {
+            self.end_gesture();
+            self.gesture_kind.set(GestureKind::Scroll);
+            self.glides.set(true);
+        }
+    }
+
     fn end_gesture(&self) {
+        if self.glides.take() {
+            self.gesture_kind.set(GestureKind::None);
+            return;
+        }
         let position = self.mouse_position();
         let modifiers = current_modifiers();
         match self.gesture_kind.get() {
@@ -424,6 +443,10 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
         // A new gesture interrupted inertia, so end the old sequence.
         if current == DIRECTMANIPULATION_RUNNING && previous == DIRECTMANIPULATION_INERTIA {
             self.end_gesture();
+        }
+
+        if current == DIRECTMANIPULATION_INERTIA {
+            self.lift();
         }
 
         if current == DIRECTMANIPULATION_READY {
