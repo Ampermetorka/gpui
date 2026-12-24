@@ -439,8 +439,15 @@ fn read_image(id: u32, format: ImageFormat) -> Option<ClipboardEntry> {
 fn read_files() -> Option<ClipboardEntry> {
     // SAFETY: The clipboard stays open while DragQueryFileW borrows the HDROP handle.
     let hdrop = HDROP(unsafe { GetClipboardData(CF_HDROP.0 as u32) }.ok()?.0);
+    file_entry(hdrop)
+}
+
+fn file_entry(hdrop: HDROP) -> Option<ClipboardEntry> {
     let mut filenames = Vec::new();
     with_file_names(hdrop, |name| filenames.push(std::path::PathBuf::from(name)));
+    if filenames.is_empty() {
+        return None;
+    }
     Some(ClipboardEntry::ExternalPaths(ExternalPaths(
         filenames.into(),
     )))
@@ -726,6 +733,22 @@ mod tests {
             ]);
             assert!(prepare_formats(&item).is_err());
         }
+    }
+
+    #[test]
+    fn clipboard_skips_an_empty_drop_list() {
+        // into_global appends the second NUL that terminates the empty list.
+        let empty = DropFiles { wide: vec![0] }.into_global().unwrap();
+        assert!(file_entry(HDROP(empty.0)).is_none());
+
+        let mut files = DropFiles::default();
+        let path = Path::new(r"C:\Temp\file.txt");
+        files.push(path).unwrap();
+        let data = files.into_global().unwrap();
+        let Some(ClipboardEntry::ExternalPaths(paths)) = file_entry(HDROP(data.0)) else {
+            panic!("missing clipboard file");
+        };
+        assert_eq!(paths.paths(), &[path.to_path_buf()]);
     }
 
     #[test]

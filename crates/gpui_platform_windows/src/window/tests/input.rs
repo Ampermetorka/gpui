@@ -625,6 +625,8 @@ fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> any
                         );
                     }
                 }
+                let min = WPARAM((i16::MIN as u16 as usize) << 16);
+                inner.handle_msg(hwnd, WM_MOUSEHWHEEL, min, coords(screen.x, screen.y));
                 (captured, released, events, window.scale_factor())
             }
         })?;
@@ -658,6 +660,10 @@ fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> any
         assert_eq!(other, 0.);
         assert_eq!(axis.signum(), sign);
     }
+    let Some(PlatformInput::Scroll(event)) = events.next() else {
+        panic!("missing minimum horizontal wheel delta");
+    };
+    assert!(matches!(event.delta, ScrollDelta::Lines(d) if d == point(32768.0/120.0*3.0,0.0)));
     Ok(())
 }
 
@@ -838,6 +844,295 @@ fn wheel_scroll_delta_keeps_lines_and_uses_pages_for_pagescroll() {
         wheel_scroll_delta(false, 2.0, WheelScrollAmount::Units(3)),
         ScrollDelta::Lines(delta) if delta == point(0.0, 6.0)
     ));
+}
+
+#[test]
+fn client_mouse_events_use_message_modifiers() -> anyhow::Result<()> {
+    use windows::Win32::System::SystemServices::{MK_CONTROL, MK_LBUTTON, MK_SHIFT, MK_XBUTTON1};
+    let modifiers = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let modifiers = Rc::new(RefCell::new(Vec::new()));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let modifiers = modifiers.clone();
+            move |event| {
+                let keys = match event {
+                    PlatformInput::MouseDown(e) => e.modifiers,
+                    PlatformInput::MouseMove(e) => e.modifiers,
+                    PlatformInput::MouseUp(e) => e.modifiers,
+                    _ => return DispatchEventResult::default(),
+                };
+                modifiers.borrow_mut().push((keys.shift, keys.control));
+                DispatchEventResult::default()
+            }
+        })));
+        let back = u32::from(XBUTTON1) << 16;
+        for (msg, flags) in [
+            (WM_LBUTTONDOWN, MK_LBUTTON.0 | MK_SHIFT.0),
+            (WM_MOUSEMOVE, MK_LBUTTON.0 | MK_SHIFT.0 | MK_CONTROL.0),
+            (WM_LBUTTONUP, MK_CONTROL.0),
+            (WM_XBUTTONDOWN, back | MK_XBUTTON1.0 | MK_SHIFT.0),
+            (WM_XBUTTONUP, back),
+        ] {
+            // SAFETY: The test owns this window. These mouse messages carry only scalar values.
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    msg,
+                    Some(WPARAM(flags as usize)),
+                    Some(LPARAM(0x00100010)),
+                );
+            }
+        }
+        modifiers.take()
+    })?;
+    assert_eq!(
+        modifiers,
+        [
+            (true, false),
+            (true, true),
+            (false, true),
+            (true, false),
+            (false, false)
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_late_release_does_not_end_another_windows_capture() -> anyhow::Result<()> {
+    use gpui::{AppContext, Empty, WindowOptions};
+    use windows::Win32::System::SystemServices::MK_LBUTTON;
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let (transferred, retained, released) = inspect_window_on(
+        platform,
+        WindowBounds::Windowed,
+        None,
+        async move |cx, first, _| {
+            let second = cx
+                .open_window(
+                    WindowOptions {
+                        show: false,
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| Empty),
+                )
+                .await
+                .unwrap();
+            let other = second
+                .update(cx, |_, window, _| super::window_hwnd(window))
+                .unwrap();
+            let left = Some(WPARAM(MK_LBUTTON.0 as usize));
+            // SAFETY: Both windows belong to the test thread. These messages carry only scalars.
+            unsafe {
+                SendMessageW(first, WM_LBUTTONDOWN, left, None);
+                SendMessageW(other, WM_LBUTTONDOWN, left, None);
+                let transferred = GetCapture() == other;
+                SendMessageW(first, WM_LBUTTONUP, None, None);
+                let retained = GetCapture() == other;
+                SendMessageW(other, WM_LBUTTONUP, None, None);
+                (transferred, retained, GetCapture().is_invalid())
+            }
+        },
+    )?;
+    assert!(transferred, "the second window did not take capture");
+    assert!(
+        retained,
+        "the first window released the second window's capture"
+    );
+    assert!(released, "the second window kept capture after its release");
+    Ok(())
+}
+
+#[test]
+fn crossing_the_title_bar_reports_one_exit() -> anyhow::Result<()> {
+    use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+
+    let exits = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let exits = Rc::new(RefCell::new(0));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let exits = exits.clone();
+            move |event| {
+                if let PlatformInput::MouseExited(_) = event {
+                    *exits.borrow_mut() += 1;
+                }
+                DispatchEventResult::default()
+            }
+        })));
+        // A fast exit through the frame can queue both leave messages before
+        // either is dispatched. The pointer is outside this hidden window.
+        // SAFETY: The moves and leaves target only the test HWND and carry integers.
+        let once = unsafe {
+            SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(LPARAM(0x0010_0010)));
+            SendMessageW(
+                hwnd,
+                WM_NCMOUSEMOVE,
+                Some(WPARAM(HTCAPTION as usize)),
+                Some(LPARAM(0x0001_0010)),
+            );
+            SendMessageW(hwnd, WM_MOUSELEAVE, None, None);
+            SendMessageW(hwnd, WM_NCMOUSELEAVE, None, None);
+            let once = exits.take();
+            // Re-entering arms the next exit, even at the same position.
+            SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(LPARAM(0x0010_0010)));
+            SendMessageW(hwnd, WM_MOUSELEAVE, None, None);
+            once
+        };
+        [once, exits.take()]
+    })?;
+    assert_eq!(exits, [1, 1]);
+    Ok(())
+}
+
+#[test]
+fn deactivation_interrupts_a_surrogate_pair() -> anyhow::Result<()> {
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let text = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let (send, mut commits) = mpsc::unbounded();
+            inner
+                .state
+                .input_handler
+                .set(Some(PlatformInputHandler::new(
+                    cx.clone(),
+                    Box::new(Commit(send)),
+                )));
+            // SAFETY: Only integer character and activation messages reach the test HWND.
+            for (msg, value, flags) in [
+                (WM_CHAR, 0xd83d, 1),
+                (WM_ACTIVATE, WA_INACTIVE as usize, 0),
+                (WM_ACTIVATE, WA_ACTIVE as usize, 0),
+                (WM_CHAR, 0xde00, 1),
+                (WM_CHAR, 0xd83d, 1),
+                (WM_CHAR, 0xde00, 1),
+            ] {
+                unsafe { SendMessageW(hwnd, msg, Some(WPARAM(value)), Some(LPARAM(flags))) };
+            }
+            let mut text = String::new();
+            while let Ok(commit) = commits.try_recv() {
+                text.push_str(&commit);
+            }
+            text
+        },
+    )?;
+    assert_eq!(text, "😀");
+    Ok(())
+}
+
+#[test]
+fn unichar_accepts_unicode_scalars_and_reports_support() -> anyhow::Result<()> {
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let (supported, text) = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let (send, mut commits) = mpsc::unbounded();
+            inner
+                .state
+                .input_handler
+                .set(Some(PlatformInputHandler::new(
+                    cx.clone(),
+                    Box::new(Commit(send)),
+                )));
+            // SAFETY: The live test window receives only integer character values and counts.
+            let send = |value, count| unsafe {
+                SendMessageW(hwnd, WM_UNICHAR, Some(WPARAM(value)), Some(LPARAM(count))).0
+            };
+            let supported = send(UNICODE_NOCHAR as usize, 0);
+            for (value, count) in [
+                ('Ж' as usize, 1),
+                ('😀' as usize, 2),
+                (0xd800, 1),
+                (0x110000, 1),
+                (9, 1),
+            ] {
+                assert_eq!(send(value, count), 0);
+            }
+            let mut text = String::new();
+            while let Ok(commit) = commits.try_recv() {
+                text.push_str(&commit);
+            }
+            (supported, text)
+        },
+    )?;
+    assert_eq!((supported, text.as_str()), (1, "Ж😀😀"));
+    Ok(())
+}
+
+#[test]
+fn disabled_windows_refuse_file_drops() -> anyhow::Result<()> {
+    use super::super::{drop_files_global, file_drag_data, file_drop_target};
+    use gpui::{FileDragPaths, FileDropEvent};
+    use windows::Win32::{
+        Foundation::POINTL,
+        System::{
+            Ole::{DROPEFFECT_COPY, DROPEFFECT_NONE},
+            SystemServices::MK_LBUTTON,
+        },
+        UI::Input::KeyboardAndMouse::EnableWindow,
+    };
+
+    let results = with_custom_title_bar(|_, hwnd, _, platform| -> anyhow::Result<_> {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let (_, target) = file_drop_target(&inner);
+        let files = FileDragPaths::new([(std::path::PathBuf::from(r"C:\Temp\file.txt"), false)]);
+        let data = file_drag_data(drop_files_global(&files)?)?;
+        let events = Rc::new(RefCell::new(Vec::new()));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let events = events.clone();
+            move |input| {
+                if let PlatformInput::FileDrop(event) = input {
+                    events.borrow_mut().push(event);
+                }
+                DispatchEventResult::default()
+            }
+        })));
+        let pos = POINTL { x: 64, y: 80 };
+        let mut results = Vec::new();
+        // Block the window at each step, then try a fresh drag with it enabled.
+        for block in 0..=3 {
+            let mut effects = [DROPEFFECT_COPY; 3];
+            // SAFETY: The target belongs to this hidden HWND. The data object and
+            // output variables remain live for all three synchronous COM calls.
+            unsafe {
+                if block == 0 {
+                    let _ = EnableWindow(hwnd, false);
+                }
+                target.DragEnter(&data, MK_LBUTTON, pos, &mut effects[0])?;
+                if block == 1 {
+                    let _ = EnableWindow(hwnd, false);
+                }
+                target.DragOver(MK_LBUTTON, pos, &mut effects[1])?;
+                if block == 2 {
+                    let _ = EnableWindow(hwnd, false);
+                }
+                target.Drop(&data, MK_LBUTTON, pos, &mut effects[2])?;
+                let _ = EnableWindow(hwnd, true);
+            }
+            results.push((effects, events.take()));
+        }
+        Ok(results)
+    })??;
+    for (accepted, (effects, events)) in results.into_iter().enumerate() {
+        let mut expected = [DROPEFFECT_NONE; 3];
+        expected[..accepted].fill(DROPEFFECT_COPY);
+        assert_eq!(effects, expected, "{events:?}");
+        match accepted {
+            0 => assert!(events.is_empty()),
+            1 | 2 => {
+                assert_eq!(events.len(), accepted + 1);
+                assert!(matches!(events.last(), Some(FileDropEvent::Exited)));
+            }
+            _ => assert!(matches!(events.last(), Some(FileDropEvent::Submit { .. }))),
+        }
+    }
+    Ok(())
 }
 
 #[test]

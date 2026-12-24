@@ -104,6 +104,15 @@ fn should_suppress_syscommand(wparam: WPARAM, lparam: LPARAM, is_movable: bool) 
     cmd == SC_KEYMENU && lparam.0 != VK_SPACE.0 as isize || cmd == SC_MOVE && !is_movable
 }
 
+fn client_modifiers(flags: u16) -> Modifiers {
+    let keys = MODIFIERKEYS_FLAGS(u32::from(flags));
+    Modifiers {
+        shift: keys.contains(MK_SHIFT),
+        control: keys.contains(MK_CONTROL),
+        ..current_modifiers()
+    }
+}
+
 impl WindowsWindowInner {
     pub(super) fn handle_msg(
         self: &Rc<Self>,
@@ -112,6 +121,15 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        // Client button messages include Shift and Control. Caption messages
+        // carry a hit-test code instead. Restore the outer message on reentry.
+        let keys = match msg {
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
+            | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => Some(wparam.loword()),
+            _ => None,
+        };
+        let previous = self.state.client_button_keys.replace(keys);
+        let _restore = gpui_util::defer(|| self.state.client_button_keys.set(previous));
         match msg {
             // `DefWindowProc` answers `MA_NOACTIVATE` for a left click on `HTCAPTION`.
             // The activation is only triggered when `DefWindowProc` handles the following `WM_NCLBUTTONDOWN`.
@@ -206,6 +224,7 @@ impl WindowsWindowInner {
             }
             WM_MOUSEWHEEL => self.handle_mouse_wheel_msg(handle, wparam, lparam),
             WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
+            WM_UNICHAR => Some(self.handle_unichar_msg(wparam, lparam)),
             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
             WM_CHAR => self.handle_char_msg(wparam, lparam),
@@ -412,6 +431,13 @@ impl WindowsWindowInner {
         Some(0)
     }
 
+    fn button_modifiers(&self) -> Modifiers {
+        self.state
+            .client_button_keys
+            .get()
+            .map_or_else(current_modifiers, client_modifiers)
+    }
+
     fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
         let was_hovered = self.state.hovered.get();
         self.start_tracking_mouse(handle, TME_LEAVE);
@@ -454,7 +480,7 @@ impl WindowsWindowInner {
         let input = PlatformInput::MouseMove(MouseMoveEvent {
             position: new_position,
             pressed_button,
-            modifiers: current_modifiers(),
+            modifiers: client_modifiers(wparam.loword()),
         });
         let handled = !func(input).propagate;
         self.state.callbacks.input.set(Some(func));
@@ -473,6 +499,10 @@ impl WindowsWindowInner {
         if unsafe { GetCursorPos(&mut cursor) }.is_ok()
             && unsafe { WindowFromPoint(cursor) } == handle
         {
+            return Some(0);
+        }
+        // Crossing the frame can queue both client and non-client leaves.
+        if self.state.mouse_exit_sent.replace(true) {
             return Some(0);
         }
         self.state.hovered.set(false);
@@ -593,6 +623,24 @@ impl WindowsWindowInner {
         Some(0)
     }
 
+    fn handle_unichar_msg(&self, wparam: WPARAM, lparam: LPARAM) -> isize {
+        // Input tools probe for support before sending a UTF-32 code point.
+        if wparam.0 == UNICODE_NOCHAR as usize {
+            return 1;
+        }
+        self.state.pending_surrogate.set(None);
+        if let Ok(value) = u32::try_from(wparam.0)
+            && let Some(ch) = char::from_u32(value)
+            && !ch.is_control()
+        {
+            let text = ch
+                .encode_utf8(&mut [0; 4])
+                .repeat(usize::from(lparam.loword()).max(1));
+            self.with_input_handler(|handler| handler.replace_text_in_range(None, &text));
+        }
+        0
+    }
+
     fn handle_syschar_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
         // SAFETY: `handle` is this window, live while its own message is dispatched; `IsIconic`
         // only reads its state.
@@ -649,7 +697,7 @@ impl WindowsWindowInner {
         let input = PlatformInput::MouseDown(MouseDownEvent {
             button,
             position: logical_point(x as f32, y as f32, scale_factor),
-            modifiers: current_modifiers(),
+            modifiers: self.button_modifiers(),
             click_count,
             first_mouse: false,
         });
@@ -683,7 +731,12 @@ impl WindowsWindowInner {
         // and while a caption press still owns it.
         if !button_held && !self.state.caption_button_press.get().is_held() {
             // SAFETY: Release the client press's capture on the receiving UI thread.
-            unsafe { ReleaseCapture().log_err() };
+            unsafe {
+                // A late release can arrive after another window took capture.
+                if GetCapture() == handle {
+                    ReleaseCapture().log_err();
+                }
+            }
         }
 
         let position = POINT {
@@ -760,6 +813,8 @@ impl WindowsWindowInner {
         position: Point<Pixels>,
     ) -> Option<DispatchEventResult> {
         let mut func = self.state.callbacks.input.take()?;
+        // Caption releases and synthetic cancellations have no client key flags.
+        let current_modifiers = || self.button_modifiers();
         let result = func(PlatformInput::MouseUp(MouseUpEvent {
             button,
             position,
@@ -841,7 +896,7 @@ impl WindowsWindowInner {
             .wheel_scroll_chars
             .get();
 
-        let wheel_notches = -wparam.signed_hiword() as f32 / WHEEL_DELTA as f32;
+        let wheel_notches = -f32::from(wparam.signed_hiword()) / WHEEL_DELTA as f32;
         let delta = wheel_scroll_delta(true, wheel_notches, wheel_scroll_chars);
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
@@ -1067,8 +1122,11 @@ impl WindowsWindowInner {
 
         let this = self.clone();
 
-        if !activated && let Some(platform) = self.resources.platform.upgrade() {
-            platform.restore_cursor_visibility();
+        if !activated {
+            self.state.pending_surrogate.set(None);
+            if let Some(platform) = self.resources.platform.upgrade() {
+                platform.restore_cursor_visibility();
+            }
         }
 
         // When the window is activated (gains focus), reset the modifier tracking state.
@@ -2039,6 +2097,7 @@ impl WindowsWindowInner {
                 .log_err()
             };
         }
+        self.state.mouse_exit_sent.set(false);
         if !self.state.hovered.replace(true) {
             if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
                 callback(true);
