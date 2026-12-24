@@ -41,9 +41,10 @@ struct Probe(UnboundedSender<Seen>);
 impl Render for Probe {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let (press, release) = (self.0.clone(), self.0.clone());
-        self.0
-            .unbounded_send(Seen::Frame(window.window_decorations()))
-            .unwrap();
+        // The window can draw once more after its test has ended.
+        let _ = self
+            .0
+            .unbounded_send(Seen::Frame(window.window_decorations()));
         div()
             .size_full()
             .on_mouse_down(MouseButton::Left, move |_, _, _| {
