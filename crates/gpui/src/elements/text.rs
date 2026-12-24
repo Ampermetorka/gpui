@@ -403,8 +403,22 @@ impl StyledText {
             self.delayed_highlights.is_none(),
             "Can't use `with_default_highlights` and `with_highlights`"
         );
+        let highlights = Self::split_overlaps(highlights.into_iter().collect());
         let runs = Self::compute_runs(&self.text, default_style, highlights);
         self.with_runs(runs)
+    }
+
+    /// Text runs follow each other, so highlights that share text are split and merged there.
+    fn split_overlaps(
+        highlights: Vec<(Range<usize>, HighlightStyle)>,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        if highlights
+            .windows(2)
+            .all(|pair| pair[0].0.end <= pair[1].0.start)
+        {
+            return highlights;
+        }
+        crate::combine_highlights(highlights, []).collect()
     }
 
     /// Set the styling attributes for the given text, as well as
@@ -417,7 +431,7 @@ impl StyledText {
             self.runs.is_none(),
             "Can't use `with_highlights` and `with_default_highlights`"
         );
-        self.delayed_highlights = Some(
+        self.delayed_highlights = Some(Self::split_overlaps(
             highlights
                 .into_iter()
                 .inspect(|(run, _)| {
@@ -425,7 +439,7 @@ impl StyledText {
                     debug_assert!(self.text.is_char_boundary(run.end));
                 })
                 .collect::<Vec<_>>(),
-        );
+        ));
         self
     }
 
@@ -4117,6 +4131,38 @@ mod tests {
         let _ = div().child("String".to_string());
         let _ = div().child(Cow::Borrowed("Cow"));
         let _ = div().child(SharedString::from("SharedString"));
+    }
+
+    #[test]
+    fn overlapping_highlights_are_merged() {
+        let red = HighlightStyle::color(crate::red());
+        let marked = HighlightStyle {
+            background_color: Some(crate::blue()),
+            ..Default::default()
+        };
+        let highlights = [(0..4, red), (2..6, marked)];
+        let text = StyledText::new("abcdef")
+            .with_default_highlights(&TextStyle::default(), highlights.clone());
+        let runs = text.runs.expect("the text should have runs");
+        assert_eq!(
+            runs.iter()
+                .map(|run| (run.len, run.color, run.background_color))
+                .collect::<Vec<_>>(),
+            [
+                (2, crate::red(), None),
+                (2, crate::red(), Some(crate::blue())),
+                (2, TextStyle::default().color, Some(crate::blue())),
+            ]
+        );
+
+        let text = StyledText::new("abcdef").with_highlights(highlights);
+        let ranges = text
+            .delayed_highlights
+            .iter()
+            .flatten()
+            .map(|(range, _)| range.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(ranges, [0..2, 2..4, 4..6]);
     }
 
     #[test]

@@ -838,7 +838,8 @@ impl LineLayout {
 
     /// The index for the character at the given x coordinate
     pub fn index_for_x(&self, x: Pixels) -> Option<usize> {
-        (x < self.width).then(|| PlacedRow::unwrapped(self, Point::default()).index_for_x(x))
+        (x >= Pixels::ZERO && x < self.width)
+            .then(|| PlacedRow::unwrapped(self, Point::default()).index_for_x(x))
     }
 
     /// closest_index_for_x returns the character boundary closest to the given x coordinate
@@ -855,8 +856,21 @@ impl LineLayout {
 
     /// The corresponding Font at the given index
     pub fn font_id_for_index(&self, index: usize) -> Option<FontId> {
-        self.glyph_for_index(index)
-            .map(|at| self.runs[at.run_ix].font_id)
+        if index >= self.len {
+            return None;
+        }
+        if let Some(at) = self.glyph_for_index(index)
+            && self.glyph(at).index == index
+        {
+            return Some(self.runs[at.run_ix].font_id);
+        }
+        // The character is inside a ligature, whose glyph starts before it.
+        self.runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(|glyph| (glyph.index, run.font_id)))
+            .filter(|(start, _)| *start < index)
+            .min_by_key(|(start, _)| index - start)
+            .map(|(_, font_id)| font_id)
     }
 
     /// Writing direction of the shaped run that paints the cluster at `index`.
@@ -8261,6 +8275,21 @@ mod tests {
     }
 
     #[test]
+    fn font_inside_a_ligature_is_the_font_of_its_glyph() {
+        let mut layout = make_layout(vec![glyph_at(0., 0)]);
+        layout.len = 5;
+        layout.runs.push(ShapedRun {
+            font_id: FontId(1),
+            glyphs: ShapedGlyphs::from_vec(vec![glyph_at(12., 2), glyph_at(20., 3)]),
+        });
+        let fonts = (0..6)
+            .map(|index| layout.font_id_for_index(index))
+            .collect::<Vec<_>>();
+        let (first, second) = (Some(layout.runs[0].font_id), Some(FontId(1)));
+        assert_eq!(fonts, [first, first, second, second, second, None]);
+    }
+
+    #[test]
     fn test_force_width_corrects_drifted_base_positions() {
         let cell_width = px(8.);
         // Font metrics don't perfectly match cell grid — glyphs drift >1px from cell boundary
@@ -8274,6 +8303,14 @@ mod tests {
 
         let positions = glyph_x_positions(&layout);
         assert_eq!(positions, vec![0.5, 8., 16.]);
+    }
+
+    #[test]
+    fn no_character_is_left_of_the_line() {
+        let layout = make_layout(vec![glyph_at(0., 0), glyph_at(8., 1)]);
+        assert_eq!(layout.index_for_x(px(-10.)), None);
+        assert_eq!(layout.index_for_x(px(0.)), Some(0));
+        assert_eq!(layout.closest_index_for_x(px(-10.)), 0);
     }
 
     #[test]

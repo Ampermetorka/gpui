@@ -452,7 +452,12 @@ impl KeyBindingContextPredicate {
     /// Returns whether or not this predicate matches all possible contexts matched by
     /// the other predicate.
     pub fn is_superset(&self, other: &Self) -> bool {
-        if self == other {
+        let excludes_the_same_value = matches!(
+            (self, other),
+            (Self::NotEqual(key, value), Self::Not(excluded))
+                if matches!(&**excluded, Self::Equal(k, v) if k == key && v == value)
+        );
+        if self == other || excludes_the_same_value {
             return true;
         }
 

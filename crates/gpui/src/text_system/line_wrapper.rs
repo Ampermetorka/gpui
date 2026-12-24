@@ -289,7 +289,9 @@ impl LineWrapper {
                     if let Some((ix, x)) = wrapping.next_break(grapheme_start, width, wrap_width) {
                         // Keep base indentation from the first row with non-space content.
                         // Earlier all-space rows must not pick up extra indentation.
-                        if base_indent.is_none() {
+                        if base_indent.is_none()
+                            && first_non_whitespace_ix.is_some_and(|first| first < ix)
+                        {
                             base_indent = first_non_whitespace_ix.map(|first: usize| {
                                 Self::MAX_INDENT.min(first.saturating_sub(previous_wrap_ix) as u32)
                             });
@@ -3079,6 +3081,16 @@ mod tests {
             "Text that fits exactly should not be modified: '{}'",
             result
         );
+    }
+
+    #[test]
+    fn a_row_of_spaces_does_not_set_the_indent() {
+        let (mut wrapper, _) = fixed_width_system();
+        let fragments = [LineFragment::text("          abcdefghijk")];
+        let boundaries = wrapper
+            .wrap_line(&fragments, px(60.), IndentAdjustment::ExtraColumns(2))
+            .collect::<Vec<_>>();
+        assert_eq!(boundaries, [Boundary::new(10, 0), Boundary::new(20, 2)]);
     }
 
     #[test]

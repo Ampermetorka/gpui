@@ -1995,6 +1995,9 @@ impl StateInner {
 
         if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
             self.set_scroll_anchor(None);
+        } else if new_scroll_top == Pixels::ZERO {
+            // Items without a measured height take no space, so a search by height skips them.
+            self.set_scroll_anchor(Some(ListOffset::default()));
         } else {
             self.set_scroll_anchor(Some(self.list_offset_at_y(new_scroll_top)));
         }
@@ -5641,6 +5644,21 @@ mod test {
             assert_eq!(state.bounds_for_item(50).unwrap().bottom(), px(200.));
             state.scroll_to(ListOffset::default());
         }
+    }
+
+    #[gpui::test]
+    fn scrollbar_reaches_the_first_of_unmeasured_items(cx: &mut TestAppContext) {
+        let mut cx = cx.add_empty_window();
+        let cx = &mut cx;
+        let state = ListState::new(100, crate::ListAlignment::Top, px(100.));
+        state.scroll_to_end();
+        draw_list(&state, 100., |_| div().h(px(20.)).into_any(), cx);
+        assert!(state.logical_scroll_top().item_ix > 0);
+
+        state.set_offset_from_scrollbar(point(px(0.), px(0.)));
+        draw_list(&state, 100., |_| div().h(px(20.)).into_any(), cx);
+        assert_eq!(state.logical_scroll_top().item_ix, 0);
+        assert_eq!(state.logical_scroll_top().offset_in_item, px(0.));
     }
 
     #[gpui::test]

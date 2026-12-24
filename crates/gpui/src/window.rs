@@ -4162,7 +4162,11 @@ impl Window {
     }
 
     pub(crate) fn appearance_changed(&mut self, cx: &mut App) {
-        self.appearance = self.platform_window.appearance();
+        let appearance = self.platform_window.appearance();
+        if self.appearance != appearance {
+            self.appearance = appearance;
+            self.refresh();
+        }
 
         self.appearance_observers
             .clone()
@@ -8234,6 +8238,9 @@ impl Window {
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_input(event.kind_name());
+        // A listener can dispatch another event, which must not change how this one goes on.
+        let (outer_propagates, outer_default_prevented) =
+            (cx.is_propagating(), self.default_prevented);
         let update_count_before = self.invalidator.update_count();
         // A wheel, a trackpad or a mouse press takes over from a touch fling. Scrolls with a
         // touch source are the fling's own steps, forwarded by a listener.
@@ -8481,10 +8488,17 @@ impl Window {
         #[cfg(feature = "profiler")]
         self.window_profiler.end_input(caused_invalidation);
 
-        DispatchEventResult {
+        let result = DispatchEventResult {
             propagate: cx.is_propagating(),
             default_prevented: self.default_prevented,
+        };
+        self.default_prevented = outer_default_prevented;
+        if outer_propagates {
+            cx.propagate();
+        } else {
+            cx.stop_propagation();
         }
+        result
     }
 
     fn promote_external_drag_to_platform(&mut self, event: &PlatformInput, cx: &mut App) {
@@ -18793,6 +18807,53 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_nested_keystroke_does_not_resume_the_outer_event(cx: &mut TestAppContext) {
+        struct NestedKeyView {
+            focus_handle: FocusHandle,
+            seen_by_parent: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl Render for NestedKeyView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let seen_by_parent = self.seen_by_parent.clone();
+                div()
+                    .on_key_down(move |event, _, _| {
+                        seen_by_parent
+                            .borrow_mut()
+                            .push(event.keystroke.key.to_string());
+                    })
+                    .child(div().track_focus(&self.focus_handle).on_key_down(
+                        |event, window, cx| {
+                            if event.keystroke.key == "f2" {
+                                cx.stop_propagation();
+                                window.dispatch_keystroke(Keystroke::parse("f3").unwrap(), cx);
+                            }
+                        },
+                    ))
+            }
+        }
+
+        let seen_by_parent = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let seen_by_parent = seen_by_parent.clone();
+            move |window, cx| {
+                let focus_handle = cx.focus_handle();
+                focus_handle.focus(window, cx);
+                NestedKeyView {
+                    focus_handle,
+                    seen_by_parent,
+                }
+            }
+        });
+        cx.run_until_parked();
+        cx.platform()
+            .expect_window(window.into())
+            .simulate_scheduled_frame();
+        cx.simulate_keystrokes(window.into(), "f2");
+        assert_eq!(*seen_by_parent.borrow(), ["f3"]);
+    }
+
+    #[gpui::test]
     fn hidden_cached_view_clears_actions_and_reuploads_evicted_image(cx: &mut TestAppContext) {
         crate::actions!(hidden_cached_test, [Ping]);
         let image = std::sync::Arc::new(crate::RenderImage::for_test(1, 8, 8));
@@ -19336,6 +19397,33 @@ mod tests {
             cx.update(|window, _| window.rendered_frame.scene.quads[0].background),
             crate::blue().into()
         );
+    }
+
+    #[gpui::test]
+    fn an_appearance_change_draws_the_window_again(cx: &mut TestAppContext) {
+        struct AppearanceView(Rc<Cell<Option<WindowAppearance>>>);
+
+        impl Render for AppearanceView {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(Some(window.appearance()));
+                div()
+            }
+        }
+
+        let drawn = Rc::new(Cell::new(None));
+        let window = cx.add_window({
+            let drawn = drawn.clone();
+            move |_, _| AppearanceView(drawn)
+        });
+        let test_window = cx.platform().expect_window(window.into());
+        test_window.simulate_scheduled_frame();
+        cx.run_until_parked();
+        assert_eq!(drawn.get(), Some(WindowAppearance::Light));
+
+        test_window.simulate_appearance_change(WindowAppearance::Dark);
+        cx.run_until_parked();
+        test_window.simulate_scheduled_frame();
+        assert_eq!(drawn.get(), Some(WindowAppearance::Dark));
     }
 
     #[gpui::test]

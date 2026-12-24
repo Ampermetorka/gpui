@@ -77,9 +77,9 @@ fn should_suppress_syschar(wparam: WPARAM, is_iconic: bool) -> bool {
     true
 }
 
-fn should_suppress_syscommand(wparam: WPARAM, lparam: LPARAM) -> bool {
+fn should_suppress_syscommand(wparam: WPARAM, lparam: LPARAM, is_movable: bool) -> bool {
     let cmd = (wparam.0 & 0xFFF0) as u32;
-    cmd == SC_KEYMENU && lparam.0 != VK_SPACE.0 as isize
+    cmd == SC_KEYMENU && lparam.0 != VK_SPACE.0 as isize || cmd == SC_MOVE && !is_movable
 }
 
 impl WindowsWindowInner {
@@ -177,7 +177,9 @@ impl WindowsWindowInner {
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
             WM_CHAR => self.handle_char_msg(wparam, lparam),
             WM_SYSCHAR => self.handle_syschar_msg(handle, wparam),
-            WM_SYSCOMMAND => should_suppress_syscommand(wparam, lparam).then_some(0),
+            WM_SYSCOMMAND => {
+                should_suppress_syscommand(wparam, lparam, self.is_movable).then_some(0)
+            }
             WM_PASTE => self.handle_paste_msg(),
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
@@ -2369,5 +2371,22 @@ mod tests {
         assert_eq!(outcome.take(), Some((true, true, true)));
         assert_eq!(calls.get(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn the_system_cannot_move_a_window_that_is_not_movable() {
+        use super::should_suppress_syscommand;
+        use windows::Win32::{
+            Foundation::WPARAM,
+            UI::WindowsAndMessaging::{HTCAPTION, SC_CLOSE, SC_MOVE},
+        };
+
+        for command in [SC_MOVE, SC_MOVE | HTCAPTION] {
+            let command = WPARAM(command as usize);
+            assert!(should_suppress_syscommand(command, LPARAM(0), false));
+            assert!(!should_suppress_syscommand(command, LPARAM(0), true));
+        }
+        let close = WPARAM(SC_CLOSE as usize);
+        assert!(!should_suppress_syscommand(close, LPARAM(0), false));
     }
 }

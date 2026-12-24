@@ -1713,6 +1713,21 @@ mod tests {
     }
 
     #[test]
+    fn a_disabled_binding_with_a_negated_context_is_not_displayed() {
+        let keymap = Keymap::new(vec![
+            KeyBinding::new("ctrl-a", ActionAlpha {}, Some("!(mode == insert)")),
+            KeyBinding::new("ctrl-a", NoAction {}, Some("mode != insert")),
+        ]);
+        assert_eq!(keymap.bindings_for_action(&ActionAlpha {}).count(), 0);
+
+        let keymap = Keymap::new(vec![
+            KeyBinding::new("ctrl-a", ActionAlpha {}, Some("!(mode == insert)")),
+            KeyBinding::new("ctrl-a", NoAction {}, Some("mode != normal")),
+        ]);
+        assert_eq!(keymap.bindings_for_action(&ActionAlpha {}).count(), 1);
+    }
+
+    #[test]
     fn test_possible_next_bindings_exclude_disabled_bindings_with_typed_input() {
         // Option-S reports both its physical key and the character it produced, so typed input
         // matches bindings written with either.

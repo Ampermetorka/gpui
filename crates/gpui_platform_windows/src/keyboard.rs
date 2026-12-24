@@ -67,7 +67,6 @@ impl PlatformKeyboardMapper for WindowsKeyboardMapper {
         }
 
         let shift = shifted_key || keystroke.modifiers.shift;
-        keystroke.modifiers.shift = false;
 
         let Some(key) = self.vkey_to_key.get(&vkey).cloned() else {
             log::error!(
@@ -76,6 +75,7 @@ impl PlatformKeyboardMapper for WindowsKeyboardMapper {
             );
             return KeybindingKeystroke::from_keystroke(keystroke);
         };
+        keystroke.modifiers.shift = false;
 
         keystroke.key = if shift {
             let Some(shifted_key) = self.vkey_to_shifted.get(&vkey).cloned() else {
@@ -854,5 +854,22 @@ mod tests {
                 parse_normal_key(vkey, LPARAM((0x6000 | scan_code) << 16), Modifiers::none());
             assert_eq!(flagged, unflagged);
         }
+    }
+
+    #[test]
+    fn a_key_missing_from_the_layout_keeps_shift() {
+        let mapper = WindowsKeyboardMapper {
+            key_to_vkey: Default::default(),
+            vkey_to_key: Default::default(),
+            vkey_to_shifted: Default::default(),
+        };
+        let keystroke = Keystroke {
+            modifiers: Modifiers::control_shift(),
+            key: "-".to_string(),
+            key_char: None,
+        };
+        let mapped = mapper.map_key_equivalent(keystroke.clone(), true);
+        assert_eq!(*mapped.inner(), keystroke);
+        assert_eq!(*mapped.modifiers(), Modifiers::control_shift());
     }
 }
