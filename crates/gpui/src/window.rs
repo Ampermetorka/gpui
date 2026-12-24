@@ -1170,6 +1170,19 @@ pub(crate) struct PreparedGlyphRun {
     dilation: u8,
 }
 
+/// The radius of a shadow's corner whose edges are `spread` outside the element's, as in
+/// [CSS](https://drafts.csswg.org/css-backgrounds/#shadow-shape).
+fn spread_corner_radius(radius: Pixels, spread: Pixels) -> Pixels {
+    // A radius smaller than the spread grows by less, so that sharp corners stay sharp.
+    let growth = if radius < spread {
+        1. + (radius / spread - 1.).powi(3)
+    } else {
+        1.
+    };
+    // A negative radius would break the SDF in the shader.
+    (radius + spread * growth).max(Pixels::ZERO)
+}
+
 /// Subpixel text needs both platform support and an opaque background to blend against.
 fn can_use_subpixel_rendering(platform_window: &dyn PlatformWindow) -> bool {
     platform_window.is_subpixel_rendering_supported()
@@ -5201,7 +5214,9 @@ impl Window {
                 corner_radii: Corners::default(),
                 color: shadow.color.opacity(opacity),
                 shape_bounds,
-                shape_corner_radii: corner_radii.scale(scale_factor),
+                shape_corner_radii: corner_radii
+                    .map(|radius| spread_corner_radius(*radius, shadow.spread_radius))
+                    .scale(scale_factor),
                 inset: false.into(),
                 pad: 0,
             });
@@ -5229,15 +5244,8 @@ impl Window {
                 continue;
             }
             let hole = (bounds + shadow.offset).dilate(-shadow.spread_radius);
-            // Clamp at zero so a large spread can't produce negative radii, which would
-            // break the SDF in the shader.
-            let zero = Pixels::ZERO;
-            let hole_corner_radii = Corners {
-                top_left: (corner_radii.top_left - shadow.spread_radius).max(zero),
-                top_right: (corner_radii.top_right - shadow.spread_radius).max(zero),
-                bottom_right: (corner_radii.bottom_right - shadow.spread_radius).max(zero),
-                bottom_left: (corner_radii.bottom_left - shadow.spread_radius).max(zero),
-            };
+            let hole_corner_radii =
+                corner_radii.map(|radius| spread_corner_radius(*radius, -shadow.spread_radius));
             self.rendered_frame.insert_primitive(Shadow {
                 order: 0,
                 blur_radius: shadow.blur_radius.scale(scale_factor),
@@ -11778,6 +11786,45 @@ mod tests {
                     assert_eq!(hole.size, crate::Size::default(), "{message}");
                     assert_eq!(hole.origin.x.0.fract(), 0., "{message}");
                     assert_eq!(hole.origin.y.0.fract(), 0., "{message}");
+                }
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn test_shadow_spread_keeps_the_shape_of_corners(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let bounds = Bounds::new(point(px(30.), px(40.)), size(px(80.), px(80.)));
+            // Each case is the element's radius, how far the spread moves the edge
+            // outward, and the radius CSS gives the shadow.
+            for (radius, outward, expected) in [
+                (px(12.), px(0.), px(12.)),
+                (px(12.), px(8.), px(20.)),
+                (px(12.), px(-8.), px(4.)),
+                (px(12.), px(-16.), px(0.)),
+                (px(4.), px(8.), px(11.)),
+                (px(0.), px(8.), px(0.)),
+                (px(0.), px(-8.), px(0.)),
+            ] {
+                let radii = Corners::all(radius);
+                let shadow = crate::BoxShadow::new(px(0.), px(0.), crate::red());
+                window.clear_painted_scene();
+                window.paint_drop_shadows(bounds, radii, &[shadow.clone().spread_radius(outward)]);
+                window.paint_inset_shadows(
+                    bounds,
+                    radii,
+                    &[shadow.spread_radius(-outward).inset()],
+                );
+                let scale = window.scale_factor();
+                let shadows = &window.flatten_painted_scene().shadows;
+                assert_eq!(shadows.len(), 2);
+                for shadow in shadows {
+                    assert_eq!(
+                        shadow.shape_corner_radii,
+                        Corners::all(expected.scale(scale)),
+                        "scale={scale}, radius={radius:?}, outward={outward:?}, inset={}",
+                        shadow.inset.as_bool()
+                    );
                 }
             }
         });
