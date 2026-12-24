@@ -226,7 +226,8 @@ fn joined_string(item: &ClipboardItem) -> Option<ClipboardString> {
         })
         .reduce(|mut joined, string| {
             joined.text.push_str(&string.text);
-            joined.metadata = joined.metadata.or(string.metadata);
+            // It describes one of the strings, not the whole text.
+            joined.metadata = None;
             joined
         })
 }
@@ -697,38 +698,27 @@ mod tests {
 
     #[test]
     fn clipboard_joins_string_entries_into_one_text() {
-        let item = ClipboardItem {
-            entries: vec![
-                ClipboardString::new("first\n".into()).into(),
-                files(&[r"C:\Temp\file.txt"]),
-                ClipboardString::new("second".into())
-                    .with_json_metadata(vec![5])
-                    .into(),
-            ],
-        };
-        let formats = prepare_formats(&item).unwrap();
-        assert_eq!(
-            formats.iter().map(|(id, _)| *id).collect_vec(),
-            [
-                CF_UNICODETEXT.0 as u32,
-                *CLIPBOARD_HASH_FORMAT,
-                *CLIPBOARD_METADATA_FORMAT,
-                CF_HDROP.0 as u32,
-            ]
-        );
+        for marked in 0..2 {
+            let mut strings = ["first\n", "second"].map(|text| ClipboardString::new(text.into()));
+            // It describes one of the strings, so the whole text comes without it.
+            strings[marked].metadata = Some("[5]".into());
+            let [first, second] = strings;
+            let item = ClipboardItem {
+                entries: vec![first.into(), files(&[r"C:\Temp\file.txt"]), second.into()],
+            };
+            let formats = prepare_formats(&item).unwrap();
+            assert_eq!(
+                formats.iter().map(|(id, _)| *id).collect_vec(),
+                [CF_UNICODETEXT.0 as u32, CF_HDROP.0 as u32]
+            );
 
-        let text = LockedGlobal::lock(*formats[0].1).unwrap();
-        let expected = "first\r\nsecond\0"
-            .encode_utf16()
-            .flat_map(u16::to_ne_bytes)
-            .collect_vec();
-        assert!(text.as_bytes().starts_with(&expected));
-        // The metadata is only read back if its hash matches the whole text.
-        let hash = LockedGlobal::lock(*formats[1].1).unwrap();
-        assert!(
-            hash.as_bytes()
-                .starts_with(&ClipboardString::text_hash("first\nsecond").to_ne_bytes())
-        );
+            let text = LockedGlobal::lock(*formats[0].1).unwrap();
+            let expected = "first\r\nsecond\0"
+                .encode_utf16()
+                .flat_map(u16::to_ne_bytes)
+                .collect_vec();
+            assert!(text.as_bytes().starts_with(&expected));
+        }
     }
 
     #[test]
