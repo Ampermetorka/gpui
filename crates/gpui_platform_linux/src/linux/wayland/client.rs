@@ -4353,7 +4353,18 @@ mod tests {
             assert_eq!(cursor(), Some((CursorStyle::IBeam, factor)));
         }
 
+        // The desktop's cursor settings changed.
+        let change_settings = || {
+            let mut state = client.wayland.0.borrow_mut();
+            state.raster_cursor = None;
+            state.refresh_cursor_after_settings_change();
+            state.raster_cursor
+        };
+        assert_eq!(change_settings(), Some((CursorStyle::IBeam, 1)));
+
         client.wayland.hide_cursor_until_mouse_moves();
+        assert_eq!(change_settings(), None);
+        client.wayland.0.borrow_mut().raster_cursor = Some((CursorStyle::IBeam, 1));
         client.send(&output, wl_output::Event::Scale { factor: 2 });
         client.send(&output, wl_output::Event::Done);
         assert_eq!(cursor(), Some((CursorStyle::IBeam, 1)));
