@@ -47,11 +47,13 @@ const MESSAGES: usize = 16;
 
 struct Chat {
     opened: usize,
+    end_of_messages: &'static str,
 }
 
 impl Render for Chat {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let first = self.opened * MESSAGES;
+        let end = self.end_of_messages;
         div()
             .size_full()
             .font_family("Segoe UI")
@@ -59,18 +61,31 @@ impl Render for Chat {
             .children((first..first + MESSAGES).map(|message| {
                 div().child(format!(
                     "{message}. Съешь ещё этих мягких французских булок да выпей же чаю, а потом \
-                     напиши мне, во сколько ты сегодня приедешь и что купить по дороге домой"
+                     напиши мне, во сколько ты сегодня приедешь и что купить по дороге домой{end}"
                 ))
             }))
     }
 }
 
 /// Every frame shows messages that no frame before it has shown.
-#[gpui::bench]
-fn open_chat(cx: &mut BenchAppContext) {
+#[gpui::bench(inputs = ["plain", "emoji"], input_name = "messages")]
+fn open_chat(case: &&str, cx: &mut BenchAppContext) {
+    let end_of_messages = match *case {
+        "plain" => "",
+        "emoji" => " 😀",
+        _ => unreachable!(),
+    };
+    let emoji = include_bytes!("../../gpui/test_fonts/GpuiTestEmoji.ttf");
+    cx.update(|cx| cx.text_system().add_fonts(vec![Cow::Borrowed(emoji)]))
+        .unwrap();
     let mut window = cx.add_empty_window();
     window.simulate_resize(size(px(640.), px(720.)));
-    let chat = window.update(|window, cx| window.replace_root(cx, |_, _| Chat { opened: 0 }));
+    let chat = window.update(|window, cx| {
+        window.replace_root(cx, |_, _| Chat {
+            opened: 0,
+            end_of_messages,
+        })
+    });
     cx.run_until_idle();
     let glyphs = window.update(|window, _| {
         let counts = window.rendered_scene().primitive_counts();
