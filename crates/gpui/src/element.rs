@@ -786,7 +786,13 @@ impl AnyElement {
         E: 'static + Element,
         E::RequestLayoutState: Any,
     {
-        AnyElement(element_box!(Drawable::new(element), dyn ElementObject))
+        // Built in place: this runs for every element of every frame.
+        AnyElement(match ElementBox::new_with(|| Drawable::new(element)) {
+            ElementBox::Arena(element) => {
+                ElementBox::Arena(element.map(|element| element as &mut dyn ElementObject))
+            }
+            ElementBox::Heap(element) => ElementBox::Heap(element),
+        })
     }
 
     /// Attempt to downcast a reference to the boxed element to a specific type.
