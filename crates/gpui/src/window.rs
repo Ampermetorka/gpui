@@ -4480,19 +4480,9 @@ impl Window {
 
     /// Returns whether this window is considered to be the window
     /// that currently owns the mouse cursor.
-    /// On platforms without window hover tracking, this follows window activation.
+    /// On iOS, which doesn't track the pointer, this follows window activation.
     pub fn is_window_hovered(&self) -> bool {
-        if cfg!(any(
-            target_os = "macos",
-            target_os = "windows",
-            target_os = "linux",
-            target_os = "freebsd",
-            target_family = "wasm"
-        )) {
-            self.hovered.get()
-        } else {
-            self.is_window_active()
-        }
+        self.hovered.get()
     }
 
     /// Toggle zoom on the window.
@@ -11670,7 +11660,6 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
 
 #[cfg(test)]
 mod tests {
-    use crate::TestBackgroundExecutorExt as _;
     use futures::channel::oneshot;
     use std::{
         cell::{Cell, RefCell},
@@ -13980,7 +13969,7 @@ mod tests {
         test_window.simulate_frame_request(Default::default());
         assert!(!callback_ran.get());
         assert!(test_window.frame_wake_count() > baseline);
-        cx.executor().advance_clock(interval);
+        cx.advance_clock(interval);
         test_window.simulate_frame_request(Default::default());
         assert!(callback_ran.get());
     }
@@ -15937,7 +15926,7 @@ mod tests {
         window
             .update(cx, |_, window, _| window.activate_window())
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         window
             .update(cx, |this, window, cx| {
@@ -16232,7 +16221,7 @@ mod tests {
             touch(cx, 1, TouchPhase::Moved, 60., 10);
             touch(cx, 1, TouchPhase::Moved, 30., 20);
             touch(cx, 1, TouchPhase::Ended, 30., 30);
-            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.advance_clock(Duration::from_millis(16));
             cx.update(|window, cx| {
                 window.run_next_frame_callbacks(cx);
                 assert!(window.touch_gestures.has_momentum());
@@ -16609,8 +16598,8 @@ mod tests {
                 move |_, _| LongPressListener { phases, response }
             });
             dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 0.);
-            cx.executor().advance_clock(Duration::from_millis(501));
-            cx.executor().run_until_parked();
+            cx.advance_clock(Duration::from_millis(501));
+            cx.run_until_parked();
             window
                 .update(cx, |_, window, _| {
                     assert_eq!(
@@ -16711,7 +16700,7 @@ mod tests {
         let dragged = scrolls.take();
         assert!(!dragged.is_empty() && !dragged.contains(&true));
 
-        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.advance_clock(Duration::from_millis(16));
         cx.update(|window, cx| {
             for callback in window.next_frame_callbacks.take() {
                 callback(window, cx);
@@ -16737,8 +16726,8 @@ mod tests {
             .unwrap();
 
         dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 0.);
-        cx.executor().advance_clock(Duration::from_millis(501));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(501));
+        cx.run_until_parked();
         dispatch_touch(window, cx, TouchId(1), TouchPhase::Moved, 2.);
 
         assert_eq!(phases.borrow().as_slice(), [TouchPhase::Started]);
@@ -16816,8 +16805,8 @@ mod tests {
             });
             dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 0.);
             dispatch_touch(window, cx, TouchId(1), phase, position);
-            cx.executor().advance_clock(Duration::from_millis(501));
-            cx.executor().run_until_parked();
+            cx.advance_clock(Duration::from_millis(501));
+            cx.run_until_parked();
 
             assert!(phases.borrow().is_empty(), "{phase:?} allowed long press");
         }
@@ -16864,16 +16853,16 @@ mod tests {
         });
         let first_touch = TouchId(1);
         dispatch_touch(window, cx, first_touch, TouchPhase::Started, 0.);
-        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.advance_clock(Duration::from_millis(250));
         dispatch_touch(window, cx, first_touch, TouchPhase::Cancelled, 0.);
         dispatch_touch(window, cx, TouchId(2), TouchPhase::Started, 10.);
 
-        cx.executor().advance_clock(Duration::from_millis(251));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(251));
+        cx.run_until_parked();
         assert!(phases.borrow().is_empty());
 
-        cx.executor().advance_clock(Duration::from_millis(250));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
         assert_eq!(phases.borrow().as_slice(), [TouchPhase::Started]);
     }
 
@@ -17271,7 +17260,7 @@ mod tests {
         });
         cx.update(|window, _| window.set_scale_factor(1.5));
         cx.simulate_mouse_move(point(px(40.), px(40.)), None, crate::Modifiers::default());
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
         let bounds = cx.debug_bounds("tooltip").unwrap();
@@ -17281,7 +17270,7 @@ mod tests {
             None,
             crate::Modifiers::default(),
         );
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(cx.debug_bounds("tooltip"), Some(bounds));
@@ -17879,7 +17868,7 @@ mod tests {
         let mut cx = crate::VisualTestContext::from_window(window.into(), cx);
         cx.simulate_resize(size(px(800.), px(600.)));
         cx.simulate_mouse_move(point(px(790.), px(590.)), None, crate::Modifiers::default());
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(
@@ -18238,8 +18227,7 @@ mod tests {
                 Some([Keystroke::parse("shift").expect("valid keystroke")].as_slice())
             );
         });
-        cx.background_executor()
-            .advance_clock(Duration::from_secs(2));
+        cx.advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
         cx.update(|window, cx| {
             assert!(!window.has_pending_keystrokes());
@@ -18288,8 +18276,7 @@ mod tests {
         };
         cx.simulate_modifiers_change(shift);
         cx.simulate_modifiers_change(Modifiers::default());
-        cx.background_executor()
-            .advance_clock(Duration::from_millis(500));
+        cx.advance_clock(Duration::from_millis(500));
         cx.update(|window, cx| {
             assert!(window.has_pending_keystrokes());
             assert_eq!(view.read(cx).action_count, 0);
@@ -18300,8 +18287,7 @@ mod tests {
             assert!(!window.has_pending_keystrokes());
             assert_eq!(view.read(cx).action_count, 1);
         });
-        cx.background_executor()
-            .advance_clock(Duration::from_secs(2));
+        cx.advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
         cx.update(|window, cx| {
             assert!(!window.has_pending_keystrokes());
@@ -18468,7 +18454,7 @@ mod tests {
         });
         let touch = TouchId(1);
         for pause in [Duration::ZERO, Duration::from_secs(1)] {
-            cx.executor().advance_clock(pause);
+            cx.advance_clock(pause);
             dispatch_touch(taps, cx, touch, TouchPhase::Started, 10.);
             dispatch_touch(taps, cx, touch, TouchPhase::Ended, 10.);
         }
@@ -18479,7 +18465,7 @@ mod tests {
     fn a_fling_follows_the_executor_clock(cx: &mut TestAppContext) {
         let (window, _) = fling_window(cx, false);
         fling_flick(window, cx, true);
-        cx.executor().advance_clock(Duration::from_secs(60));
+        cx.advance_clock(Duration::from_secs(60));
         window
             .update(cx, |_, window, cx| window.run_next_frame_callbacks(cx))
             .unwrap();
@@ -20984,8 +20970,7 @@ mod tests {
             }))
         });
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, crate::Modifiers::default());
-        cx.background_executor()
-            .advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         cx.run_frame();
         assert_eq!(
@@ -21028,8 +21013,7 @@ mod tests {
             None,
             crate::Modifiers::default(),
         );
-        cx.background_executor()
-            .advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked_with_frame();
         let original = cx.debug_bounds("tooltip").unwrap();
         assert_eq!(original.origin, point(px(999.), px(699.)));
@@ -21057,8 +21041,7 @@ mod tests {
         let cx = &mut cx;
         cx.simulate_resize(size(px(800.), px(600.)));
         cx.simulate_mouse_move(point(px(3.), px(4.)), None, crate::Modifiers::default());
-        cx.background_executor()
-            .advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked_with_frame();
         assert_eq!(
             cx.debug_bounds("tooltip").unwrap().origin,
@@ -21082,8 +21065,7 @@ mod tests {
         cx.simulate_resize(size(px(800.), px(600.)));
         cx.update(|window, _| window.set_client_inset(px(10.)));
         cx.simulate_mouse_move(point(px(400.), px(300.)), None, crate::Modifiers::default());
-        cx.background_executor()
-            .advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked_with_frame();
         assert_eq!(
             cx.debug_bounds("tooltip"),
@@ -21100,8 +21082,7 @@ mod tests {
         let cx = &mut cx;
         cx.simulate_resize(size(px(800.), px(600.)));
         cx.simulate_mouse_move(point(px(400.), px(300.)), None, crate::Modifiers::default());
-        cx.background_executor()
-            .advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked_with_frame();
         assert_eq!(
             cx.debug_bounds("tooltip"),

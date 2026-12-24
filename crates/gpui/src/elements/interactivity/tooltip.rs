@@ -610,7 +610,6 @@ fn handle_tooltip_check_visible_and_update(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TestBackgroundExecutorExt as _;
     use crate::{
         AppContext as _, Context, ExternalPaths, InputEvent as _, InteractiveElement as _,
         IntoElement, Modifiers, MouseButton, ParentElement as _, Render, ScrollDelta,
@@ -682,8 +681,7 @@ mod tests {
             });
             let cx = &mut cx;
             cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
-            cx.background_executor()
-                .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+            cx.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
             cx.run_until_parked_with_frame();
             let tooltip = target.tooltip.take().unwrap();
             assert!(tooltip.upgrade().is_some());
@@ -959,7 +957,7 @@ mod tests {
             );
         })
         .unwrap();
-        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        cx.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         cx.run_until_parked();
         assert!(matches!(
             active_tooltip.borrow().as_ref(),
@@ -995,7 +993,7 @@ mod tests {
             );
         })
         .unwrap();
-        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        cx.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         cx.run_until_parked();
         assert!(matches!(
             active_tooltip.borrow().as_ref(),
@@ -1107,13 +1105,13 @@ mod tests {
             );
         })
         .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.advance_clock(Duration::from_millis(200));
         cx.update_window(target_window, |_, window, cx| {
             window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
             assert!(!cx.has_active_drag());
         })
         .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.advance_clock(Duration::from_millis(400));
         cx.run_until_parked();
         assert!(active_tooltip.borrow().is_none());
 
@@ -1134,7 +1132,7 @@ mod tests {
             active_tooltip.borrow().as_ref(),
             Some(ActiveTooltip::WaitingForShow { .. })
         ));
-        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.advance_clock(Duration::from_millis(100));
         cx.update_window(target_window, |_, window, cx| {
             window.dispatch_event(
                 FileDropEvent::Entered {
@@ -1148,13 +1146,13 @@ mod tests {
         })
         .unwrap();
         assert!(active_tooltip.borrow().is_none());
-        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.advance_clock(Duration::from_millis(100));
         cx.update_window(target_window, |_, window, cx| {
             window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
             assert!(!cx.has_active_drag());
         })
         .unwrap();
-        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        cx.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         cx.run_until_parked();
         assert!(active_tooltip.borrow().is_none());
 
@@ -1171,7 +1169,7 @@ mod tests {
             );
         })
         .unwrap();
-        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        cx.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         cx.run_until_parked();
         assert!(matches!(
             active_tooltip.borrow().as_ref(),
@@ -1277,7 +1275,7 @@ mod tests {
             );
         })
         .unwrap();
-        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        cx.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         cx.run_until_parked();
         assert!(matches!(
             active_tooltip.borrow().as_ref(),
@@ -1317,7 +1315,7 @@ mod tests {
             assert!(!cx.has_active_drag());
         })
         .unwrap();
-        cx.executor().advance_clock(HOVERABLE_TOOLTIP_HIDE_DELAY);
+        cx.advance_clock(HOVERABLE_TOOLTIP_HIDE_DELAY);
         cx.run_until_parked();
         cx.update_window(target_window, |_, window, cx| {
             window.draw(cx).clear(cx);
@@ -1421,7 +1419,7 @@ mod tests {
             );
         })
         .unwrap();
-        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        cx.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         cx.run_until_parked();
         assert_eq!(source_builds.get(), 1);
         source_paints.set(0);
@@ -1498,7 +1496,7 @@ mod tests {
             window.draw(cx).clear(cx);
         })
         .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(150));
+        cx.advance_clock(Duration::from_millis(150));
         cx.update_window(window, |_, window, cx| {
             window.dispatch_event(
                 MouseUpEvent {
@@ -1535,7 +1533,7 @@ mod tests {
             );
         })
         .unwrap();
-        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        cx.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         cx.run_until_parked();
         source_paints.set(0);
         cx.update_window(window, |_, window, cx| {
@@ -1576,7 +1574,7 @@ mod tests {
             window.draw(cx).clear(cx);
         })
         .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(150));
+        cx.advance_clock(Duration::from_millis(150));
         cx.update_window(window, |_, window, cx| {
             window.dispatch_event(
                 MouseUpEvent {
@@ -1613,7 +1611,7 @@ mod tests {
             );
         })
         .unwrap();
-        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        cx.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         cx.run_until_parked();
         source_paints.set(0);
         cx.update_window(window, |_, window, cx| {
@@ -1693,7 +1691,7 @@ mod tests {
             window.draw(cx).clear(cx);
         })
         .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(150));
+        cx.advance_clock(Duration::from_millis(150));
         cx.update_window(window, |_, window, cx| {
             window.dispatch_event(
                 MouseUpEvent {
@@ -1708,7 +1706,7 @@ mod tests {
             assert!(!cx.has_active_drag());
         })
         .unwrap();
-        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        cx.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         cx.run_until_parked();
         cx.update_window(window, |_, window, cx| {
             window.draw(cx).clear(cx);

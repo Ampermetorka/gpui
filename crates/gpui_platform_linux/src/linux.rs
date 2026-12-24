@@ -15,7 +15,7 @@ mod renderer;
 #[cfg(any(feature = "x11", feature = "wayland"))]
 mod shared_memory;
 mod system_notifications;
-#[cfg(any(feature = "wayland", feature = "x11"))]
+#[cfg(feature = "text-system")]
 mod text_system;
 #[cfg(feature = "wayland")]
 mod wayland;
@@ -35,7 +35,7 @@ pub(crate) use platform::*;
 pub(crate) use renderer::*;
 #[cfg(any(feature = "x11", feature = "wayland"))]
 pub(crate) use shared_memory::*;
-#[cfg(any(feature = "wayland", feature = "x11"))]
+#[cfg(feature = "text-system")]
 pub(crate) use text_system::*;
 #[cfg(feature = "wayland")]
 pub(crate) use wayland::*;

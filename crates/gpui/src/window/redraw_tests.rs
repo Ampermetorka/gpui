@@ -192,7 +192,7 @@ async fn showing_a_tooltip_keeps_the_other_cached_views(cx: &mut TestAppContext)
         .pane(|_, _| div());
     page.move_to(10., 10.);
     let shown = page.renders_after(|cx| {
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
     });
     assert!(page.cx.debug_bounds("tooltip").is_some());
@@ -444,7 +444,7 @@ fn a_key_press_ends_hover_listeners_and_tooltips_without_hover_styles(cx: &mut T
     assert!(!hovered.get());
 
     page.move_to(10., 60.);
-    page.cx.executor().advance_clock(Duration::from_secs(1));
+    page.cx.advance_clock(Duration::from_secs(1));
     page.settle();
     assert!(page.cx.debug_bounds("tooltip").is_some());
     page.cx.simulate_keystrokes("a");

@@ -57,7 +57,7 @@ fn a_trackpad_gesture_scrolls_the_pane_where_it_started(cx: &mut TestAppContext)
             (250, Moved, 150., trackpad, [-80., -70.]),
             (0, Moved, 50., trackpad, [-80., -80.]),
         ] {
-            cx.executor().advance_clock(Duration::from_millis(pause));
+            cx.advance_clock(Duration::from_millis(pause));
             cx.simulate_event(ScrollEvent {
                 position: point(px(x), px(50.)),
                 delta,

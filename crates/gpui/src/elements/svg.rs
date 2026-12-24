@@ -936,7 +936,7 @@ mod tests {
         });
         cx.run_until_parked();
         let pose_after = move |advance: Duration| {
-            cx.executor().advance_clock(advance);
+            cx.advance_clock(advance);
             cx.update(|window, cx| {
                 window.run_next_frame_callbacks(cx);
                 window.advance_scene_animations(cx);
@@ -1129,7 +1129,7 @@ mod tests {
         });
         let cx = &mut cx;
         let mut drawn_after = |advance: Duration| {
-            cx.executor().advance_clock(advance);
+            cx.advance_clock(advance);
             cx.update(|window, cx| {
                 window.refresh();
                 window.draw(cx).clear(cx);

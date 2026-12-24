@@ -2167,33 +2167,39 @@ fn finish_ime_composition(handle: HWND, action: NOTIFY_IME_INDEX) {
 }
 
 fn parse_ime_composition_string(ctx: HIMC, comp_type: IME_COMPOSITION_STRING) -> Option<Vec<u16>> {
-    // SAFETY: `ctx` is a valid IMC handle from `ImmGetContext`; passing `None` queries the byte length.
-    let string_len = unsafe { ImmGetCompositionStringW(ctx, comp_type, None, 0) };
-    read_ime_utf16_string(string_len, |buffer, len| {
-        // SAFETY: `buffer` is 2-byte aligned and has capacity for at least `len` bytes.
-        unsafe { ImmGetCompositionStringW(ctx, comp_type, Some(buffer.as_mut_ptr().cast()), len) }
+    let bytes = read_ime_composition(ctx, comp_type)?;
+    Some(utf16_from_bytes(&bytes))
+}
+
+fn read_ime_composition(ctx: HIMC, comp_type: IME_COMPOSITION_STRING) -> Option<Vec<u8>> {
+    read_sized(|buffer| {
+        let (ptr, len) = match buffer {
+            Some(buffer) => (Some(buffer.as_mut_ptr().cast()), buffer.len() as u32),
+            None => (None, 0),
+        };
+        // SAFETY: `ptr` is either null with a length of 0, or points to `len` writable bytes
+        // that outlive the call.
+        unsafe { ImmGetCompositionStringW(ctx, comp_type, ptr, len) }
     })
 }
 
-fn read_ime_utf16_string(
-    len_bytes: i32,
-    read_into: impl FnOnce(&mut [u16], u32) -> i32,
-) -> Option<Vec<u16>> {
-    if len_bytes < 0 {
-        return None;
+/// Asks `read` for a size in bytes, then calls it again with a buffer of that size.
+///
+/// `read` returns what `ImmGetCompositionStringW` does: a number of bytes, or a negative
+/// `IMM_ERROR_*` code, for which this returns `None`.
+fn read_sized(mut read: impl FnMut(Option<&mut [u8]>) -> i32) -> Option<Vec<u8>> {
+    let size = usize::try_from(read(None)).ok()?;
+    let mut bytes = vec![0; size];
+    if size > 0 {
+        let written = usize::try_from(read(Some(&mut bytes))).ok()?;
+        bytes.truncate(written);
     }
-    let byte_len = len_bytes as usize;
-    if byte_len == 0 {
-        return Some(Vec::new());
-    }
-    let mut buffer = vec![0u16; byte_len.div_ceil(2)];
-    let written = read_into(&mut buffer, byte_len as u32);
-    if written < 0 {
-        return None;
-    }
-    let units = (written as usize / 2).min(buffer.len());
-    buffer.truncate(units);
-    Some(buffer)
+    Some(bytes)
+}
+
+fn utf16_from_bytes(bytes: &[u8]) -> Vec<u16> {
+    let (units, _) = bytes.as_chunks();
+    units.iter().copied().map(u16::from_ne_bytes).collect()
 }
 
 #[inline]
@@ -2204,27 +2210,9 @@ fn retrieve_composition_cursor_position(ctx: HIMC) -> usize {
 }
 
 fn should_use_ime_cursor_position(ctx: HIMC, cursor_pos: usize) -> bool {
-    // SAFETY: `ctx` is an active IME context owned by the current `ImeContext` guard.
-    let Some(attrs_size) = crate::util::ime_positive_len(unsafe {
-        ImmGetCompositionStringW(ctx, GCS_COMPATTR, None, 0)
-    }) else {
+    let Some(attrs) = read_ime_composition(ctx, GCS_COMPATTR) else {
         return false;
     };
-
-    let mut attrs = vec![0u8; attrs_size];
-    // SAFETY: `attrs` has `attrs_size` writable bytes and outlives the call.
-    let result = unsafe {
-        ImmGetCompositionStringW(
-            ctx,
-            GCS_COMPATTR,
-            Some(attrs.as_mut_ptr() as *mut _),
-            attrs_size as u32,
-        )
-    };
-    let Some(written) = crate::util::ime_positive_len(result) else {
-        return false;
-    };
-    let attrs = &attrs[..written.min(attrs.len())];
 
     // Keep the cursor adjacent to the inserted text by only using the suggested position
     // if it's adjacent to unconverted text.
@@ -2269,11 +2257,14 @@ pub(super) fn notify_frame_changed(handle: HWND) {
 
 #[cfg(test)]
 mod tests {
-    use super::{hidden_titlebar_getobject_result, ime_caret_rect};
+    use super::{hidden_titlebar_getobject_result, ime_caret_rect, read_sized, utf16_from_bytes};
     use gpui::{Bounds, point, px, size};
     use windows::Win32::{
         Foundation::{E_NOINTERFACE, LPARAM},
-        UI::WindowsAndMessaging::{OBJID_CLIENT, OBJID_TITLEBAR},
+        UI::{
+            Input::Ime::{IMM_ERROR_GENERAL, IMM_ERROR_NODATA},
+            WindowsAndMessaging::{OBJID_CLIENT, OBJID_TITLEBAR},
+        },
     };
 
     #[test]
@@ -2322,72 +2313,44 @@ mod tests {
     }
 
     #[test]
-    fn read_ime_utf16_string_handles_errors_short_reads_and_odd_lengths() {
-        use super::read_ime_utf16_string;
+    fn test_ime_composition_errors_are_not_sizes() {
+        for error in [IMM_ERROR_NODATA, IMM_ERROR_GENERAL] {
+            assert_eq!(read_sized(|_| error), None);
+            assert_eq!(
+                read_sized(|buffer| if buffer.is_some() { error } else { 4 }),
+                None
+            );
+        }
 
-        assert_eq!(
-            read_ime_utf16_string(-1, |_, _| panic!("unexpected read")),
-            None
-        );
-        assert_eq!(
-            read_ime_utf16_string(-2, |_, _| panic!("unexpected read")),
-            None
-        );
-        assert_eq!(
-            read_ime_utf16_string(0, |_, _| panic!("unexpected read")),
-            Some(Vec::new())
-        );
+        // An empty composition is still reported, so that it clears the marked text.
+        assert_eq!(read_sized(|_| 0), Some(Vec::new()));
+    }
 
-        assert_eq!(
-            read_ime_utf16_string(6, |buffer, len| {
-                assert_eq!(buffer.len(), 3);
-                assert_eq!(len, 6);
-                -1
-            }),
-            None
-        );
-        assert_eq!(
-            read_ime_utf16_string(6, |buffer, len| {
-                assert_eq!(buffer.len(), 3);
-                assert_eq!(len, 6);
-                -2
-            }),
-            None
-        );
+    #[test]
+    fn test_ime_composition_keeps_only_the_bytes_written() {
+        let read = read_sized(|buffer| {
+            let Some(buffer) = buffer else {
+                return 6;
+            };
+            buffer[..2].copy_from_slice(&[1, 2]);
+            2
+        });
+        assert_eq!(read, Some(vec![1, 2]));
+    }
 
-        assert_eq!(
-            read_ime_utf16_string(10, |buffer, len| {
-                assert_eq!(buffer.len(), 5);
-                assert_eq!(len, 10);
-                buffer[0] = 0x3042;
-                buffer[1] = 0x3044;
-                4
-            }),
-            Some(vec![0x3042, 0x3044])
-        );
+    #[test]
+    fn test_ime_composition_text_decodes_from_unaligned_bytes() {
+        let mut bytes = vec![0xff];
+        bytes.extend("にほ".encode_utf16().flat_map(u16::to_ne_bytes));
+        let text = utf16_from_bytes(&bytes[1..]);
+        assert_eq!(String::from_utf16(&text).unwrap(), "にほ");
+    }
 
-        assert_eq!(
-            read_ime_utf16_string(5, |buffer, len| {
-                assert_eq!(buffer.len(), 3);
-                assert_eq!(len, 5);
-                buffer[0] = 0x0041;
-                buffer[1] = 0x0042;
-                buffer[2] = 0x0043;
-                5
-            }),
-            Some(vec![0x0041, 0x0042])
-        );
-
-        assert_eq!(
-            read_ime_utf16_string(4, |buffer, len| {
-                assert_eq!(buffer.len(), 2);
-                assert_eq!(len, 4);
-                buffer[0] = 0x0058;
-                buffer[1] = 0x0059;
-                8
-            }),
-            Some(vec![0x0058, 0x0059])
-        );
+    #[test]
+    fn ime_composition_text_drops_half_a_character_and_ignores_a_length_that_is_too_large() {
+        assert_eq!(utf16_from_bytes(b"A\0B\0C"), [0x41, 0x42]);
+        let read = read_sized(|buffer| if buffer.is_some() { 8 } else { 4 });
+        assert_eq!(read, Some(vec![0; 4]));
     }
 
     #[test]

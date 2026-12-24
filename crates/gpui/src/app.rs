@@ -522,21 +522,14 @@ impl MissingGlyphCallbackSlot {
 /// Defines when the application should automatically quit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QuitMode {
-    /// Use [`QuitMode::Explicit`] on macOS and [`QuitMode::LastWindowClosed`] on other platforms.
+    /// Follow the platform's convention: [`QuitMode::LastWindowClosed`] on Windows, Linux and
+    /// FreeBSD, and [`QuitMode::Explicit`] on macOS, iOS and the web.
     #[default]
     Default,
     /// Quit automatically when the last window is closed.
     LastWindowClosed,
     /// Quit only when requested via [`App::quit`].
     Explicit,
-}
-
-fn quits_when_last_window_closed(mode: QuitMode) -> bool {
-    match mode {
-        QuitMode::Explicit => false,
-        QuitMode::LastWindowClosed => true,
-        QuitMode::Default => cfg!(not(target_os = "macos")),
-    }
 }
 
 /// The windows requested with [`App::open_window`] that have not opened yet.
@@ -2549,8 +2542,16 @@ impl App {
     /// By default, [`QuitMode::Default`] is used.
     pub fn set_quit_mode(&mut self, mode: QuitMode) {
         self.quit_mode = mode;
-        if !quits_when_last_window_closed(mode) {
+        if !self.quits_when_last_window_closed() {
             self.pending_windows.quit_if_none_opens.set(false);
+        }
+    }
+
+    fn quits_when_last_window_closed(&self) -> bool {
+        match self.quit_mode {
+            QuitMode::Explicit => false,
+            QuitMode::LastWindowClosed => true,
+            QuitMode::Default => self.platform.quits_after_last_window_by_default(),
         }
     }
 
@@ -3720,7 +3721,7 @@ impl App {
 
                     cx.notify_window_closed(window_id);
 
-                    if quits_when_last_window_closed(cx.quit_mode) && cx.windows.is_empty() {
+                    if cx.quits_when_last_window_closed() && cx.windows.is_empty() {
                         if cx.pending_windows.count.get() > 0 {
                             cx.pending_windows.quit_if_none_opens.set(true);
                         } else {

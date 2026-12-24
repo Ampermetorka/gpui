@@ -93,7 +93,7 @@ pub(crate) enum SystemPowerEvent {
 }
 
 pub(crate) type LinuxTextSystem = cfg_select! {
-    any(feature = "wayland", feature = "x11") => crate::linux::BackgroundTextSystem,
+    feature = "text-system" => crate::linux::BackgroundTextSystem,
     _ => gpui::NoopTextSystem,
 };
 
@@ -138,8 +138,8 @@ impl LinuxCommon {
         let (power_sender, power_receiver) = calloop::channel::channel();
 
         let text_system = Arc::new(cfg_select! {
-            all(target_os = "linux", not(target_env = "ohos"), any(feature = "wayland", feature = "x11")) => LinuxTextSystem::new("sans-serif"),
-            any(feature = "wayland", feature = "x11") => LinuxTextSystem::new("IBM Plex Sans"),
+            all(target_os = "linux", not(target_env = "ohos"), feature = "text-system") => LinuxTextSystem::new("sans-serif"),
+            feature = "text-system" => LinuxTextSystem::new("IBM Plex Sans"),
             _ => LinuxTextSystem::new(),
         });
 
@@ -742,6 +742,10 @@ impl Platform for LinuxPlatform {
         }
         #[cfg(feature = "x11")]
         crate::linux::wait_for_clipboard_handovers();
+    }
+
+    fn quits_after_last_window_by_default(&self) -> bool {
+        true
     }
 
     fn quit(&self) {
@@ -2059,8 +2063,12 @@ pub(super) fn keystroke_from_xkb(
         }
     }
 
-    let key_char = (!key_utf8.is_empty() && !key_utf8.bytes().any(|byte| byte.is_ascii_control()))
-        .then_some(key_utf8);
+    // AltGr is a separate modifier here, so ctrl-alt is always a shortcut and types nothing.
+    let types_text = !(modifiers.control && modifiers.alt);
+    let key_char = (types_text
+        && !key_utf8.is_empty()
+        && !key_utf8.bytes().any(|byte| byte.is_ascii_control()))
+    .then_some(key_utf8);
 
     gpui::Keystroke {
         modifiers,
@@ -2412,6 +2420,30 @@ mod tests {
             let keystroke = keystroke_from_xkb(&state, modifiers_from_xkb(&state), keycode);
             assert_eq!(keystroke.key, key);
             assert_eq!(keystroke.key_char.as_deref(), Some(key_char));
+        }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn control_shortcuts_report_non_ascii_characters_unless_alt_is_held() {
+        let state = xkb_state("de", false);
+        let keycode = state.get_keymap().key_by_name("AC10").unwrap();
+        for (modifiers, key_char) in [
+            (gpui::Modifiers::control(), Some("ö")),
+            (gpui::Modifiers::alt(), Some("ö")),
+            (
+                gpui::Modifiers {
+                    control: true,
+                    alt: true,
+                    ..Default::default()
+                },
+                None,
+            ),
+        ] {
+            let keystroke = keystroke_from_xkb(&state, modifiers, keycode);
+            assert_eq!(keystroke.key, ";");
+            assert_eq!(keystroke.modifiers, modifiers);
+            assert_eq!(keystroke.key_char.as_deref(), key_char, "{modifiers:?}");
         }
     }
 
@@ -3121,7 +3153,7 @@ mod tests {
         use super::super::await_idle_sleep_prevention;
         use anyhow::{Result, anyhow};
         use futures::channel::oneshot;
-        use gpui::{ActivityGuard, TestAppContext, TestBackgroundExecutorExt as _};
+        use gpui::{ActivityGuard, TestAppContext};
         use std::{
             sync::{
                 Arc,
@@ -3181,12 +3213,10 @@ mod tests {
                 async move { await_idle_sleep_prevention(guard_rx, &executor).await }
             });
             cx.run_until_parked();
-            cx.background_executor()
-                .advance_clock(Duration::from_secs(9));
+            cx.advance_clock(Duration::from_secs(9));
             cx.run_until_parked();
             assert!(!guard_tx.is_canceled());
-            cx.background_executor()
-                .advance_clock(Duration::from_secs(1));
+            cx.advance_clock(Duration::from_secs(1));
             assert_eq!(
                 task.await
                     .err()

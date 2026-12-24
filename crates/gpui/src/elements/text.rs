@@ -2250,7 +2250,6 @@ impl Element for InteractiveText {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TestBackgroundExecutorExt as _;
     use crate::{
         AppContext as _, DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, InputEvent,
         LineLayout, NoopTextSystem, ParentElement as _, PlatformTextSystem, Render,
@@ -3219,7 +3218,7 @@ mod tests {
             cx.run_until_parked();
         };
         let wait = |cx: &mut crate::VisualTestContext| {
-            cx.executor().advance_clock(Duration::from_millis(500));
+            cx.advance_clock(Duration::from_millis(500));
             cx.run_until_parked();
         };
 
@@ -3326,7 +3325,7 @@ mod tests {
             cx.run_until_parked();
         };
         let wait = |cx: &mut crate::VisualTestContext| {
-            cx.executor().advance_clock(Duration::from_millis(500));
+            cx.advance_clock(Duration::from_millis(500));
             cx.run_until_parked();
         };
 
@@ -3369,7 +3368,7 @@ mod tests {
         let (_, mut cx) = cx.add_window_view(|_, _| View);
         let cx = &mut cx;
         let wait = |cx: &mut crate::VisualTestContext| {
-            cx.executor().advance_clock(Duration::from_millis(500));
+            cx.advance_clock(Duration::from_millis(500));
             cx.run_until_parked();
         };
 
@@ -3428,7 +3427,7 @@ mod tests {
         }
 
         let wait = |cx: &mut crate::VisualTestContext| {
-            cx.executor().advance_clock(Duration::from_millis(500));
+            cx.advance_clock(Duration::from_millis(500));
             cx.run_frame();
             cx.run_until_parked();
         };
@@ -4053,8 +4052,7 @@ mod tests {
             drawn.take()
         };
         let wait = |cx: &mut crate::VisualTestContext| {
-            cx.executor()
-                .advance_clock(std::time::Duration::from_millis(500));
+            cx.advance_clock(std::time::Duration::from_millis(500));
             cx.run_until_parked();
         };
 
@@ -4140,8 +4138,7 @@ mod tests {
         let pointer = layout.position_for_index(5).unwrap() + point(px(1.), px(1.));
         assert_eq!(layout.source_index_for_position(pointer), Some(5));
         cx.simulate_mouse_move(pointer, None, Default::default());
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(500));
+        cx.advance_clock(std::time::Duration::from_millis(500));
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(drawn.take().last(), Some(&'b'));
@@ -4381,8 +4378,7 @@ mod tests {
             view.0.position_for_index(1).unwrap() + point(px(1.), px(1.))
         });
         let wait = |cx: &mut crate::VisualTestContext| {
-            cx.executor()
-                .advance_clock(std::time::Duration::from_millis(500));
+            cx.advance_clock(std::time::Duration::from_millis(500));
             cx.run_until_parked();
         };
         cx.simulate_mouse_down(link, MouseButton::Left, Default::default());

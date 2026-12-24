@@ -5360,7 +5360,6 @@ impl ScrollHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TestBackgroundExecutorExt as _;
     use crate::{
         AnyWindowHandle, AppContext as _, Axis, Context, Div, ExternalPaths, GestureTuning,
         InputEvent, IntoElement, Keystroke, Modifiers, MouseMoveEvent, ScaledPixels, ScrollDelta,
@@ -8597,7 +8596,7 @@ mod tests {
             if leave_before_shown {
                 cx.simulate_event(exit.clone());
             }
-            cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+            cx.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
             cx.run_until_parked_with_frame();
             if !leave_before_shown {
                 assert!(cx.debug_bounds("tooltip").is_some());
@@ -8629,7 +8628,7 @@ mod tests {
         };
         for phase in [TouchPhase::Ended, TouchPhase::Cancelled] {
             cx.simulate_event(touch(TouchPhase::Started));
-            cx.executor().advance_clock(
+            cx.advance_clock(
                 GestureTuning::default().long_press_duration + Duration::from_millis(1),
             );
             cx.run_until_parked_with_frame();
@@ -8663,7 +8662,7 @@ mod tests {
         cx.run_frame();
         assert_eq!(cx.debug_bounds("tooltip"), None);
         cx.simulate_mouse_move(position, None, Modifiers::default());
-        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        cx.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("tooltip").is_some());
         cx.simulate_event(press(TouchPhase::Ended));
@@ -9332,7 +9331,6 @@ mod tests {
             })
             .unwrap();
         test_app
-            .background_executor()
             .advance_clock(GestureTuning::default().long_press_duration + Duration::from_millis(1));
         test_app.run_until_parked();
 
@@ -9479,9 +9477,7 @@ mod tests {
         let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
         let active_tooltip = weak_active_tooltip.upgrade().unwrap();
 
-        test_app
-            .background_executor()
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
         assert!(matches!(
@@ -9489,7 +9485,7 @@ mod tests {
             Some(ActiveTooltip::WaitingForShow { .. })
         ));
 
-        test_app.background_executor().advance_clock(extra_delay);
+        test_app.advance_clock(extra_delay);
         test_app.run_until_parked();
 
         assert!(matches!(
@@ -9505,9 +9501,7 @@ mod tests {
         let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
         let active_tooltip = weak_active_tooltip.upgrade().unwrap();
 
-        test_app
-            .background_executor()
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
         assert!(matches!(
@@ -9553,9 +9547,7 @@ mod tests {
 
         assert!(active_tooltip.borrow().is_none());
 
-        test_app
-            .background_executor()
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
         assert!(active_tooltip.borrow().is_none());
@@ -9594,9 +9586,7 @@ mod tests {
                 );
             })
             .unwrap();
-        test_app
-            .background_executor()
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
         assert!(active_tooltip.borrow().is_none());
@@ -9605,9 +9595,7 @@ mod tests {
     #[test]
     fn tooltip_hides_when_parent_clips_the_pointer() {
         let (mut test_app, any_window, captured_active_tooltip) = setup_tooltip_owner_test(None);
-        test_app
-            .background_executor()
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
 
         let active_tooltip = captured_active_tooltip
@@ -9675,8 +9663,7 @@ mod tests {
             cx.run_until_parked();
         };
         let wait = |cx: &mut VisualTestContext| {
-            cx.background_executor()
-                .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+            cx.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
             cx.run_until_parked();
         };
 
@@ -9723,13 +9710,13 @@ mod tests {
         let (view, mut cx) = cx.add_window_view(|_, _| Player { action: "play" });
         let cx = &mut cx;
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
-        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY / 2);
+        cx.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY / 2);
         view.update(cx, |view, cx| {
             view.action = "pause";
             cx.notify();
         });
         cx.run_until_parked_with_frame();
-        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY / 2);
+        cx.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY / 2);
         cx.run_until_parked_with_frame();
 
         assert!(cx.debug_bounds("play").is_none());
@@ -9765,9 +9752,7 @@ mod tests {
                 window.draw(cx).clear(cx);
             })
             .unwrap();
-        test_app
-            .background_executor()
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
         test_app
             .update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
@@ -9782,9 +9767,7 @@ mod tests {
         let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
         let active_tooltip = weak_active_tooltip.upgrade().unwrap();
 
-        test_app
-            .background_executor()
-            .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        test_app.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         test_app.run_until_parked();
         test_app.run_frame();
 
@@ -9849,7 +9832,7 @@ mod tests {
             cx.simulate_mouse_move(point(px(x), px(y)), None, Modifiers::none());
         };
         let wait = |cx: &mut VisualTestContext| {
-            cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+            cx.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
             cx.run_until_parked_with_frame();
         };
         let is_shown = |cx: &mut VisualTestContext| cx.debug_bounds("tooltip").is_some();
@@ -9930,7 +9913,7 @@ mod tests {
         let (view, mut cx) = cx.add_window_view(|_, _| View { invisible: false });
         let cx = &mut cx;
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
-        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        cx.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("tooltip").is_some());
 
@@ -9995,7 +9978,7 @@ mod tests {
                 Modifiers::none(),
             );
         }
-        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        cx.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         cx.run_until_parked();
         cx.simulate_mouse_up(
             point(px(60.), px(25.)),
@@ -10005,7 +9988,7 @@ mod tests {
         assert!(cx.debug_bounds("tooltip").is_none());
 
         cx.simulate_mouse_move(point(px(70.), px(25.)), None, Modifiers::none());
-        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        cx.advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("tooltip").is_some());
     }
@@ -12544,8 +12527,7 @@ mod tests {
         assert_eq!(scroll(-10., -2.), point(px(-10.), px(0.)));
         assert_eq!(scroll(-2., -4.), point(px(-12.), px(0.)));
 
-        cx.executor()
-            .advance_clock(crate::gestures::SCROLL_EVENT_SEPARATION);
+        cx.advance_clock(crate::gestures::SCROLL_EVENT_SEPARATION);
         let delta = ScrollDelta::Pixels(point(px(-2.), px(-4.)));
         assert_eq!(
             scroll_content(cx, delta, TouchPhase::Moved),
@@ -14113,7 +14095,7 @@ mod tests {
         });
         let cx = &mut cx;
         cx.simulate_mouse_move(point(px(20.), px(20.)), None, Modifiers::none());
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(active_tooltip_present.get(), Some(true));
 

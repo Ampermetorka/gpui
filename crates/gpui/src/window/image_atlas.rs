@@ -1007,15 +1007,15 @@ mod tests {
         let cx: &mut VisualTestContext = cx;
         cx.update(|window, cx| window.draw(cx).clear(cx));
         let interval = std::time::Duration::from_secs(2);
-        cx.executor().advance_clock(interval / 2);
+        cx.advance_clock(interval / 2);
         view.update(cx, |view, cx| {
             view.image = Some(second.clone());
             cx.notify();
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
-        cx.executor().advance_clock(interval / 2);
+        cx.advance_clock(interval / 2);
         assert!(cx.update(|window, _| window.has_image_atlas_entry(&first)));
-        cx.executor().advance_clock(interval);
+        cx.advance_clock(interval);
         assert!(!cx.update(|window, _| window.has_image_atlas_entry(&first)));
         assert!(cx.update(|window, _| window.has_image_atlas_entry(&second)));
     }

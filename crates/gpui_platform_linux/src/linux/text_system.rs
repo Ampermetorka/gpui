@@ -73,6 +73,7 @@ impl BackgroundTextSystem {
     /// [`TextRenderingMode::PlatformDefault`] uses.
     ///
     /// Returns whether the preference changed, in which case windows must repaint their text.
+    #[cfg(any(test, feature = "wayland", feature = "x11"))]
     pub(crate) fn set_system_rendering_mode(&self, mode: SystemTextRenderingMode) -> bool {
         if let Some(loading) = &mut *self.loading.lock() {
             return std::mem::replace(&mut loading.rendering_mode, mode) != mode;

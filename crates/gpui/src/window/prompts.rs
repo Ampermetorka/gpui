@@ -350,7 +350,6 @@ impl Deref for PromptBuilder {
 
 #[cfg(test)]
 mod tests {
-    use crate::TestBackgroundExecutorExt as _;
     use crate::{
         App, AppContext as _, Context, Empty, EventEmitter, FocusHandle, Focusable,
         InteractiveElement as _, IntoElement, Modifiers, ParentElement as _, PromptLevel,
@@ -847,8 +846,7 @@ mod tests {
         let cx = &mut cx;
         let hover = |x: f32, cx: &mut crate::VisualTestContext| {
             cx.simulate_mouse_move(point(px(x), px(10.)), None, Modifiers::default());
-            cx.executor()
-                .advance_clock(std::time::Duration::from_millis(500));
+            cx.advance_clock(std::time::Duration::from_millis(500));
             cx.run_until_parked();
         };
         hover(10., cx);

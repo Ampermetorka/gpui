@@ -953,7 +953,6 @@ fn fit_within(
 mod tests {
     use super::*;
     use crate::RenderImage;
-    use crate::TestBackgroundExecutorExt as _;
     use crate::{
         AppContext as _, Context, Corners, DevicePixels, IntoElement, ParentElement as _, Render,
         Size, TestAppContext, canvas, div, point, px, relative, size,
@@ -1036,7 +1035,7 @@ mod tests {
         let (_, mut window) = cx.add_window_view(|_, _| View);
         let window = &mut window;
         window.update(|window, cx| window.draw(cx).clear(cx));
-        window.background_executor().advance_clock(LOADING_DELAY);
+        window.advance_clock(LOADING_DELAY);
         window.run_until_parked();
         window.update(|window, cx| window.draw(cx).clear(cx));
     }
@@ -2715,7 +2714,7 @@ mod tests {
         window.update(|window, _| window.activate_window());
         window.run_until_parked();
         window.update(|window, cx| window.draw(cx).clear(cx));
-        window.background_executor().advance_clock(delay);
+        window.advance_clock(delay);
         window.update(|window, cx| {
             window.draw(cx).clear(cx);
             assert!(window.has_image_frame_atlas_entry(first.id, 1));
@@ -2810,7 +2809,7 @@ mod tests {
                     .unwrap()
             };
             assert_eq!(snapshot(cx), (1, 0, 0));
-            cx.executor().advance_clock(LOADING_DELAY / 2);
+            cx.advance_clock(LOADING_DELAY / 2);
             if initial != pending {
                 window
                     .update(cx, |view, _, cx| {
@@ -2822,7 +2821,7 @@ mod tests {
             }
             let before = 1 + usize::from(initial != pending);
             assert_eq!(snapshot(cx), (before, 0, 0));
-            cx.executor().advance_clock(LOADING_DELAY / 2);
+            cx.advance_clock(LOADING_DELAY / 2);
             cx.run_frame();
             let after = before + usize::from(pending);
             assert_eq!(
@@ -2830,7 +2829,7 @@ mod tests {
                 (after, usize::from(pending), 0),
                 "{initial} -> {pending}"
             );
-            cx.executor().advance_clock(LOADING_DELAY);
+            cx.advance_clock(LOADING_DELAY);
             cx.run_frame();
             assert_eq!(snapshot(cx), (after + 1, 0, 1));
         }
@@ -2895,16 +2894,12 @@ mod tests {
         window.update(|window, cx| window.draw(cx).clear(cx));
         assert!(!loading_rendered.load(Ordering::SeqCst));
 
-        window
-            .background_executor()
-            .advance_clock(LOADING_DELAY - Duration::from_millis(1));
+        window.advance_clock(LOADING_DELAY - Duration::from_millis(1));
         window.run_until_parked();
         window.update(|window, cx| window.draw(cx).clear(cx));
         assert!(!loading_rendered.load(Ordering::SeqCst));
 
-        window
-            .background_executor()
-            .advance_clock(Duration::from_millis(1));
+        window.advance_clock(Duration::from_millis(1));
         window.run_until_parked();
         window.update(|window, cx| window.draw(cx).clear(cx));
         assert!(loading_rendered.load(Ordering::SeqCst));
@@ -2954,19 +2949,15 @@ mod tests {
         window.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(observed.load(Ordering::SeqCst), 0);
 
-        window
-            .background_executor()
-            .advance_clock(Duration::from_millis(50));
+        window.advance_clock(Duration::from_millis(50));
         window.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(observed.load(Ordering::SeqCst), 0);
 
-        window
-            .background_executor()
-            .advance_clock(Duration::from_millis(50));
+        window.advance_clock(Duration::from_millis(50));
         window.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(observed.load(Ordering::SeqCst), 1);
 
-        window.background_executor().advance_clock(delay);
+        window.advance_clock(delay);
         window.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(observed.load(Ordering::SeqCst), 0);
     }
@@ -3015,7 +3006,7 @@ mod tests {
         for expected in [0, 1, 0, 1, 1, 1] {
             window.update(|window, cx| window.draw(cx).clear(cx));
             assert_eq!(observed.load(Ordering::SeqCst), expected);
-            window.background_executor().advance_clock(delay);
+            window.advance_clock(delay);
         }
     }
 
@@ -3056,9 +3047,7 @@ mod tests {
 
         // Display frames arrive every 10 ms for 200 ms.
         for _ in 0..20 {
-            window
-                .background_executor()
-                .advance_clock(Duration::from_millis(10));
+            window.advance_clock(Duration::from_millis(10));
             window.run_until_parked();
             window.update(|window, cx| window.run_next_frame_callbacks(cx));
             cx.run_frame();
@@ -3180,7 +3169,7 @@ mod tests {
             assert!(renders.get() > 0, "{case}: hiding should redraw once");
 
             renders.set(0);
-            window.background_executor().advance_clock(delay);
+            window.advance_clock(delay);
             window.run_until_parked();
             spurious_renders.push((case, renders.get()));
 
@@ -3190,7 +3179,7 @@ mod tests {
             });
             window.run_until_parked();
             renders.set(0);
-            window.background_executor().advance_clock(delay);
+            window.advance_clock(delay);
             window.run_until_parked_with_frame();
             assert_eq!(renders.get(), 1, "{case}: unhiding should resume animation");
         }
@@ -3240,7 +3229,7 @@ mod tests {
         assert!(renders.get() > 0);
 
         renders.set(0);
-        window.background_executor().advance_clock(delay);
+        window.advance_clock(delay);
         window.run_until_parked();
         assert_eq!(renders.get(), 0);
 
@@ -3250,7 +3239,7 @@ mod tests {
         });
         window.run_until_parked();
         renders.set(0);
-        window.background_executor().advance_clock(delay);
+        window.advance_clock(delay);
         window.run_until_parked_with_frame();
         assert_eq!(renders.get(), 1);
     }
@@ -3344,7 +3333,7 @@ mod tests {
             assert!(renders.get() > 0, "{case}: transition should redraw once");
 
             renders.set(0);
-            window.background_executor().advance_clock(delay);
+            window.advance_clock(delay);
             window.run_until_parked_with_frame();
             spurious_renders.push((case, renders.get()));
         }
