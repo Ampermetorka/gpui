@@ -3240,7 +3240,10 @@ impl Interactivity {
                 {
                     !window.last_input_was_touch() && group_hitbox_id.is_hovered(window)
                 } else if let Some(element_state) = element_state {
+                    // Layout runs before there is a hitbox, so it has to ignore hover after a key
+                    // press here, as `HitboxId::is_hovered` does for paint.
                     !window.last_input_was_touch()
+                        && !window.last_input_was_keyboard()
                         && element_state
                             .hover_state
                             .as_ref()
@@ -3260,6 +3263,7 @@ impl Interactivity {
                     !window.last_input_was_touch() && hitbox.is_hovered(window)
                 } else if let Some(element_state) = element_state {
                     !window.last_input_was_touch()
+                        && !window.last_input_was_keyboard()
                         && element_state
                             .hover_state
                             .as_ref()
@@ -4400,6 +4404,87 @@ mod tests {
         cx.update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true, false]);
+    }
+
+    /// White text on black, swapped while hovered. The underline takes the text color.
+    struct HoverColorsTestRow {
+        group: bool,
+    }
+
+    impl Render for HoverColorsTestRow {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let swap = |style: StyleRefinement| style.bg(crate::white()).text_color(crate::black());
+            let row = div()
+                .id("row")
+                .size_full()
+                .bg(crate::black())
+                .text_color(crate::white())
+                .underline()
+                .child("Row");
+            div().size_full().group("list").child(if self.group {
+                row.group_hover("list", swap)
+            } else {
+                row.hover(swap)
+            })
+        }
+    }
+
+    struct HoverColorsTestView {
+        row: crate::Entity<HoverColorsTestRow>,
+        cached: bool,
+    }
+
+    impl Render for HoverColorsTestView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let row = crate::AnyView::from(self.row.clone());
+            let size = StyleRefinement::default().w(px(100.)).h(px(40.));
+            div().size_full().child(if self.cached {
+                row.cached(size).into_any_element()
+            } else {
+                div().w(px(100.)).h(px(40.)).child(row).into_any_element()
+            })
+        }
+    }
+
+    #[gpui::test]
+    fn hover_text_and_background_agree_after_key_press(cx: &mut TestAppContext) {
+        let normal = (crate::black().into(), crate::white());
+        let hovered = (crate::white().into(), crate::black());
+        let inside = point(px(10.), px(10.));
+        let outside = point(px(300.), px(300.));
+
+        for (group, cached) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (_, mut cx) = cx.add_window_view(|_, cx| HoverColorsTestView {
+                row: cx.new(|_| HoverColorsTestRow { group }),
+                cached,
+            });
+            // Draws any pending frame, then returns the row's background and text color.
+            let painted_colors = |cx: &mut VisualTestContext| {
+                cx.run_frame();
+                cx.update(|window, _| {
+                    let (quads, underlines) = (window.painted_quads(), window.painted_underlines());
+                    assert_eq!((quads.len(), underlines.len()), (1, 1));
+                    (quads[0].background, underlines[0].color)
+                })
+            };
+            let case = format!("group hover: {group}, cached view: {cached}");
+
+            // The simulated pointer starts at the origin, over the row. Redraw after moving it
+            // away, so that no hover is left from the first frame.
+            cx.simulate_mouse_move(outside, None, Modifiers::default());
+            cx.update(|window, _| window.refresh());
+            assert_eq!(painted_colors(&mut cx), normal, "{case}");
+            cx.simulate_mouse_move(inside, None, Modifiers::default());
+            assert_eq!(painted_colors(&mut cx), hovered, "{case}");
+
+            // The pointer rests on the row while a key goes down.
+            cx.simulate_keystrokes("a");
+            assert_eq!(painted_colors(&mut cx), normal, "{case}");
+
+            // The next pointer movement brings the hover back.
+            cx.simulate_mouse_move(inside + point(px(1.), px(0.)), None, Modifiers::default());
+            assert_eq!(painted_colors(&mut cx), hovered, "{case}");
+        }
     }
 
     struct HoverListenerModeLayoutTestView {
