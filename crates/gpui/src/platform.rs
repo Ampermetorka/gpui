@@ -2370,6 +2370,7 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
             Entry::Occupied(entry) => Ok(Some(*entry.get())),
             Entry::Vacant(entry) => {
                 profiling::scope!("new tile");
+                let _stage = crate::enter_frame_stage(crate::FrameStage::Tiles);
                 let Some((size, bytes, svg_size)) = build()? else {
                     return Ok(None);
                 };

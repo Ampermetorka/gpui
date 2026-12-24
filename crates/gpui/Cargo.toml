@@ -50,6 +50,8 @@ leak-detection = []
 # `PlatformHeadlessRenderer`, which renderer tests and benchmarks draw scenes with.
 headless-renderer = []
 font-kit = []
+# Tells an observer which part of a frame the thread is working on, for benchmarks.
+frame-stages = []
 wayland = []
 x11 = []
 profiler = ["dep:hdrhistogram"]

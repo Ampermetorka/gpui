@@ -2063,6 +2063,7 @@ impl WgpuRenderer {
         } else {
             self.failed_frame_count = 0;
         }
+        let acquiring = gpui::enter_frame_stage(gpui::FrameStage::Acquire);
 
         let mut texture = surface.get_current_texture();
         if matches!(
@@ -2090,6 +2091,7 @@ impl WgpuRenderer {
                 return false;
             }
         };
+        drop(acquiring);
 
         core.is_opaque = !self.transparent;
         // The acquired texture is the authority on frame dimensions; the surface
@@ -2117,7 +2119,13 @@ impl WgpuRenderer {
             return false;
         }
 
+        gpui::note_frame_presented(
+            core.adapter_info.backend.to_str(),
+            &self.surface_config.present_mode,
+        );
+        let presenting = gpui::enter_frame_stage(gpui::FrameStage::Present);
         core.resources.queue.present(frame);
+        drop(presenting);
         #[cfg(not(target_family = "wasm"))]
         if core.atlas.take_dropped_textures() {
             core.atlas.schedule_reclaim_poll();
@@ -2594,6 +2602,7 @@ impl WgpuRendererCore {
                 frame_texture.size(),
             );
         }
+        let _stage = gpui::enter_frame_stage(gpui::FrameStage::Submit);
 
         Ok(self
             .resources()

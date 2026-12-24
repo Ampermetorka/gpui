@@ -782,10 +782,14 @@ impl MetalRenderer {
             unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&block)) };
         }
         if self.presents_with_transaction {
+            gpui::note_frame_presented("Metal", &"with the window transaction");
+            let _stage = gpui::enter_frame_stage(gpui::FrameStage::Present);
             command_buffer.commit();
             command_buffer.waitUntilScheduled();
             drawable.present();
         } else {
+            gpui::note_frame_presented("Metal", &"at vsync");
+            let _stage = gpui::enter_frame_stage(gpui::FrameStage::Submit);
             command_buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
             command_buffer.commit();
         }

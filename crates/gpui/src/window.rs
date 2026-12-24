@@ -3017,6 +3017,7 @@ impl Window {
             #[cfg(feature = "profiler")]
             let clock = clock.clone();
             move |request_frame_options| {
+                let _stage = crate::enter_frame_stage(crate::FrameStage::Frame);
                 #[cfg(feature = "profiler")]
                 let (_foreground_turn, window_id) = {
                     let foreground_turn = profiler::journal::foreground_turn();
@@ -5242,6 +5243,7 @@ impl Window {
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        let _stage = crate::enter_frame_stage(crate::FrameStage::Draw);
         // Drain every draw in profiler builds so a previous frame's
         // first-invalidation timestamp can't be attributed to this one.
         #[cfg(feature = "profiler")]
@@ -5615,6 +5617,7 @@ impl Window {
     fn present(&mut self, required: bool) -> crate::DrawOutcome {
         #[cfg(feature = "profiler")]
         let _foreground_turn = profiler::journal::foreground_turn();
+        let _stage = crate::enter_frame_stage(crate::FrameStage::Encode);
         #[cfg(feature = "profiler")]
         let present_start = self.window_profiler.now();
         let scene = &self.rendered_frame.scene;

@@ -47,6 +47,7 @@ mod elements;
 mod executor;
 mod file_system;
 mod focus;
+mod frame_stages;
 mod geometry;
 mod gestures;
 mod global;
@@ -216,6 +217,11 @@ pub use elements::{
 };
 pub use executor::{BackgroundExecutor, ForegroundExecutor, SendForegroundExecutor, TaskExt};
 pub use focus::{FocusHandle, FocusId, WeakFocusHandle};
+#[cfg(feature = "frame-stages")]
+pub use frame_stages::observe_frame_stages;
+pub use frame_stages::{
+    FrameStage, FrameStageEvent, FrameStageGuard, enter_frame_stage, note_frame_presented,
+};
 #[expect(deprecated)]
 pub use geometry::legacy_angles::{Percentage, percentage};
 pub use geometry::{

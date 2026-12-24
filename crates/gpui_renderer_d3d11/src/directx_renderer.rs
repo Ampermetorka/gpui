@@ -706,6 +706,8 @@ impl D3D11Renderer {
             .swap_chain
             .as_ref()
             .context("offscreen renderers have no swap chain to present")?;
+        gpui::note_frame_presented("Direct3D 11", &"flip sequential, sync interval 0");
+        let _stage = gpui::enter_frame_stage(gpui::FrameStage::Present);
         let result = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
         result.ok().context("Presenting swap chain failed")?;
         // Other success codes, such as `DXGI_STATUS_OCCLUDED`, may mean nobody sees the frame.
