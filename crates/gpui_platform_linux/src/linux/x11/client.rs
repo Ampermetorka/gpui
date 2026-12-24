@@ -3703,9 +3703,17 @@ fn get_scale_factor(
         DpiMode::NotSet => {}
     }
 
-    // TODO: Use scale factor from XSettings here
-
-    if let Some(scale) = xft_dpi_scale_factor(resource_database) {
+    // Desktops with a larger text size set Xft.dpi above the window scaling factor, which is a
+    // whole number.
+    let window_scale = xsettings_scale_factor(connection, screen_index);
+    let text_scale = xft_dpi_scale_factor(resource_database);
+    if let Some(scale) = window_scale
+        && text_scale.is_none_or(|text_scale| text_scale < scale)
+    {
+        log::info!("Using scale factor from XSettings: {}", scale);
+        return scale;
+    }
+    if let Some(scale) = text_scale {
         log::info!("Using scale factor from Xft.dpi: {}", scale);
         return scale;
     }
@@ -3903,6 +3911,113 @@ fn get_dpi_factor((width_px, height_px): (u32, u32), (width_mm, height_mm): (u64
         );
         1.0
     }
+}
+
+fn xsettings_scale_factor(connection: &XCBConnection, screen_index: usize) -> Option<f32> {
+    let selection_name = format!("_XSETTINGS_S{screen_index}");
+    let selection = connection
+        .intern_atom(true, selection_name.as_bytes())
+        .ok()?
+        .reply()
+        .ok()?
+        .atom;
+    if selection == x11rb::NONE {
+        return None;
+    }
+    let owner = connection
+        .get_selection_owner(selection)
+        .ok()?
+        .reply()
+        .ok()?
+        .owner;
+    if owner == x11rb::NONE {
+        return None;
+    }
+
+    let settings = connection
+        .intern_atom(true, b"_XSETTINGS_SETTINGS")
+        .ok()?
+        .reply()
+        .ok()?
+        .atom;
+    if settings == x11rb::NONE {
+        return None;
+    }
+    let property = connection
+        .get_property(false, owner, settings, AtomEnum::ANY, 0, u32::MAX / 4)
+        .ok()?
+        .reply()
+        .ok()?;
+    if property.format != 8 {
+        return None;
+    }
+    parse_xsettings_scale_factor(&property.value)
+}
+
+fn parse_xsettings_scale_factor(data: &[u8]) -> Option<f32> {
+    if data.len() < 12 {
+        return None;
+    }
+    let little_endian = match data[0] {
+        0 => true,
+        1 => false,
+        _ => return None,
+    };
+    let read_u16 = |offset: usize| -> Option<u16> {
+        let bytes = data.get(offset..offset.checked_add(2)?)?;
+        Some(if little_endian {
+            u16::from_le_bytes(bytes.try_into().ok()?)
+        } else {
+            u16::from_be_bytes(bytes.try_into().ok()?)
+        })
+    };
+    let read_u32 = |offset: usize| -> Option<u32> {
+        let bytes = data.get(offset..offset.checked_add(4)?)?;
+        Some(if little_endian {
+            u32::from_le_bytes(bytes.try_into().ok()?)
+        } else {
+            u32::from_be_bytes(bytes.try_into().ok()?)
+        })
+    };
+    let align = |value: usize| value.checked_add(3).map(|value| value & !3);
+
+    let setting_count = read_u32(8)? as usize;
+    let mut offset = 12;
+    for _ in 0..setting_count {
+        let setting_type = *data.get(offset)?;
+        let name_length = read_u16(offset.checked_add(2)?)? as usize;
+        offset = offset.checked_add(4)?;
+        let name_end = offset.checked_add(name_length)?;
+        let name = data.get(offset..name_end)?;
+        offset = align(name_end)?;
+        offset = offset.checked_add(4)?;
+
+        match setting_type {
+            0 => {
+                let value = read_u32(offset)? as i32;
+                offset = offset.checked_add(4)?;
+                if name == b"Gdk/WindowScalingFactor" {
+                    let scale = value as f32;
+                    if scale > 1.0 && valid_scale_factor(scale) {
+                        return Some(scale);
+                    }
+                }
+            }
+            1 => {
+                let value_length = read_u32(offset)? as usize;
+                offset = offset.checked_add(4)?;
+                let value_end = offset.checked_add(value_length)?;
+                data.get(offset..value_end)?;
+                offset = align(value_end)?;
+            }
+            2 => {
+                offset = offset.checked_add(8)?;
+                data.get(offset.checked_sub(8)?..offset)?;
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 #[inline]
@@ -4875,6 +4990,134 @@ mod tests {
         // all key events.
         assert_eq!(server_state.serialize_mods(xkbc::STATE_MODS_EFFECTIVE), 0);
         assert_eq!(server_state.serialize_layout(STATE_LAYOUT_EFFECTIVE), 0);
+    }
+
+    fn xsettings_test_data(little_endian: bool, settings: &[(&[u8], u8, i32)]) -> Vec<u8> {
+        let mut data = vec![if little_endian { 0 } else { 1 }, 0, 0, 0, 0, 0, 0, 0];
+        let write_u16 = |data: &mut Vec<u8>, value: u16| {
+            data.extend(if little_endian {
+                value.to_le_bytes()
+            } else {
+                value.to_be_bytes()
+            });
+        };
+        let write_u32 = |data: &mut Vec<u8>, value: u32| {
+            data.extend(if little_endian {
+                value.to_le_bytes()
+            } else {
+                value.to_be_bytes()
+            });
+        };
+        write_u32(&mut data, settings.len() as u32);
+        for (name, setting_type, value) in settings {
+            data.extend([*setting_type, 0]);
+            write_u16(&mut data, name.len() as u16);
+            data.extend(*name);
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            write_u32(&mut data, 0);
+            match setting_type {
+                0 => write_u32(&mut data, *value as u32),
+                1 => {
+                    let string = b"ignored";
+                    write_u32(&mut data, string.len() as u32);
+                    data.extend(string);
+                    while data.len() % 4 != 0 {
+                        data.push(0);
+                    }
+                }
+                2 => data.extend([0; 8]),
+                _ => {}
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn xsettings_scale_factor_reads_little_endian_integer_and_skips_other_types() {
+        let data = xsettings_test_data(
+            true,
+            &[
+                (b"Gtk/FontName", 1, 0),
+                (b"Gtk/ForegroundColor", 2, 0),
+                (b"Gdk/WindowScalingFactor", 0, 2),
+            ],
+        );
+        assert_eq!(parse_xsettings_scale_factor(&data), Some(2.0));
+    }
+
+    #[test]
+    fn xsettings_scale_factor_reads_big_endian_integer() {
+        let data = xsettings_test_data(false, &[(b"Gdk/WindowScalingFactor", 0, 2)]);
+        assert_eq!(parse_xsettings_scale_factor(&data), Some(2.0));
+    }
+
+    #[test]
+    fn xsettings_scale_factor_ignores_neutral_and_rejects_truncated_data() {
+        let data = xsettings_test_data(true, &[(b"Gdk/WindowScalingFactor", 0, 1)]);
+        assert_eq!(parse_xsettings_scale_factor(&data), None);
+        let scaled = xsettings_test_data(true, &[(b"Gdk/WindowScalingFactor", 0, 2)]);
+        assert_eq!(parse_xsettings_scale_factor(&scaled), Some(2.0));
+        assert_eq!(
+            parse_xsettings_scale_factor(&scaled[..scaled.len() - 1]),
+            None
+        );
+        assert_eq!(parse_xsettings_scale_factor(&[0; 12]), None);
+    }
+
+    #[test]
+    #[ignore = "requires a private X11 display"]
+    fn isolated_display_scales_windows_by_the_desktop_setting() {
+        let (connection, screen) = XCBConnection::connect(None).unwrap();
+        let root = connection.setup().roots[screen].root;
+        let owner = connection.generate_id().unwrap();
+        connection
+            .create_window(
+                0,
+                owner,
+                root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                xproto::WindowClass::INPUT_ONLY,
+                0,
+                &Default::default(),
+            )
+            .unwrap();
+        let atom = |name: &str| {
+            let cookie = connection.intern_atom(false, name.as_bytes()).unwrap();
+            cookie.reply().unwrap().atom
+        };
+        let scale = |dpi: &str| {
+            let database = Database::new_from_data(dpi.as_bytes());
+            get_scale_factor(&connection, &database, screen)
+        };
+        assert_eq!(scale("Xft.dpi: 96"), 1.);
+
+        let data = xsettings_test_data(true, &[(b"Gdk/WindowScalingFactor", 0, 2)]);
+        connection
+            .change_property8(
+                xproto::PropMode::REPLACE,
+                owner,
+                atom("_XSETTINGS_SETTINGS"),
+                atom("_XSETTINGS_SETTINGS"),
+                &data,
+            )
+            .unwrap();
+        connection
+            .set_selection_owner(
+                owner,
+                atom(&format!("_XSETTINGS_S{screen}")),
+                x11rb::CURRENT_TIME,
+            )
+            .unwrap();
+        assert_eq!(scale(""), 2.);
+        assert_eq!(scale("Xft.dpi: 96"), 2.);
+        assert_eq!(scale("Xft.dpi: 192"), 2.);
+        assert_eq!(scale("Xft.dpi: 240"), 2.5);
     }
 
     // https://github.com/zed-industries/zed/issues/26468
