@@ -1081,6 +1081,11 @@ impl WindowsWindowInner {
         if self.state.is_fullscreen() {
             return None;
         }
+        // Closing a window unregisters it before its queued HWND destruction runs.
+        // Calling the GPUI hit-test callback after that logs "window not found".
+        if !self.is_registered() {
+            return None;
+        }
 
         let callback = &self.state.callbacks.hit_test_window_control;
         let area = callback.take().and_then(|mut hit_test| {

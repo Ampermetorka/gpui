@@ -3463,6 +3463,48 @@ mod tests {
     }
 
     #[test]
+    fn hit_test_skips_a_closed_window_awaiting_destruction() -> anyhow::Result<()> {
+        use super::{LPARAM, SendMessageW};
+        use gpui::{WindowBounds, WindowControlArea};
+        use std::rc::Rc;
+        use windows::Win32::UI::WindowsAndMessaging::{IsWindow, WM_NCHITTEST};
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let hit_tests = Rc::new(Cell::new(0));
+                inner
+                    .state
+                    .callbacks
+                    .hit_test_window_control
+                    .set(Some(Box::new({
+                        let hit_tests = hit_tests.clone();
+                        move || {
+                            hit_tests.update(|count| count + 1);
+                            Some(WindowControlArea::Close)
+                        }
+                    })));
+                // SAFETY: The message carries coordinates and targets this thread's live window.
+                unsafe {
+                    SendMessageW(hwnd, WM_NCHITTEST, None, Some(LPARAM(0)));
+                    anyhow::ensure!(hit_tests.take() == 1);
+
+                    // Removing the window unregisters it before its queued destruction runs.
+                    cx.update(|window, _| window.remove_window())?;
+                    anyhow::ensure!(IsWindow(Some(hwnd)).as_bool());
+                    SendMessageW(hwnd, WM_NCHITTEST, None, Some(LPARAM(0)));
+                }
+                anyhow::ensure!(hit_tests.get() == 0);
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
     fn destruction_during_creation_does_not_register_a_dead_window() -> anyhow::Result<()> {
         use crate::graphics::WindowGraphics;
         use gpui::{AppContext, Empty, WindowBounds, WindowKind, WindowOptions, WindowParams};
