@@ -404,6 +404,22 @@ mod mapper_tests {
     }
 
     #[test]
+    fn a_digit_that_types_the_same_with_shift_still_matches_shift() {
+        // Shift adds nothing to the 0 of a Japanese keyboard, nor to the keys that wtype sends.
+        let japanese = Keyboard::new("jp", "", 0);
+        let plain = japanese.load(parse("ctrl-0"));
+        let shifted = japanese.load(parse("ctrl-shift-0"));
+        let typed = japanese.press("AE10", parse("ctrl-shift-0").modifiers, false);
+        assert!(typed.should_match(&shifted), "{typed:?}");
+        assert!(!typed.should_match(&plain), "{typed:?}");
+        let typed = japanese.press("AE10", parse("ctrl-0").modifiers, false);
+        assert!(typed.should_match(&plain), "{typed:?}");
+        assert!(!typed.should_match(&shifted), "{typed:?}");
+        let other = japanese.press("AE02", parse("ctrl-shift-2").modifiers, false);
+        assert!(other.should_match(&japanese.load(parse("ctrl-shift-2"))));
+    }
+
+    #[test]
     fn digit_and_symbol_bindings_loaded_together_do_not_collide() {
         let french = Keyboard::new("fr", "", 0);
         let plain = french.load(parse("alt-1"));

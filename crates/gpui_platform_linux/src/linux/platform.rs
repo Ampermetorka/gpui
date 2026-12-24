@@ -1901,7 +1901,10 @@ pub(super) fn keystroke_from_xkb(
         // we only include the shift for upper-case letters by convention,
         // so don't include for numbers and symbols, but do include for
         // tab/enter, etc.
-        if crate::linux::shift_is_part_of_key(&key) {
+        // A digit that types the same with shift, such as 0 on a Japanese keyboard, keeps it.
+        if crate::linux::shift_is_part_of_key(&key)
+            && !is_digit_without_shifted_character(state, keycode)
+        {
             modifiers.shift = false;
         }
     }
@@ -1914,6 +1917,15 @@ pub(super) fn keystroke_from_xkb(
         key,
         key_char,
     }
+}
+
+/// Whether this is a digit that the keymap gives no other character for shift.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn is_digit_without_shifted_character(state: &State, keycode: Keycode) -> bool {
+    let shift = state.get_keymap().mod_get_index(xkb::MOD_NAME_SHIFT);
+    let digits = Keysym::_0.raw()..=Keysym::_9.raw();
+    digits.contains(&state.key_get_one_sym(keycode).raw())
+        && !state.mod_index_is_consumed(keycode, shift)
 }
 
 /// Updates the keystroke of the key press that finished a compose sequence.
