@@ -316,9 +316,7 @@ fn process_key(vkey: VIRTUAL_KEY, scan_code: u16) -> (Option<String>, bool) {
     }
 
     let c = &buffer_c[..result_c.unsigned_abs() as usize];
-    let key_char = String::from_utf16(c)
-        .ok()
-        .filter(|s| !s.is_empty() && !s.chars().next().unwrap().is_control());
+    let key_char = decode_key_char(c);
 
     if result_c < 0 {
         return (key_char, true);
@@ -409,6 +407,12 @@ fn get_keystroke_key(
 
 fn get_key_from_vkey(vkey: VIRTUAL_KEY) -> Option<String> {
     get_layout_key(vkey).map(|key| latin_key(key, vkey, false))
+}
+
+fn decode_key_char(buffer: &[u16]) -> Option<String> {
+    String::from_utf16(buffer)
+        .ok()
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
 }
 
 fn get_layout_key(vkey: VIRTUAL_KEY) -> Option<String> {
@@ -505,11 +509,7 @@ fn generate_key_char(
     let len = unsafe { ToUnicode(vkey.0 as u32, scan_code, Some(&state), &mut buffer, 0x5) };
 
     match len {
-        len if len > 0 => String::from_utf16(&buffer[..len as usize])
-            .ok()
-            .filter(|candidate| {
-                !candidate.is_empty() && !candidate.chars().next().unwrap().is_control()
-            }),
+        len if len > 0 => decode_key_char(&buffer[..len as usize]),
         len if len < 0 => String::from_utf16(&buffer[..(-len as usize)]).ok(),
         _ => None,
     }
@@ -871,5 +871,22 @@ mod tests {
         let mapped = mapper.map_key_equivalent(keystroke.clone(), true);
         assert_eq!(*mapped.inner(), keystroke);
         assert_eq!(*mapped.modifiers(), Modifiers::control_shift());
+    }
+
+    #[test]
+    fn decode_key_char_rejects_dead_key_plus_control_char() {
+        use super::decode_key_char;
+
+        assert_eq!(decode_key_char(&['a' as u16]).as_deref(), Some("a"));
+        assert_eq!(
+            decode_key_char(&['^' as u16, 'b' as u16]).as_deref(),
+            Some("^b")
+        );
+
+        assert_eq!(decode_key_char(&['\r' as u16]), None);
+        assert_eq!(decode_key_char(&['^' as u16, '\x08' as u16]), None);
+        assert_eq!(decode_key_char(&['^' as u16, '\n' as u16]), None);
+        assert_eq!(decode_key_char(&['^' as u16, '\x1b' as u16]), None);
+        assert_eq!(decode_key_char(&[]), None);
     }
 }
