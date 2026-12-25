@@ -336,33 +336,8 @@ pub(crate) fn border_style_methods(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as StyleableMacroInput);
     let visibility = input.method_visibility;
 
-    let mut methods = Vec::new();
-
-    for border_style_prefix in border_prefixes() {
-        methods.push(generate_custom_value_setter(
-            visibility.clone(),
-            border_style_prefix.prefix,
-            quote! { AbsoluteLength },
-            &border_style_prefix.fields,
-            border_style_prefix.doc_string_prefix,
-        ));
-
-        for border_style_suffix in border_suffixes() {
-            methods.push(generate_predefined_setter(
-                visibility.clone(),
-                border_style_prefix.prefix,
-                border_style_suffix.suffix,
-                &border_style_prefix.fields,
-                &border_style_suffix.width_tokens,
-                false,
-                &format!(
-                    "{prefix}\n\n{suffix}",
-                    prefix = border_style_prefix.doc_string_prefix,
-                    suffix = border_style_suffix.doc_string_suffix,
-                ),
-            ));
-        }
-    }
+    let methods =
+        generate_box_style_methods(border_prefixes(), border_suffixes(), visibility.clone());
 
     let output = quote! {
         /// Sets the border color of the element.
@@ -491,41 +466,32 @@ pub(crate) fn box_shadow_style_methods(input: TokenStream) -> TokenStream {
     output.into()
 }
 
+enum LengthKind {
+    General,
+    Definite,
+    Absolute,
+}
+
 struct BoxStylePrefix {
     prefix: &'static str,
-    auto_allowed: bool,
+    length: LengthKind,
     fields: Vec<TokenStream2>,
     doc_string_prefix: &'static str,
 }
 
 struct BoxStyleSuffix {
-    suffix: &'static str,
-    length_tokens: TokenStream2,
-    doc_string_suffix: &'static str,
+    name: &'static str,
+    value: TokenStream2,
+    doc: &'static str,
 }
 
-struct CornerStylePrefix {
-    prefix: &'static str,
-    fields: Vec<TokenStream2>,
-    doc_string_prefix: &'static str,
+fn preset(name: &'static str, value: TokenStream2, doc: &'static str) -> BoxStyleSuffix {
+    BoxStyleSuffix { name, value, doc }
 }
 
-struct CornerStyleSuffix {
-    suffix: &'static str,
-    radius_tokens: TokenStream2,
-    doc_string_suffix: &'static str,
-}
-
-struct BorderStylePrefix {
-    prefix: &'static str,
-    fields: Vec<TokenStream2>,
-    doc_string_prefix: &'static str,
-}
-
-struct BorderStyleSuffix {
-    suffix: &'static str,
-    width_tokens: TokenStream2,
-    doc_string_suffix: &'static str,
+enum Sign {
+    Positive,
+    Negative,
 }
 
 fn generate_box_style_methods(
@@ -535,49 +501,25 @@ fn generate_box_style_methods(
 ) -> Vec<TokenStream2> {
     let mut methods = Vec::new();
 
-    for box_style_prefix in prefixes {
-        methods.push(generate_custom_value_setter(
-            visibility.clone(),
-            box_style_prefix.prefix,
-            if box_style_prefix.auto_allowed {
-                quote! { Length }
-            } else {
-                quote! { DefiniteLength }
-            },
-            &box_style_prefix.fields,
-            box_style_prefix.doc_string_prefix,
-        ));
-
-        for box_style_suffix in &suffixes {
-            if box_style_suffix.suffix != "auto" || box_style_prefix.auto_allowed {
+    for prefix in prefixes {
+        methods.push(generate_custom_value_setter(&visibility, &prefix));
+        for suffix in &suffixes {
+            let signs: &[Sign] = match (&prefix.length, suffix.name) {
+                (LengthKind::General, "auto") => &[Sign::Positive],
+                (LengthKind::Definite | LengthKind::Absolute, "auto") => continue,
+                (LengthKind::Absolute, _) => &[Sign::Positive],
+                (LengthKind::General | LengthKind::Definite, _) => {
+                    &[Sign::Positive, Sign::Negative]
+                }
+            };
+            let doc = format!("{}\n\n{}", prefix.doc_string_prefix, suffix.doc);
+            for sign in signs {
                 methods.push(generate_predefined_setter(
-                    visibility.clone(),
-                    box_style_prefix.prefix,
-                    box_style_suffix.suffix,
-                    &box_style_prefix.fields,
-                    &box_style_suffix.length_tokens,
-                    false,
-                    &format!(
-                        "{prefix}\n\n{suffix}",
-                        prefix = box_style_prefix.doc_string_prefix,
-                        suffix = box_style_suffix.doc_string_suffix,
-                    ),
-                ));
-            }
-
-            if box_style_suffix.suffix != "auto" {
-                methods.push(generate_predefined_setter(
-                    visibility.clone(),
-                    box_style_prefix.prefix,
-                    box_style_suffix.suffix,
-                    &box_style_prefix.fields,
-                    &box_style_suffix.length_tokens,
-                    true,
-                    &format!(
-                        "{prefix}\n\n{suffix}",
-                        prefix = box_style_prefix.doc_string_prefix,
-                        suffix = box_style_suffix.doc_string_suffix,
-                    ),
+                    &visibility,
+                    &prefix,
+                    suffix,
+                    sign,
+                    &doc,
                 ));
             }
         }
@@ -590,57 +532,29 @@ fn generate_methods(visibility: Visibility) -> Vec<TokenStream2> {
     let mut methods =
         generate_box_style_methods(box_prefixes(), box_style_suffixes(), visibility.clone());
 
-    for corner_style_prefix in corner_prefixes() {
-        methods.push(generate_custom_value_setter(
-            visibility.clone(),
-            corner_style_prefix.prefix,
-            quote! { AbsoluteLength },
-            &corner_style_prefix.fields,
-            corner_style_prefix.doc_string_prefix,
-        ));
-
-        for corner_style_suffix in corner_suffixes() {
-            methods.push(generate_predefined_setter(
-                visibility.clone(),
-                corner_style_prefix.prefix,
-                corner_style_suffix.suffix,
-                &corner_style_prefix.fields,
-                &corner_style_suffix.radius_tokens,
-                false,
-                &format!(
-                    "{prefix}\n\n{suffix}",
-                    prefix = corner_style_prefix.doc_string_prefix,
-                    suffix = corner_style_suffix.doc_string_suffix,
-                ),
-            ));
-        }
-    }
-
+    methods.extend(generate_box_style_methods(
+        corner_prefixes(),
+        corner_suffixes(),
+        visibility,
+    ));
     methods
 }
 
 fn generate_predefined_setter(
-    visibility: Visibility,
-    name: &'static str,
-    length: &'static str,
-    fields: &[TokenStream2],
-    length_tokens: &TokenStream2,
-    negate: bool,
+    visibility: &Visibility,
+    prefix: &BoxStylePrefix,
+    suffix: &BoxStyleSuffix,
+    sign: &Sign,
     doc_string: &str,
 ) -> TokenStream2 {
-    let (negation_qualifier, negation_token) = if negate {
-        ("_neg", quote! { - })
-    } else {
-        ("", quote! {})
+    let (negation_qualifier, negation_token) = match sign {
+        Sign::Positive => ("", quote! {}),
+        Sign::Negative => ("_neg", quote! { - }),
     };
-
-    let method_name = if length.is_empty() {
-        format_ident!("{name}{negation_qualifier}")
-    } else {
-        format_ident!("{name}{negation_qualifier}_{length}")
-    };
-
-    let field_assignments = fields
+    let method_name = format_ident!("{}{}_{}", prefix.prefix, negation_qualifier, suffix.name);
+    let length_tokens = &suffix.value;
+    let field_assignments = prefix
+        .fields
         .iter()
         .map(|field_tokens| {
             quote! {
@@ -661,16 +575,15 @@ fn generate_predefined_setter(
     method
 }
 
-fn generate_custom_value_setter(
-    visibility: Visibility,
-    prefix: &str,
-    length_type: TokenStream2,
-    fields: &[TokenStream2],
-    doc_string: &str,
-) -> TokenStream2 {
-    let method_name = format_ident!("{}", prefix);
-
-    let mut iter = fields.iter();
+fn generate_custom_value_setter(visibility: &Visibility, prefix: &BoxStylePrefix) -> TokenStream2 {
+    let length_type = match prefix.length {
+        LengthKind::General => quote! { Length },
+        LengthKind::Definite => quote! { DefiniteLength },
+        LengthKind::Absolute => quote! { AbsoluteLength },
+    };
+    let method_name = format_ident!("{}", prefix.prefix);
+    let doc_string = prefix.doc_string_prefix;
+    let mut iter = prefix.fields.iter();
     let last = iter.next_back().unwrap();
     let field_assignments = iter
         .map(|field_tokens| {
@@ -699,7 +612,7 @@ fn margin_box_style_prefixes() -> Vec<BoxStylePrefix> {
     vec![
         BoxStylePrefix {
             prefix: "m",
-            auto_allowed: true,
+            length: LengthKind::General,
             fields: vec![
                 quote! { margin.top },
                 quote! { margin.bottom },
@@ -710,37 +623,37 @@ fn margin_box_style_prefixes() -> Vec<BoxStylePrefix> {
         },
         BoxStylePrefix {
             prefix: "mt",
-            auto_allowed: true,
+            length: LengthKind::General,
             fields: vec![quote! { margin.top }],
             doc_string_prefix: "Sets the top margin of the element. [Docs](https://tailwindcss.com/docs/margin#add-margin-to-a-single-side)",
         },
         BoxStylePrefix {
             prefix: "mb",
-            auto_allowed: true,
+            length: LengthKind::General,
             fields: vec![quote! { margin.bottom }],
             doc_string_prefix: "Sets the bottom margin of the element. [Docs](https://tailwindcss.com/docs/margin#add-margin-to-a-single-side)",
         },
         BoxStylePrefix {
             prefix: "my",
-            auto_allowed: true,
+            length: LengthKind::General,
             fields: vec![quote! { margin.top }, quote! { margin.bottom }],
             doc_string_prefix: "Sets the vertical margin of the element. [Docs](https://tailwindcss.com/docs/margin#add-vertical-margin)",
         },
         BoxStylePrefix {
             prefix: "mx",
-            auto_allowed: true,
+            length: LengthKind::General,
             fields: vec![quote! { margin.left }, quote! { margin.right }],
             doc_string_prefix: "Sets the horizontal margin of the element. [Docs](https://tailwindcss.com/docs/margin#add-horizontal-margin)",
         },
         BoxStylePrefix {
             prefix: "ml",
-            auto_allowed: true,
+            length: LengthKind::General,
             fields: vec![quote! { margin.left }],
             doc_string_prefix: "Sets the left margin of the element. [Docs](https://tailwindcss.com/docs/margin#add-margin-to-a-single-side)",
         },
         BoxStylePrefix {
             prefix: "mr",
-            auto_allowed: true,
+            length: LengthKind::General,
             fields: vec![quote! { margin.right }],
             doc_string_prefix: "Sets the right margin of the element. [Docs](https://tailwindcss.com/docs/margin#add-margin-to-a-single-side)",
         },
@@ -751,7 +664,7 @@ fn padding_box_style_prefixes() -> Vec<BoxStylePrefix> {
     vec![
         BoxStylePrefix {
             prefix: "p",
-            auto_allowed: false,
+            length: LengthKind::Definite,
             fields: vec![
                 quote! { padding.top },
                 quote! { padding.bottom },
@@ -762,37 +675,37 @@ fn padding_box_style_prefixes() -> Vec<BoxStylePrefix> {
         },
         BoxStylePrefix {
             prefix: "pt",
-            auto_allowed: false,
+            length: LengthKind::Definite,
             fields: vec![quote! { padding.top }],
             doc_string_prefix: "Sets the top padding of the element. [Docs](https://tailwindcss.com/docs/padding#add-padding-to-a-single-side)",
         },
         BoxStylePrefix {
             prefix: "pb",
-            auto_allowed: false,
+            length: LengthKind::Definite,
             fields: vec![quote! { padding.bottom }],
             doc_string_prefix: "Sets the bottom padding of the element. [Docs](https://tailwindcss.com/docs/padding#add-padding-to-a-single-side)",
         },
         BoxStylePrefix {
             prefix: "px",
-            auto_allowed: false,
+            length: LengthKind::Definite,
             fields: vec![quote! { padding.left }, quote! { padding.right }],
             doc_string_prefix: "Sets the horizontal padding of the element. [Docs](https://tailwindcss.com/docs/padding#add-horizontal-padding)",
         },
         BoxStylePrefix {
             prefix: "py",
-            auto_allowed: false,
+            length: LengthKind::Definite,
             fields: vec![quote! { padding.top }, quote! { padding.bottom }],
             doc_string_prefix: "Sets the vertical padding of the element. [Docs](https://tailwindcss.com/docs/padding#add-vertical-padding)",
         },
         BoxStylePrefix {
             prefix: "pl",
-            auto_allowed: false,
+            length: LengthKind::Definite,
             fields: vec![quote! { padding.left }],
             doc_string_prefix: "Sets the left padding of the element. [Docs](https://tailwindcss.com/docs/padding#add-padding-to-a-single-side)",
         },
         BoxStylePrefix {
             prefix: "pr",
-            auto_allowed: false,
+            length: LengthKind::Definite,
             fields: vec![quote! { padding.right }],
             doc_string_prefix: "Sets the right padding of the element. [Docs](https://tailwindcss.com/docs/padding#add-padding-to-a-single-side)",
         },
@@ -803,7 +716,7 @@ fn position_box_style_prefixes() -> Vec<BoxStylePrefix> {
     vec![
         BoxStylePrefix {
             prefix: "inset",
-            auto_allowed: true,
+            length: LengthKind::General,
             fields: vec![
                 quote! { inset.top },
                 quote! { inset.right },
@@ -814,25 +727,25 @@ fn position_box_style_prefixes() -> Vec<BoxStylePrefix> {
         },
         BoxStylePrefix {
             prefix: "top",
-            auto_allowed: true,
+            length: LengthKind::General,
             fields: vec![quote! { inset.top }],
             doc_string_prefix: "Sets the top value of a positioned element. [Docs](https://tailwindcss.com/docs/top-right-bottom-left)",
         },
         BoxStylePrefix {
             prefix: "bottom",
-            auto_allowed: true,
+            length: LengthKind::General,
             fields: vec![quote! { inset.bottom }],
             doc_string_prefix: "Sets the bottom value of a positioned element. [Docs](https://tailwindcss.com/docs/top-right-bottom-left)",
         },
         BoxStylePrefix {
             prefix: "left",
-            auto_allowed: true,
+            length: LengthKind::General,
             fields: vec![quote! { inset.left }],
             doc_string_prefix: "Sets the left value of a positioned element. [Docs](https://tailwindcss.com/docs/top-right-bottom-left)",
         },
         BoxStylePrefix {
             prefix: "right",
-            auto_allowed: true,
+            length: LengthKind::General,
             fields: vec![quote! { inset.right }],
             doc_string_prefix: "Sets the right value of a positioned element. [Docs](https://tailwindcss.com/docs/top-right-bottom-left)",
         },
@@ -843,31 +756,31 @@ fn box_prefixes() -> Vec<BoxStylePrefix> {
     vec![
         BoxStylePrefix {
             prefix: "w",
-            auto_allowed: true,
+            length: LengthKind::General,
             fields: vec![quote! { size.width }],
             doc_string_prefix: "Sets the width of the element. [Docs](https://tailwindcss.com/docs/width)",
         },
         BoxStylePrefix {
             prefix: "h",
-            auto_allowed: true,
+            length: LengthKind::General,
             fields: vec![quote! { size.height }],
             doc_string_prefix: "Sets the height of the element. [Docs](https://tailwindcss.com/docs/height)",
         },
         BoxStylePrefix {
             prefix: "size",
-            auto_allowed: true,
+            length: LengthKind::General,
             fields: vec![quote! {size.width}, quote! {size.height}],
             doc_string_prefix: "Sets the width and height of the element.",
         },
         BoxStylePrefix {
             prefix: "min_size",
-            auto_allowed: true,
+            length: LengthKind::General,
             fields: vec![quote! {min_size.width}, quote! {min_size.height}],
             doc_string_prefix: "Sets the minimum width and height of the element.",
         },
         BoxStylePrefix {
             prefix: "min_w",
-            auto_allowed: true,
+            length: LengthKind::General,
             fields: vec![quote! { min_size.width }],
             doc_string_prefix: "Sets the minimum width of the element. [Docs](https://tailwindcss.com/docs/min-width)",
         },
@@ -875,13 +788,13 @@ fn box_prefixes() -> Vec<BoxStylePrefix> {
         // see https://tailwindcss.com/docs/max-width
         BoxStylePrefix {
             prefix: "min_h",
-            auto_allowed: true,
+            length: LengthKind::General,
             fields: vec![quote! { min_size.height }],
             doc_string_prefix: "Sets the minimum height of the element. [Docs](https://tailwindcss.com/docs/min-height)",
         },
         BoxStylePrefix {
             prefix: "max_size",
-            auto_allowed: true,
+            length: LengthKind::General,
             fields: vec![quote! {max_size.width}, quote! {max_size.height}],
             doc_string_prefix: "Sets the maximum width and height of the element.",
         },
@@ -889,7 +802,7 @@ fn box_prefixes() -> Vec<BoxStylePrefix> {
         // see https://tailwindcss.com/docs/max-width
         BoxStylePrefix {
             prefix: "max_w",
-            auto_allowed: true,
+            length: LengthKind::General,
             fields: vec![quote! { max_size.width }],
             doc_string_prefix: "Sets the maximum width of the element. [Docs](https://tailwindcss.com/docs/max-width)",
         },
@@ -897,25 +810,25 @@ fn box_prefixes() -> Vec<BoxStylePrefix> {
         // see https://tailwindcss.com/docs/max-width
         BoxStylePrefix {
             prefix: "max_h",
-            auto_allowed: true,
+            length: LengthKind::General,
             fields: vec![quote! { max_size.height }],
             doc_string_prefix: "Sets the maximum height of the element. [Docs](https://tailwindcss.com/docs/max-height)",
         },
         BoxStylePrefix {
             prefix: "gap",
-            auto_allowed: false,
+            length: LengthKind::Definite,
             fields: vec![quote! { gap.width }, quote! { gap.height }],
             doc_string_prefix: "Sets the gap between rows and columns in flex layouts. [Docs](https://tailwindcss.com/docs/gap)",
         },
         BoxStylePrefix {
             prefix: "gap_x",
-            auto_allowed: false,
+            length: LengthKind::Definite,
             fields: vec![quote! { gap.width }],
             doc_string_prefix: "Sets the gap between columns in flex layouts. [Docs](https://tailwindcss.com/docs/gap#changing-row-and-column-gaps-independently)",
         },
         BoxStylePrefix {
             prefix: "gap_y",
-            auto_allowed: false,
+            length: LengthKind::Definite,
             fields: vec![quote! { gap.height }],
             doc_string_prefix: "Sets the gap between rows in flex layouts. [Docs](https://tailwindcss.com/docs/gap#changing-row-and-column-gaps-independently)",
         },
@@ -924,243 +837,60 @@ fn box_prefixes() -> Vec<BoxStylePrefix> {
 
 fn box_style_suffixes() -> Vec<BoxStyleSuffix> {
     vec![
-        BoxStyleSuffix {
-            suffix: "0",
-            length_tokens: quote! { px(0.) },
-            doc_string_suffix: "0px",
-        },
-        BoxStyleSuffix {
-            suffix: "0p5",
-            length_tokens: quote! { rems(0.125) },
-            doc_string_suffix: "2px (0.125rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "1",
-            length_tokens: quote! { rems(0.25) },
-            doc_string_suffix: "4px (0.25rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "1p5",
-            length_tokens: quote! { rems(0.375) },
-            doc_string_suffix: "6px (0.375rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "2",
-            length_tokens: quote! { rems(0.5) },
-            doc_string_suffix: "8px (0.5rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "2p5",
-            length_tokens: quote! { rems(0.625) },
-            doc_string_suffix: "10px (0.625rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "3",
-            length_tokens: quote! { rems(0.75) },
-            doc_string_suffix: "12px (0.75rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "3p5",
-            length_tokens: quote! { rems(0.875) },
-            doc_string_suffix: "14px (0.875rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "4",
-            length_tokens: quote! { rems(1.) },
-            doc_string_suffix: "16px (1rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "5",
-            length_tokens: quote! { rems(1.25) },
-            doc_string_suffix: "20px (1.25rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "6",
-            length_tokens: quote! { rems(1.5) },
-            doc_string_suffix: "24px (1.5rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "7",
-            length_tokens: quote! { rems(1.75) },
-            doc_string_suffix: "28px (1.75rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "8",
-            length_tokens: quote! { rems(2.0) },
-            doc_string_suffix: "32px (2rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "9",
-            length_tokens: quote! { rems(2.25) },
-            doc_string_suffix: "36px (2.25rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "10",
-            length_tokens: quote! { rems(2.5) },
-            doc_string_suffix: "40px (2.5rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "11",
-            length_tokens: quote! { rems(2.75) },
-            doc_string_suffix: "44px (2.75rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "12",
-            length_tokens: quote! { rems(3.) },
-            doc_string_suffix: "48px (3rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "16",
-            length_tokens: quote! { rems(4.) },
-            doc_string_suffix: "64px (4rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "20",
-            length_tokens: quote! { rems(5.) },
-            doc_string_suffix: "80px (5rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "24",
-            length_tokens: quote! { rems(6.) },
-            doc_string_suffix: "96px (6rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "32",
-            length_tokens: quote! { rems(8.) },
-            doc_string_suffix: "128px (8rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "40",
-            length_tokens: quote! { rems(10.) },
-            doc_string_suffix: "160px (10rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "48",
-            length_tokens: quote! { rems(12.) },
-            doc_string_suffix: "192px (12rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "56",
-            length_tokens: quote! { rems(14.) },
-            doc_string_suffix: "224px (14rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "64",
-            length_tokens: quote! { rems(16.) },
-            doc_string_suffix: "256px (16rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "72",
-            length_tokens: quote! { rems(18.) },
-            doc_string_suffix: "288px (18rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "80",
-            length_tokens: quote! { rems(20.) },
-            doc_string_suffix: "320px (20rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "96",
-            length_tokens: quote! { rems(24.) },
-            doc_string_suffix: "384px (24rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "112",
-            length_tokens: quote! { rems(28.) },
-            doc_string_suffix: "448px (28rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "128",
-            length_tokens: quote! { rems(32.) },
-            doc_string_suffix: "512px (32rem)",
-        },
-        BoxStyleSuffix {
-            suffix: "auto",
-            length_tokens: quote! { auto() },
-            doc_string_suffix: "Auto",
-        },
-        BoxStyleSuffix {
-            suffix: "px",
-            length_tokens: quote! { px(1.) },
-            doc_string_suffix: "1px",
-        },
-        BoxStyleSuffix {
-            suffix: "full",
-            length_tokens: quote! { relative(1.) },
-            doc_string_suffix: "100%",
-        },
-        BoxStyleSuffix {
-            suffix: "1_2",
-            length_tokens: quote! { relative(0.5) },
-            doc_string_suffix: "50% (1/2)",
-        },
-        BoxStyleSuffix {
-            suffix: "1_3",
-            length_tokens: quote! { relative(1./3.) },
-            doc_string_suffix: "33% (1/3)",
-        },
-        BoxStyleSuffix {
-            suffix: "2_3",
-            length_tokens: quote! { relative(2./3.) },
-            doc_string_suffix: "66% (2/3)",
-        },
-        BoxStyleSuffix {
-            suffix: "1_4",
-            length_tokens: quote! { relative(0.25) },
-            doc_string_suffix: "25% (1/4)",
-        },
-        BoxStyleSuffix {
-            suffix: "2_4",
-            length_tokens: quote! { relative(0.5) },
-            doc_string_suffix: "50% (2/4)",
-        },
-        BoxStyleSuffix {
-            suffix: "3_4",
-            length_tokens: quote! { relative(0.75) },
-            doc_string_suffix: "75% (3/4)",
-        },
-        BoxStyleSuffix {
-            suffix: "1_5",
-            length_tokens: quote! { relative(0.2) },
-            doc_string_suffix: "20% (1/5)",
-        },
-        BoxStyleSuffix {
-            suffix: "2_5",
-            length_tokens: quote! { relative(0.4) },
-            doc_string_suffix: "40% (2/5)",
-        },
-        BoxStyleSuffix {
-            suffix: "3_5",
-            length_tokens: quote! { relative(0.6) },
-            doc_string_suffix: "60% (3/5)",
-        },
-        BoxStyleSuffix {
-            suffix: "4_5",
-            length_tokens: quote! { relative(0.8) },
-            doc_string_suffix: "80% (4/5)",
-        },
-        BoxStyleSuffix {
-            suffix: "1_6",
-            length_tokens: quote! { relative(1./6.) },
-            doc_string_suffix: "16% (1/6)",
-        },
-        BoxStyleSuffix {
-            suffix: "5_6",
-            length_tokens: quote! { relative(5./6.) },
-            doc_string_suffix: "80% (5/6)",
-        },
-        BoxStyleSuffix {
-            suffix: "1_12",
-            length_tokens: quote! { relative(1./12.) },
-            doc_string_suffix: "8% (1/12)",
-        },
+        preset("0", quote! { px(0.) }, "0px"),
+        preset("0p5", quote! { rems(0.125) }, "2px (0.125rem)"),
+        preset("1", quote! { rems(0.25) }, "4px (0.25rem)"),
+        preset("1p5", quote! { rems(0.375) }, "6px (0.375rem)"),
+        preset("2", quote! { rems(0.5) }, "8px (0.5rem)"),
+        preset("2p5", quote! { rems(0.625) }, "10px (0.625rem)"),
+        preset("3", quote! { rems(0.75) }, "12px (0.75rem)"),
+        preset("3p5", quote! { rems(0.875) }, "14px (0.875rem)"),
+        preset("4", quote! { rems(1.) }, "16px (1rem)"),
+        preset("5", quote! { rems(1.25) }, "20px (1.25rem)"),
+        preset("6", quote! { rems(1.5) }, "24px (1.5rem)"),
+        preset("7", quote! { rems(1.75) }, "28px (1.75rem)"),
+        preset("8", quote! { rems(2.0) }, "32px (2rem)"),
+        preset("9", quote! { rems(2.25) }, "36px (2.25rem)"),
+        preset("10", quote! { rems(2.5) }, "40px (2.5rem)"),
+        preset("11", quote! { rems(2.75) }, "44px (2.75rem)"),
+        preset("12", quote! { rems(3.) }, "48px (3rem)"),
+        preset("16", quote! { rems(4.) }, "64px (4rem)"),
+        preset("20", quote! { rems(5.) }, "80px (5rem)"),
+        preset("24", quote! { rems(6.) }, "96px (6rem)"),
+        preset("32", quote! { rems(8.) }, "128px (8rem)"),
+        preset("40", quote! { rems(10.) }, "160px (10rem)"),
+        preset("48", quote! { rems(12.) }, "192px (12rem)"),
+        preset("56", quote! { rems(14.) }, "224px (14rem)"),
+        preset("64", quote! { rems(16.) }, "256px (16rem)"),
+        preset("72", quote! { rems(18.) }, "288px (18rem)"),
+        preset("80", quote! { rems(20.) }, "320px (20rem)"),
+        preset("96", quote! { rems(24.) }, "384px (24rem)"),
+        preset("112", quote! { rems(28.) }, "448px (28rem)"),
+        preset("128", quote! { rems(32.) }, "512px (32rem)"),
+        preset("auto", quote! { auto() }, "Auto"),
+        preset("px", quote! { px(1.) }, "1px"),
+        preset("full", quote! { relative(1.) }, "100%"),
+        preset("1_2", quote! { relative(0.5) }, "50% (1/2)"),
+        preset("1_3", quote! { relative(1./3.) }, "33% (1/3)"),
+        preset("2_3", quote! { relative(2./3.) }, "66% (2/3)"),
+        preset("1_4", quote! { relative(0.25) }, "25% (1/4)"),
+        preset("2_4", quote! { relative(0.5) }, "50% (2/4)"),
+        preset("3_4", quote! { relative(0.75) }, "75% (3/4)"),
+        preset("1_5", quote! { relative(0.2) }, "20% (1/5)"),
+        preset("2_5", quote! { relative(0.4) }, "40% (2/5)"),
+        preset("3_5", quote! { relative(0.6) }, "60% (3/5)"),
+        preset("4_5", quote! { relative(0.8) }, "80% (4/5)"),
+        preset("1_6", quote! { relative(1./6.) }, "16% (1/6)"),
+        preset("5_6", quote! { relative(5./6.) }, "80% (5/6)"),
+        preset("1_12", quote! { relative(1./12.) }, "8% (1/12)"),
     ]
 }
 
-fn corner_prefixes() -> Vec<CornerStylePrefix> {
+fn corner_prefixes() -> Vec<BoxStylePrefix> {
     vec![
-        CornerStylePrefix {
+        BoxStylePrefix {
             prefix: "rounded",
+            length: LengthKind::Absolute,
             fields: vec![
                 quote! { corner_radii.top_left },
                 quote! { corner_radii.top_right },
@@ -1169,115 +899,88 @@ fn corner_prefixes() -> Vec<CornerStylePrefix> {
             ],
             doc_string_prefix: "Sets the border radius of the element. [Docs](https://tailwindcss.com/docs/border-radius)",
         },
-        CornerStylePrefix {
+        BoxStylePrefix {
             prefix: "rounded_t",
+            length: LengthKind::Absolute,
             fields: vec![
                 quote! { corner_radii.top_left },
                 quote! { corner_radii.top_right },
             ],
             doc_string_prefix: "Sets the border radius of the top side of the element. [Docs](https://tailwindcss.com/docs/border-radius#rounding-sides-separately)",
         },
-        CornerStylePrefix {
+        BoxStylePrefix {
             prefix: "rounded_b",
+            length: LengthKind::Absolute,
             fields: vec![
                 quote! { corner_radii.bottom_left },
                 quote! { corner_radii.bottom_right },
             ],
             doc_string_prefix: "Sets the border radius of the bottom side of the element. [Docs](https://tailwindcss.com/docs/border-radius#rounding-sides-separately)",
         },
-        CornerStylePrefix {
+        BoxStylePrefix {
             prefix: "rounded_r",
+            length: LengthKind::Absolute,
             fields: vec![
                 quote! { corner_radii.top_right },
                 quote! { corner_radii.bottom_right },
             ],
             doc_string_prefix: "Sets the border radius of the right side of the element. [Docs](https://tailwindcss.com/docs/border-radius#rounding-sides-separately)",
         },
-        CornerStylePrefix {
+        BoxStylePrefix {
             prefix: "rounded_l",
+            length: LengthKind::Absolute,
             fields: vec![
                 quote! { corner_radii.top_left },
                 quote! { corner_radii.bottom_left },
             ],
             doc_string_prefix: "Sets the border radius of the left side of the element. [Docs](https://tailwindcss.com/docs/border-radius#rounding-sides-separately)",
         },
-        CornerStylePrefix {
+        BoxStylePrefix {
             prefix: "rounded_tl",
+            length: LengthKind::Absolute,
             fields: vec![quote! { corner_radii.top_left }],
             doc_string_prefix: "Sets the border radius of the top left corner of the element. [Docs](https://tailwindcss.com/docs/border-radius#rounding-corners-separately)",
         },
-        CornerStylePrefix {
+        BoxStylePrefix {
             prefix: "rounded_tr",
+            length: LengthKind::Absolute,
             fields: vec![quote! { corner_radii.top_right }],
             doc_string_prefix: "Sets the border radius of the top right corner of the element. [Docs](https://tailwindcss.com/docs/border-radius#rounding-corners-separately)",
         },
-        CornerStylePrefix {
+        BoxStylePrefix {
             prefix: "rounded_bl",
+            length: LengthKind::Absolute,
             fields: vec![quote! { corner_radii.bottom_left }],
             doc_string_prefix: "Sets the border radius of the bottom left corner of the element. [Docs](https://tailwindcss.com/docs/border-radius#rounding-corners-separately)",
         },
-        CornerStylePrefix {
+        BoxStylePrefix {
             prefix: "rounded_br",
+            length: LengthKind::Absolute,
             fields: vec![quote! { corner_radii.bottom_right }],
             doc_string_prefix: "Sets the border radius of the bottom right corner of the element. [Docs](https://tailwindcss.com/docs/border-radius#rounding-corners-separately)",
         },
     ]
 }
 
-fn corner_suffixes() -> Vec<CornerStyleSuffix> {
+fn corner_suffixes() -> Vec<BoxStyleSuffix> {
     vec![
-        CornerStyleSuffix {
-            suffix: "none",
-            radius_tokens: quote! { px(0.) },
-            doc_string_suffix: "0px",
-        },
-        CornerStyleSuffix {
-            suffix: "xs",
-            radius_tokens: quote! { rems(0.125) },
-            doc_string_suffix: "2px (0.125rem)",
-        },
-        CornerStyleSuffix {
-            suffix: "sm",
-            radius_tokens: quote! { rems(0.25) },
-            doc_string_suffix: "4px (0.25rem)",
-        },
-        CornerStyleSuffix {
-            suffix: "md",
-            radius_tokens: quote! { rems(0.375) },
-            doc_string_suffix: "6px (0.375rem)",
-        },
-        CornerStyleSuffix {
-            suffix: "lg",
-            radius_tokens: quote! { rems(0.5) },
-            doc_string_suffix: "8px (0.5rem)",
-        },
-        CornerStyleSuffix {
-            suffix: "xl",
-            radius_tokens: quote! { rems(0.75) },
-            doc_string_suffix: "12px (0.75rem)",
-        },
-        CornerStyleSuffix {
-            suffix: "2xl",
-            radius_tokens: quote! { rems(1.) },
-            doc_string_suffix: "16px (1rem)",
-        },
-        CornerStyleSuffix {
-            suffix: "3xl",
-            radius_tokens: quote! { rems(1.5) },
-            doc_string_suffix: "24px (1.5rem)",
-        },
-        CornerStyleSuffix {
-            suffix: "full",
-            radius_tokens: quote! {  px(9999.) },
-            doc_string_suffix: "9999px",
-        },
+        preset("none", quote! { px(0.) }, "0px"),
+        preset("xs", quote! { rems(0.125) }, "2px (0.125rem)"),
+        preset("sm", quote! { rems(0.25) }, "4px (0.25rem)"),
+        preset("md", quote! { rems(0.375) }, "6px (0.375rem)"),
+        preset("lg", quote! { rems(0.5) }, "8px (0.5rem)"),
+        preset("xl", quote! { rems(0.75) }, "12px (0.75rem)"),
+        preset("2xl", quote! { rems(1.) }, "16px (1rem)"),
+        preset("3xl", quote! { rems(1.5) }, "24px (1.5rem)"),
+        preset("full", quote! { px(9999.) }, "9999px"),
     ]
 }
 
-fn border_prefixes() -> Vec<BorderStylePrefix> {
+fn border_prefixes() -> Vec<BoxStylePrefix> {
     vec![
-        BorderStylePrefix {
+        BoxStylePrefix {
             prefix: "border",
+            length: LengthKind::Absolute,
             fields: vec![
                 quote! { border_widths.top },
                 quote! { border_widths.right },
@@ -1286,36 +989,42 @@ fn border_prefixes() -> Vec<BorderStylePrefix> {
             ],
             doc_string_prefix: "Sets the border width of the element. [Docs](https://tailwindcss.com/docs/border-width)",
         },
-        BorderStylePrefix {
+        BoxStylePrefix {
             prefix: "border_t",
+            length: LengthKind::Absolute,
             fields: vec![quote! { border_widths.top }],
             doc_string_prefix: "Sets the border width of the top side of the element. [Docs](https://tailwindcss.com/docs/border-width#individual-sides)",
         },
-        BorderStylePrefix {
+        BoxStylePrefix {
             prefix: "border_b",
+            length: LengthKind::Absolute,
             fields: vec![quote! { border_widths.bottom }],
             doc_string_prefix: "Sets the border width of the bottom side of the element. [Docs](https://tailwindcss.com/docs/border-width#individual-sides)",
         },
-        BorderStylePrefix {
+        BoxStylePrefix {
             prefix: "border_r",
+            length: LengthKind::Absolute,
             fields: vec![quote! { border_widths.right }],
             doc_string_prefix: "Sets the border width of the right side of the element. [Docs](https://tailwindcss.com/docs/border-width#individual-sides)",
         },
-        BorderStylePrefix {
+        BoxStylePrefix {
             prefix: "border_l",
+            length: LengthKind::Absolute,
             fields: vec![quote! { border_widths.left }],
             doc_string_prefix: "Sets the border width of the left side of the element. [Docs](https://tailwindcss.com/docs/border-width#individual-sides)",
         },
-        BorderStylePrefix {
+        BoxStylePrefix {
             prefix: "border_x",
+            length: LengthKind::Absolute,
             fields: vec![
                 quote! { border_widths.left },
                 quote! { border_widths.right },
             ],
             doc_string_prefix: "Sets the border width of the vertical sides of the element. [Docs](https://tailwindcss.com/docs/border-width#horizontal-and-vertical-sides)",
         },
-        BorderStylePrefix {
+        BoxStylePrefix {
             prefix: "border_y",
+            length: LengthKind::Absolute,
             fields: vec![
                 quote! { border_widths.top },
                 quote! { border_widths.bottom },
@@ -1325,92 +1034,57 @@ fn border_prefixes() -> Vec<BorderStylePrefix> {
     ]
 }
 
-fn border_suffixes() -> Vec<BorderStyleSuffix> {
+fn border_suffixes() -> Vec<BoxStyleSuffix> {
     vec![
-        BorderStyleSuffix {
-            suffix: "0",
-            width_tokens: quote! { px(0.)},
-            doc_string_suffix: "0px",
-        },
-        BorderStyleSuffix {
-            suffix: "1",
-            width_tokens: quote! { px(1.) },
-            doc_string_suffix: "1px",
-        },
-        BorderStyleSuffix {
-            suffix: "2",
-            width_tokens: quote! { px(2.) },
-            doc_string_suffix: "2px",
-        },
-        BorderStyleSuffix {
-            suffix: "3",
-            width_tokens: quote! { px(3.) },
-            doc_string_suffix: "3px",
-        },
-        BorderStyleSuffix {
-            suffix: "4",
-            width_tokens: quote! { px(4.) },
-            doc_string_suffix: "4px",
-        },
-        BorderStyleSuffix {
-            suffix: "5",
-            width_tokens: quote! { px(5.) },
-            doc_string_suffix: "5px",
-        },
-        BorderStyleSuffix {
-            suffix: "6",
-            width_tokens: quote! { px(6.) },
-            doc_string_suffix: "6px",
-        },
-        BorderStyleSuffix {
-            suffix: "7",
-            width_tokens: quote! { px(7.) },
-            doc_string_suffix: "7px",
-        },
-        BorderStyleSuffix {
-            suffix: "8",
-            width_tokens: quote! { px(8.) },
-            doc_string_suffix: "8px",
-        },
-        BorderStyleSuffix {
-            suffix: "9",
-            width_tokens: quote! { px(9.) },
-            doc_string_suffix: "9px",
-        },
-        BorderStyleSuffix {
-            suffix: "10",
-            width_tokens: quote! { px(10.) },
-            doc_string_suffix: "10px",
-        },
-        BorderStyleSuffix {
-            suffix: "11",
-            width_tokens: quote! { px(11.) },
-            doc_string_suffix: "11px",
-        },
-        BorderStyleSuffix {
-            suffix: "12",
-            width_tokens: quote! { px(12.) },
-            doc_string_suffix: "12px",
-        },
-        BorderStyleSuffix {
-            suffix: "16",
-            width_tokens: quote! { px(16.) },
-            doc_string_suffix: "16px",
-        },
-        BorderStyleSuffix {
-            suffix: "20",
-            width_tokens: quote! { px(20.) },
-            doc_string_suffix: "20px",
-        },
-        BorderStyleSuffix {
-            suffix: "24",
-            width_tokens: quote! { px(24.) },
-            doc_string_suffix: "24px",
-        },
-        BorderStyleSuffix {
-            suffix: "32",
-            width_tokens: quote! { px(32.) },
-            doc_string_suffix: "32px",
-        },
+        preset("0", quote! { px(0.) }, "0px"),
+        preset("1", quote! { px(1.) }, "1px"),
+        preset("2", quote! { px(2.) }, "2px"),
+        preset("3", quote! { px(3.) }, "3px"),
+        preset("4", quote! { px(4.) }, "4px"),
+        preset("5", quote! { px(5.) }, "5px"),
+        preset("6", quote! { px(6.) }, "6px"),
+        preset("7", quote! { px(7.) }, "7px"),
+        preset("8", quote! { px(8.) }, "8px"),
+        preset("9", quote! { px(9.) }, "9px"),
+        preset("10", quote! { px(10.) }, "10px"),
+        preset("11", quote! { px(11.) }, "11px"),
+        preset("12", quote! { px(12.) }, "12px"),
+        preset("16", quote! { px(16.) }, "16px"),
+        preset("20", quote! { px(20.) }, "20px"),
+        preset("24", quote! { px(24.) }, "24px"),
+        preset("32", quote! { px(32.) }, "32px"),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn auto_and_negative_presets_follow_the_length_type() {
+        let names = |prefixes, suffixes| {
+            generate_box_style_methods(prefixes, suffixes, Visibility::Inherited)
+                .into_iter()
+                .map(|tokens| {
+                    syn::parse2::<syn::ImplItemFn>(tokens)
+                        .unwrap()
+                        .sig
+                        .ident
+                        .to_string()
+                })
+                .collect::<HashSet<_>>()
+        };
+        let sizes = names(box_prefixes(), box_style_suffixes());
+        assert!(sizes.contains("w_auto"));
+        assert!(!sizes.contains("w_neg_auto"));
+        assert!(sizes.contains("gap_neg_2"));
+        assert!(!sizes.contains("gap_auto"));
+        let corners = names(corner_prefixes(), corner_suffixes());
+        assert!(corners.contains("rounded_md"));
+        assert!(!corners.contains("rounded_neg_md"));
+        let borders = names(border_prefixes(), border_suffixes());
+        assert!(borders.contains("border_2"));
+        assert!(!borders.contains("border_neg_2"));
+    }
 }
