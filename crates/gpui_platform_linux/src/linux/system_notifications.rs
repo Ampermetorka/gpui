@@ -35,6 +35,7 @@ const DEFAULT_ACTION: &str = "default";
 type Response = (SystemNotificationResponse, Option<String>);
 
 /// The values given to `App::set_app_identity`.
+#[derive(Clone)]
 pub(crate) struct AppIdentity {
     pub(crate) identifier: String,
     pub(crate) name: String,

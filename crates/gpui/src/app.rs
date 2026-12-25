@@ -2355,6 +2355,11 @@ impl App {
     /// a launch as untrusted: a URL with quotes can arrive as several. Apps with
     /// package identity declare their schemes in the package manifest instead,
     /// and get an error here.
+    ///
+    /// On Linux the scheme is registered for the current user too, with a hidden
+    /// desktop entry and `mimeapps.list`. Call [`App::set_app_identity`] first:
+    /// the entry takes its identifier and name. Opening such a URL starts the
+    /// app again with the URL as its argument.
     pub fn register_url_scheme(&self, scheme: &str) -> Task<Result<()>> {
         self.platform.register_url_scheme(scheme)
     }

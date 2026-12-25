@@ -2244,6 +2244,19 @@ pub fn get_gamma_correction_ratios(gamma: f32) -> [f32; 4] {
     ]
 }
 
+/// Validates an RFC 3986 URL scheme name such as `myapp` for `myapp://` links.
+///
+/// A valid scheme is non-empty, starts with an ASCII letter, and contains only
+/// ASCII letters, digits, `+`, `-`, and `.`.
+pub fn validate_url_scheme(scheme: &str) -> Result<()> {
+    let is_scheme = scheme.starts_with(|first: char| first.is_ascii_alphabetic())
+        && scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte));
+    anyhow::ensure!(is_scheme, "{scheme:?} is not a valid URL scheme");
+    Ok(())
+}
+
 /// How the renderers for Linux and the web correct the contrast and gamma of glyphs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlyphCorrection {
@@ -5115,5 +5128,26 @@ mod system_notification_tests {
         let mut rx = direct.take_receiver().expect("receiver");
         assert!(direct.take_receiver().is_none());
         assert_eq!(rx.try_recv().unwrap(), resp("raw", None));
+    }
+}
+
+#[cfg(test)]
+mod url_scheme_tests {
+    use super::validate_url_scheme;
+
+    #[test]
+    fn test_validate_url_scheme() {
+        for valid in ["a", "tg", "TG", "gpui-test", "coap+ws", "custom.scheme-1+2"] {
+            assert!(validate_url_scheme(valid).is_ok(), "{valid:?}");
+        }
+        for invalid in [
+            "", ".txt", "1st", "a b", "a/b", r"a\b", "myapp:", "a\0b", "a\nb", "мой",
+        ] {
+            let err = validate_url_scheme(invalid).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("{invalid:?} is not a valid URL scheme")
+            );
+        }
     }
 }
