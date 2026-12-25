@@ -671,32 +671,33 @@ impl Window {
                     image_id: image.id,
                     frame_index,
                 };
+                let premultiplied = image.is_premultiplied(frame_index);
+                let mut tile = None;
                 if let Some(pixels) = image.shared_pixels(frame_index) {
-                    // The atlas has the tile afterwards, unless it needs a copy of the pixels.
-                    self.sprite_atlas.share_opaque_image(
-                        params,
-                        image.size(frame_index),
-                        pixels,
-                    )?;
+                    let size = image.size(frame_index);
+                    tile = self
+                        .sprite_atlas
+                        .share_image(params, size, pixels, premultiplied)?;
                 }
-                let max_dimension = self.sprite_atlas.max_texture_dimension();
-                let tile = self
-                    .sprite_atlas
-                    .get_or_insert_with(params.into(), &mut || {
-                        let bytes = image
-                            .as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index");
-                        let size = image.size(frame_index);
-                        let premultiplied = image.is_premultiplied(frame_index);
-                        let (size, bytes) =
-                            shrink_to_fit(size, bytes, premultiplied, max_dimension);
-                        let bytes = if premultiplied {
-                            bytes
-                        } else {
-                            premultiply(bytes)
-                        };
-                        Ok(Some((size, bytes)))
-                    })?;
+                if tile.is_none() {
+                    let max_dimension = self.sprite_atlas.max_texture_dimension();
+                    tile = self
+                        .sprite_atlas
+                        .get_or_insert_with(params.into(), &mut || {
+                            let bytes = image
+                                .as_bytes(frame_index)
+                                .expect("It's the caller's job to pass a valid frame index");
+                            let size = image.size(frame_index);
+                            let (size, bytes) =
+                                shrink_to_fit(size, bytes, premultiplied, max_dimension);
+                            let bytes = if premultiplied {
+                                bytes
+                            } else {
+                                premultiply(bytes)
+                            };
+                            Ok(Some((size, bytes)))
+                        })?;
+                }
                 let Some(tile) = tile else {
                     return Ok(None);
                 };
@@ -3174,7 +3175,8 @@ mod tests {
     #[derive(Default)]
     struct SharingAtlas {
         tiles: crate::HeadlessAtlas,
-        shared: RefCell<Vec<(AtlasKey, Arc<Vec<u8>>)>>,
+        /// The pixels, and whether their colors are premultiplied.
+        shared: RefCell<Vec<(AtlasKey, Arc<Vec<u8>>, bool)>>,
     }
 
     impl crate::PlatformAtlas for SharingAtlas {
@@ -3188,25 +3190,30 @@ mod tests {
             self.tiles.get_or_insert_with(key, build)
         }
 
-        fn share_opaque_image(
+        fn share_image(
             &self,
             key: crate::RenderImageParams,
             size: crate::Size<DevicePixels>,
             pixels: &Arc<Vec<u8>>,
-        ) -> anyhow::Result<()> {
+            is_premultiplied: bool,
+        ) -> anyhow::Result<Option<crate::AtlasTile>> {
+            if size.width.0 < 512 {
+                return Ok(None);
+            }
             let key = AtlasKey::from(key);
             if !self.tiles.contains(&key) {
-                self.tiles.get_or_insert_with(key.clone(), &mut || {
-                    Ok(Some((size, Cow::Borrowed(&[]))))
-                })?;
-                self.shared.borrow_mut().push((key, pixels.clone()));
+                let shared = (key.clone(), pixels.clone(), is_premultiplied);
+                self.shared.borrow_mut().push(shared);
             }
-            Ok(())
+            self.tiles
+                .get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(&[])))))
         }
 
         fn remove(&self, key: &AtlasKey) {
             self.tiles.remove(key);
-            self.shared.borrow_mut().retain(|(shared, _)| shared != key);
+            self.shared
+                .borrow_mut()
+                .retain(|(shared, _, _)| shared != key);
         }
 
         fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
@@ -3227,7 +3234,12 @@ mod tests {
         let atlas = Rc::new(SharingAtlas::default());
         let small = make_test_render_image(1, 16, 16);
         let large = make_test_render_image(1, 1024, 512);
-        let address = large.as_bytes(0).unwrap().as_ptr();
+        let premultiplied =
+            crate::BgraImage::keep_premultiplied(1024, 512, vec![7; 1024 * 512 * 4]);
+        let premultiplied = Arc::new(RenderImage::from_frames([crate::ImageFrame {
+            image: premultiplied.unwrap(),
+            delay: Duration::ZERO,
+        }]));
         let (view, ref mut cx) = cx.add_window_view(|window, _| {
             window.sprite_atlas = atlas.clone();
             AtlasTestView {
@@ -3239,28 +3251,32 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(atlas.shared.borrow().is_empty());
 
-        view.update(cx, |view, cx| {
-            view.image = Some(large);
-            cx.notify();
-        });
-        for _ in 0..2 {
-            view.update(cx, |_, cx| cx.notify());
-            cx.update(|window, cx| window.draw(cx).clear(cx));
-            let shared = atlas.shared.borrow();
-            assert_eq!(shared.len(), 1);
-            assert_eq!(shared[0].1.as_ptr(), address);
-        }
+        for (image, is_premultiplied) in [(large, false), (premultiplied, true)] {
+            let address = image.as_bytes(0).unwrap().as_ptr();
+            view.update(cx, |view, cx| {
+                view.image = Some(image);
+                cx.notify();
+            });
+            for _ in 0..2 {
+                view.update(cx, |_, cx| cx.notify());
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+                let shared = atlas.shared.borrow();
+                assert_eq!(shared.len(), 1);
+                assert_eq!(shared[0].1.as_ptr(), address);
+                assert_eq!(shared[0].2, is_premultiplied);
+            }
 
-        // The atlas keeps the pixels alive, but not the image.
-        let pixels = Arc::downgrade(&atlas.shared.borrow()[0].1);
-        view.update(cx, |view, cx| {
-            view.image = None;
-            cx.notify();
-        });
-        for _ in 0..2 {
-            cx.update(|window, cx| window.draw(cx).clear(cx));
+            // The atlas keeps the pixels alive, but not the image.
+            let pixels = Arc::downgrade(&atlas.shared.borrow()[0].1);
+            view.update(cx, |view, cx| {
+                view.image = None;
+                cx.notify();
+            });
+            for _ in 0..2 {
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+            }
+            assert!(pixels.upgrade().is_none());
         }
-        assert!(pixels.upgrade().is_none());
     }
 
     fn make_test_render_image(frame_count: usize, width: u32, height: u32) -> Arc<RenderImage> {
