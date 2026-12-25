@@ -88,11 +88,12 @@ fn handled_keys_end_the_pending_dead_key() -> anyhow::Result<()> {
             let (send, mut received) = mpsc::unbounded();
             inner
                 .state
+                .callbacks
                 .input_handler
-                .set(Some(PlatformInputHandler::new(
+                .set(PlatformInputHandler::new(
                     cx.clone(),
                     Box::new(Commit(send.clone())),
-                )));
+                ));
             inner.state.callbacks.input.set(Box::new(move |event| {
                 let mut propagate = true;
                 if let PlatformInput::KeyDown(event) = event
@@ -960,11 +961,12 @@ fn character_messages_honor_the_repeat_count() -> anyhow::Result<()> {
             let (send, mut commits) = mpsc::unbounded();
             inner
                 .state
+                .callbacks
                 .input_handler
-                .set(Some(PlatformInputHandler::new(
+                .set(PlatformInputHandler::new(
                     cx.clone(),
                     Box::new(Commit(send)),
-                )));
+                ));
             for (ch, count) in [('a', 1), ('ж', 3), ('😀', 2), ('b', 0)] {
                 for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
                     // SAFETY: The test owns this window. WM_CHAR carries a UTF-16 unit and flags.
@@ -1211,11 +1213,12 @@ fn deactivation_interrupts_a_surrogate_pair() -> anyhow::Result<()> {
             let (send, mut commits) = mpsc::unbounded();
             inner
                 .state
+                .callbacks
                 .input_handler
-                .set(Some(PlatformInputHandler::new(
+                .set(PlatformInputHandler::new(
                     cx.clone(),
                     Box::new(Commit(send)),
-                )));
+                ));
             // SAFETY: Only integer character and activation messages reach the test HWND.
             for (msg, value, flags) in [
                 (WM_CHAR, 0xd83d, 1),
@@ -1250,11 +1253,12 @@ fn unichar_accepts_unicode_scalars_and_reports_support() -> anyhow::Result<()> {
             let (send, mut commits) = mpsc::unbounded();
             inner
                 .state
+                .callbacks
                 .input_handler
-                .set(Some(PlatformInputHandler::new(
+                .set(PlatformInputHandler::new(
                     cx.clone(),
                     Box::new(Commit(send)),
-                )));
+                ));
             // SAFETY: The live test window receives only integer character values and counts.
             let send = |value, count| unsafe {
                 SendMessageW(hwnd, WM_UNICHAR, Some(WPARAM(value)), Some(LPARAM(count))).0
@@ -1452,11 +1456,12 @@ fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
             let (send, mut commits) = mpsc::unbounded();
             inner
                 .state
+                .callbacks
                 .input_handler
-                .set(Some(PlatformInputHandler::new(
+                .set(PlatformInputHandler::new(
                     cx.clone(),
                     Box::new(Commit(send)),
-                )));
+                ));
             // SAFETY: DefWindowProcW turns this UTF-16 unit into WM_CHAR on the live Unicode HWND.
             unsafe {
                 SendMessageW(
@@ -1500,7 +1505,7 @@ fn character_after_focus_change_during_input() -> anyhow::Result<()> {
                 inner.with_input_handler(|handler| {
                     handler.replace_text_in_range(None, "a");
                     if blur {
-                        window.text_input_state_changed(gpui::TextInputStateChange::FocusLost);
+                        window.callbacks().input_handler.clear();
                     } else {
                         window.set_input_handler(field(second));
                     }
@@ -1609,8 +1614,9 @@ fn ime_cancellation_only_removes_marked_text() -> anyhow::Result<()> {
                 };
                 inner
                     .state
+                    .callbacks
                     .input_handler
-                    .set(Some(PlatformInputHandler::new(cx.clone(), Box::new(field))));
+                    .set(PlatformInputHandler::new(cx.clone(), Box::new(field)));
                 // Supply IMM's response independently of installed input methods.
                 let handled = inner.handle_ime_composition_inner(
                     LPARAM(flags as isize),
@@ -1694,8 +1700,9 @@ fn a_composition_that_ends_without_a_result_leaves_no_text() -> anyhow::Result<(
                 };
                 inner
                     .state
+                    .callbacks
                     .input_handler
-                    .set(Some(PlatformInputHandler::new(cx.clone(), Box::new(field))));
+                    .set(PlatformInputHandler::new(cx.clone(), Box::new(field)));
                 for step in steps {
                     match step {
                         Step::Compose(kind, text) => {
@@ -1766,8 +1773,9 @@ fn the_clause_that_an_input_method_converts_is_selected() -> anyhow::Result<()> 
                 };
                 inner
                     .state
+                    .callbacks
                     .input_handler
-                    .set(Some(PlatformInputHandler::new(cx.clone(), Box::new(field))));
+                    .set(PlatformInputHandler::new(cx.clone(), Box::new(field)));
                 inner.handle_ime_composition_inner(
                     LPARAM((GCS_COMPSTR.0 | GCS_COMPATTR.0 | GCS_CURSORPOS.0) as isize),
                     |_| Some(vec!['か' as u16; attributes.len()]),
@@ -2052,8 +2060,9 @@ fn ime_request_query_char_position_returns_screen_coordinates() -> anyhow::Resul
             let field = DocumentInput::new("ab你好世界", 4..4, Some(2..6));
             inner
                 .state
+                .callbacks
                 .input_handler
-                .set(Some(PlatformInputHandler::new(cx.clone(), Box::new(field))));
+                .set(PlatformInputHandler::new(cx.clone(), Box::new(field)));
 
             let mut origin = POINT::default();
             let mut client = RECT::default();
@@ -2155,8 +2164,9 @@ fn ime_request_document_feed_and_reconvert_string() -> anyhow::Result<()> {
             let field = DocumentInput::new("hi你好世界!", 3..5, Some(2..6));
             inner
                 .state
+                .callbacks
                 .input_handler
-                .set(Some(PlatformInputHandler::new(cx.clone(), Box::new(field))));
+                .set(PlatformInputHandler::new(cx.clone(), Box::new(field)));
             // SAFETY: Size probe passes null lParam.
             let required = unsafe {
                 SendMessageW(
@@ -2238,8 +2248,9 @@ fn ime_request_document_feed_and_reconvert_string() -> anyhow::Result<()> {
             let field = DocumentInput::new("hello 世界", 6..8, None);
             inner
                 .state
+                .callbacks
                 .input_handler
-                .set(Some(PlatformInputHandler::new(cx.clone(), Box::new(field))));
+                .set(PlatformInputHandler::new(cx.clone(), Box::new(field)));
             // SAFETY: Size probe passes null lParam.
             let reconv_size = unsafe {
                 SendMessageW(
@@ -2272,11 +2283,9 @@ fn ime_request_document_feed_and_reconvert_string() -> anyhow::Result<()> {
             let empty_sel = DocumentInput::new("hello", 2..2, None);
             inner
                 .state
+                .callbacks
                 .input_handler
-                .set(Some(PlatformInputHandler::new(
-                    cx.clone(),
-                    Box::new(empty_sel),
-                )));
+                .set(PlatformInputHandler::new(cx.clone(), Box::new(empty_sel)));
             // SAFETY: Size probe passes null lParam.
             let empty_reconv = unsafe {
                 SendMessageW(
@@ -2297,8 +2306,9 @@ fn ime_request_document_feed_and_reconvert_string() -> anyhow::Result<()> {
             let field = DocumentInput::new(&long_text, target_start..target_start + 2, None);
             inner
                 .state
+                .callbacks
                 .input_handler
-                .set(Some(PlatformInputHandler::new(cx.clone(), Box::new(field))));
+                .set(PlatformInputHandler::new(cx.clone(), Box::new(field)));
             // SAFETY: Size probe passes null lParam.
             let long_size = unsafe {
                 SendMessageW(
@@ -2334,11 +2344,9 @@ fn ime_request_document_feed_and_reconvert_string() -> anyhow::Result<()> {
             let secure = DocumentInput::secure("secret123", 1..5);
             inner
                 .state
+                .callbacks
                 .input_handler
-                .set(Some(PlatformInputHandler::new(
-                    cx.clone(),
-                    Box::new(secure),
-                )));
+                .set(PlatformInputHandler::new(cx.clone(), Box::new(secure)));
             for request in [IMR_DOCUMENTFEED, IMR_RECONVERTSTRING] {
                 // SAFETY: Size probe passes null lParam.
                 let res = unsafe {
@@ -2403,8 +2411,9 @@ fn a_reconversion_replaces_the_range_that_the_input_method_chose() -> anyhow::Re
                 let field = DocumentInput::new(text, selected.clone(), None);
                 inner
                     .state
+                    .callbacks
                     .input_handler
-                    .set(Some(PlatformInputHandler::new(cx.clone(), Box::new(field))));
+                    .set(PlatformInputHandler::new(cx.clone(), Box::new(field)));
                 let size = request(IMR_RECONVERTSTRING, std::ptr::null_mut()) as usize;
                 let mut buffer = vec![0u32; size.div_ceil(4)];
                 buffer[0] = size as u32;
@@ -2487,8 +2496,9 @@ fn dpi_change_and_focus_lost_update_ime_state() -> anyhow::Result<()> {
             let field = DocumentInput::new("ab", 2..2, None);
             inner
                 .state
+                .callbacks
                 .input_handler
-                .set(Some(PlatformInputHandler::new(cx.clone(), Box::new(field))));
+                .set(PlatformInputHandler::new(cx.clone(), Box::new(field)));
 
             // Typing a composition sets `ime_composing`.
             inner.handle_ime_composition_inner(

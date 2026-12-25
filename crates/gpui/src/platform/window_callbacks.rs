@@ -1,6 +1,6 @@
 use crate::{
-    DispatchEventResult, KeyDownEvent, NativeViewId, Pixels, PlatformInput, Point,
-    RequestFrameOptions, Size, WindowControlArea, WindowInsets, WindowVisibility,
+    DispatchEventResult, KeyDownEvent, NativeViewId, Pixels, PlatformInput, PlatformInputHandler,
+    Point, RequestFrameOptions, Size, WindowControlArea, WindowInsets, WindowVisibility,
 };
 use std::cell::Cell;
 
@@ -55,6 +55,20 @@ impl<T> CallbackSlot<T> {
         is_some
     }
 
+    /// Like [`Self::with`], asking again if the callback was replaced while it ran. Returns `None`
+    /// if it was cleared, or replaced each time.
+    pub fn query<R>(&self, mut run: impl FnMut(&mut T) -> R) -> Option<R> {
+        const MAX_ATTEMPTS: usize = 4;
+        for _ in 0..MAX_ATTEMPTS {
+            let generation = self.generation.get();
+            let answer = self.with(&mut run)?;
+            if self.generation.get() == generation {
+                return Some(answer);
+            }
+        }
+        None
+    }
+
     /// Calls `run` with the callback, or returns `None` if the slot is empty.
     pub fn with<R>(&self, run: impl FnOnce(&mut T) -> R) -> Option<R> {
         let mut running = RunningCallback {
@@ -89,6 +103,8 @@ impl<T> Drop for RunningCallback<'_, T> {
 #[expect(missing_docs)]
 pub struct WindowCallbacks {
     pub request_frame: CallbackSlot<Box<dyn FnMut(RequestFrameOptions)>>,
+    /// The text input that has the focus. GPUI takes it back while it draws a frame.
+    pub input_handler: CallbackSlot<PlatformInputHandler>,
     pub input: CallbackSlot<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
     pub active_status_change: CallbackSlot<Box<dyn FnMut(bool)>>,
     pub visibility_change: CallbackSlot<Box<dyn FnMut(WindowVisibility)>>,
@@ -170,6 +186,35 @@ mod tests {
         slot.set("fourth");
         slot.with(|_| slot.clear());
         assert_eq!(slot.take(), None);
+    }
+
+    #[test]
+    fn a_query_asks_a_replacement_but_not_a_cleared_callback() {
+        let slot = CallbackSlot::default();
+        assert_eq!(slot.query(|value| *value), None);
+
+        let replaced_until = |last| {
+            slot.set(1);
+            slot.query(|value| {
+                if *value < last {
+                    slot.set(*value + 1);
+                }
+                *value
+            })
+        };
+        assert_eq!(replaced_until(1), Some(1));
+        assert_eq!(slot.take(), Some(1));
+        assert_eq!(replaced_until(4), Some(4));
+        assert_eq!(slot.take(), Some(4));
+        assert_eq!(replaced_until(5), None);
+        assert_eq!(slot.take(), Some(5));
+
+        slot.set(1);
+        let cleared = slot.query(|value| {
+            slot.clear();
+            *value
+        });
+        assert_eq!((cleared, slot.take()), (None, None));
     }
 
     #[test]

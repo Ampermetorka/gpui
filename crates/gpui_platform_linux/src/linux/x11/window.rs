@@ -6,8 +6,8 @@ use calloop::{
 use x11rb::connection::RequestConnection;
 
 use crate::linux::{
-    ComposeField, ImeInput, InputHandlerSlot, LinuxA11yAdapter, Renderer, RendererContext,
-    TitlebarDoubleClick, X11ClientStatePtr,
+    ComposeField, ImeInput, LinuxA11yAdapter, Renderer, RendererContext, TitlebarDoubleClick,
+    X11ClientStatePtr,
     platform::{PressedButtons, file_uri_list},
     reaches_blocked_window,
 };
@@ -611,7 +611,6 @@ enum NextFrame {
 pub(crate) struct X11WindowStatePtr {
     pub(super) state: Rc<RefCell<X11WindowState>>,
     pub(crate) callbacks: Rc<WindowCallbacks>,
-    input_handler: Rc<InputHandlerSlot>,
     next_frame: Rc<Cell<NextFrame>>,
     client: X11ClientStatePtr,
     loop_handle: LoopHandle<'static, ()>,
@@ -1455,7 +1454,6 @@ impl X11Window {
                 is_bgr,
             )?)),
             callbacks: Rc::default(),
-            input_handler: Rc::new(InputHandlerSlot::default()),
             next_frame: Rc::new(Cell::new(NextFrame::Unscheduled)),
             client,
             loop_handle,
@@ -2100,7 +2098,8 @@ impl X11WindowStatePtr {
             if event.keystroke.modifiers.is_subset_of(&Modifiers::shift())
                 && let Some(key_char) = &event.keystroke.key_char
             {
-                self.input_handler
+                self.callbacks
+                    .input_handler
                     .with(|input_handler| input_handler.replace_text_in_range(None, key_char));
             }
         }
@@ -2108,7 +2107,8 @@ impl X11WindowStatePtr {
 
     /// The focused element if it takes composed text. A list or a password field does not.
     pub(crate) fn ime_focus(&self) -> Option<gpui::FocusId> {
-        self.input_handler
+        self.callbacks
+            .input_handler
             .query(|input_handler| {
                 let accepts_text_input = input_handler.query_accepts_text_input();
                 input_handler.focus_id().filter(|_| accepts_text_input)
@@ -2118,13 +2118,15 @@ impl X11WindowStatePtr {
 
     /// Whether the focused element still shows a composition.
     pub(crate) fn is_marked(&self) -> bool {
-        self.input_handler
+        self.callbacks
+            .input_handler
             .query(|input_handler| input_handler.marked_text_range().is_some())
             .unwrap_or(false)
     }
 
     pub(crate) fn compose_field(&self) -> ComposeField {
-        self.input_handler
+        self.callbacks
+            .input_handler
             .query(ComposeField::new)
             .unwrap_or_default()
     }
@@ -2176,7 +2178,8 @@ impl X11WindowStatePtr {
             Some(text) if is_marked => ImeInput::InsertText(text),
             _ => ImeInput::UnmarkText,
         };
-        self.input_handler
+        self.callbacks
+            .input_handler
             .with(|input_handler| ime.dispatch(input_handler));
     }
 
@@ -2194,7 +2197,8 @@ impl X11WindowStatePtr {
         if self.is_blocked() && !ends_composition {
             return;
         }
-        self.input_handler
+        self.callbacks
+            .input_handler
             .with(|input_handler| ime.dispatch(input_handler));
     }
 
@@ -2228,7 +2232,8 @@ impl X11WindowStatePtr {
 
     pub(crate) fn get_ime_area(&self) -> Option<Bounds<ScaledPixels>> {
         let scale_factor = self.state.borrow().scale_factor;
-        self.input_handler
+        self.callbacks
+            .input_handler
             .query(PlatformInputHandler::ime_candidate_bounds)
             .flatten()
             .map(|bounds| bounds.scale(scale_factor))
@@ -2746,14 +2751,9 @@ impl PlatformWindow for X11Window {
             .unwrap_or_default()
     }
 
-    fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
-        self.0.input_handler.set(input_handler);
-    }
-
     fn text_input_state_changed(&self, change: gpui::TextInputStateChange) {
         match change {
             gpui::TextInputStateChange::FocusLost => {
-                self.0.input_handler.invalidate();
                 self.0.client.end_ime_on_focus_lost(&self.0);
             }
             gpui::TextInputStateChange::ContentChanged => {
@@ -2762,10 +2762,6 @@ impl PlatformWindow for X11Window {
             gpui::TextInputStateChange::FocusGained
             | gpui::TextInputStateChange::SelectionChanged => {}
         }
-    }
-
-    fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
-        self.0.input_handler.take()
     }
 
     fn prompt(
@@ -4178,7 +4174,7 @@ mod tests {
         for call in [Call::Key, Call::Ime, Call::ImeFocus, Call::ImeArea] {
             for focus in [Focus::Stays, Focus::Moves, Focus::Leaves] {
                 let events = Rc::new(RefCell::new(Vec::new()));
-                let slot = Rc::new(InputHandlerSlot::default());
+                let slot = Rc::new(gpui::CallbackSlot::default());
                 let mut second_handler =
                     RecordingInputHandler::new("second", events.clone(), second_bounds);
                 if matches!(call, Call::ImeFocus) {
@@ -4194,10 +4190,7 @@ mod tests {
                             slot.take();
                             slot.set(second);
                         }
-                        Focus::Leaves => {
-                            slot.take();
-                            slot.invalidate();
-                        }
+                        Focus::Leaves => slot.clear(),
                     }
                 });
                 let mut first = RecordingInputHandler::new("first", events.clone(), first_bounds);

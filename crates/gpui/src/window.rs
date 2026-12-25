@@ -5526,6 +5526,8 @@ impl Window {
                 self.platform_window.set_input_handler(input_handler);
                 self.focus.filter(|_| accepts_text_input)
             } else {
+                // The previous one may be in use, and must not return to the window after that.
+                self.platform_window.callbacks().input_handler.clear();
                 None
             };
         self.apply_text_input_configuration(cx);

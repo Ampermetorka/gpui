@@ -101,7 +101,6 @@ impl WaylandWindow {
         Self(WaylandWindowStatePtr {
             state: Rc::new(RefCell::new(state)),
             callbacks: Rc::default(),
-            input_handler: Rc::new(InputHandlerSlot::default()),
             frame_loop: Rc::new(Cell::new(FrameLoop::Unconfigured)),
             frame_ping,
             accepted_content: Rc::default(),
@@ -1103,7 +1102,7 @@ fn text_goes_to_the_field_that_an_edit_focused(cx: &mut gpui::TestAppContext) {
                             window.set_input_handler(message);
                         }
                         Focus::Leaves => {
-                            window.take_input_handler();
+                            window.callbacks().input_handler.clear();
                             window.text_input_state_changed(TextInputStateChange::FocusLost);
                         }
                     }
@@ -1189,10 +1188,10 @@ fn ime_queries_respect_reentrant_focus_changes(cx: &mut gpui::TestAppContext) {
                 let window = window.clone();
                 move || {
                     let mut window = window.borrow_mut();
-                    window.take_input_handler();
                     match focus {
                         Focus::Moves => window.set_input_handler(message),
                         Focus::Leaves => {
+                            window.callbacks().input_handler.clear();
                             window.text_input_state_changed(TextInputStateChange::FocusLost)
                         }
                     }
