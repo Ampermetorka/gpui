@@ -34,7 +34,7 @@ pub(crate) type LazyRamp = OnceCell<Ramp>;
 
 /// The ramps of the latest diagonal gradients. A box with round corners is drawn in several
 /// parts and a large frame in bands, and each of them needs the same ramp again.
-pub(crate) type Ramps = Cache<LazyRamp, 9, 16>;
+pub(crate) type Ramps = Cache<LazyRamp, 9, 64>;
 
 pub(crate) struct Gradient<'a> {
     /// The colors at the stops, in the color space they are mixed in.
@@ -480,6 +480,35 @@ mod tests {
                 row == expected,
                 "{length} pixels from ({x}, {y}), {angle} degrees, stops {stops:?}"
             );
+        }
+    }
+
+    #[test]
+    fn twenty_distinct_diagonal_gradients_stay_cached() {
+        let bounds = Bounds {
+            origin: point(0.0.into(), 0.0.into()),
+            size: size(64.0.into(), 64.0.into()),
+        };
+        let mut ramps = Ramps::default();
+        let mut row = [0u32; 16];
+        COMPUTED_RAMPS.set(0);
+        for pass in 0..2 {
+            for i in 0..20u32 {
+                let c0 = blend::color(gpui::rgb(0x203040 + i * 0x050703).into());
+                let c1 = blend::color(gpui::rgb(0x80a0c0 - i * 0x030502).into());
+                let gradient = Gradient::new(
+                    135.0,
+                    [(c0, 0.0), (c1, 1.0)],
+                    ColorSpace::Oklab,
+                    &bounds,
+                    &mut ramps,
+                );
+                let Direction::Diagonal(ramp) = gradient.direction else {
+                    panic!("expected diagonal gradient");
+                };
+                gradient.fill_diagonal(ramp, &mut row, 0, 0);
+            }
+            assert_eq!(COMPUTED_RAMPS.get(), 20, "recomputed on pass {pass}");
         }
     }
 }
