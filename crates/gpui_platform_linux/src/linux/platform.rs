@@ -1820,13 +1820,13 @@ pub(super) fn clipboard_files(item: &ClipboardItem) -> Option<[(&'static str, St
 #[cfg(feature = "wayland")]
 pub(super) const PIPE_READ_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// How long a whole transfer through a pipe can take, however steadily the data arrives.
-#[cfg(feature = "wayland")]
-pub(super) const PIPE_TRANSFER_TIME: Duration = Duration::from_secs(30);
+/// How long a whole transfer from another application can take, however steadily the data arrives.
+#[cfg(any(feature = "x11", feature = "wayland"))]
+pub(super) const TRANSFER_TIME: Duration = Duration::from_secs(30);
 
 /// The most bytes that a pasted item can have. Pictures can be far larger than lists of paths.
-#[cfg(feature = "wayland")]
-const CLIPBOARD_MAX_BYTES: usize = 256 * 1024 * 1024;
+#[cfg(any(feature = "x11", feature = "wayland"))]
+pub(super) const CLIPBOARD_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 /// Reads a pasted item. See [`read_fd_with_limit`] for what ends it.
 #[cfg(feature = "wayland")]
@@ -1834,7 +1834,7 @@ pub(super) fn read_fd_with_timeout(
     fd: filedescriptor::FileDescriptor,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
-    let deadline = std::time::Instant::now() + PIPE_TRANSFER_TIME;
+    let deadline = std::time::Instant::now() + TRANSFER_TIME;
     read_fd_with_limit(fd, timeout, CLIPBOARD_MAX_BYTES, deadline)
 }
 

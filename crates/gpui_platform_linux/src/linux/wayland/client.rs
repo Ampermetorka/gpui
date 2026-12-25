@@ -96,7 +96,7 @@ use crate::linux::dropped_content::{ContentFormat, choose_content, content_kinds
 use crate::linux::finger_scroll::{FingerScroll, PIXELS_PER_UNIT};
 use crate::linux::{
     ClickState, ComposeField, ComposeLoader, ImeInput, LinuxCommon, LinuxKeyboardLayout,
-    PIPE_READ_TIMEOUT, PIPE_TRANSFER_TIME, SCROLL_LINES, TitlebarDoubleClick, apply_composed_text,
+    PIPE_READ_TIMEOUT, SCROLL_LINES, TRANSFER_TIME, TitlebarDoubleClick, apply_composed_text,
     capslock_from_xkb, cursor_style_to_icon_names, file_uri_list, keystroke_from_xkb,
     keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context, open_uri_internal,
     paths_from_uri_list, pinch_delta, read_fd_with_limit, reveal_path_internal, take_compose_state,
@@ -4495,7 +4495,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                             fd,
                             PIPE_READ_TIMEOUT,
                             ExternalContent::MAX_BYTES,
-                            Instant::now() + PIPE_TRANSFER_TIME,
+                            Instant::now() + TRANSFER_TIME,
                         )?;
                         let text = String::from_utf8(buffer)?;
                         anyhow::Ok(text)
