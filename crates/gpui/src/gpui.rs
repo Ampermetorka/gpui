@@ -283,8 +283,8 @@ pub use platform::layer_shell;
 #[doc(hidden)]
 pub use platform::{
     A11yActionHandler, A11yActivationHandler, A11yDeactivationHandler, AtlasBackend,
-    AtlasInvalidationFlag, AtlasState, AtlasTextureList, AtlasTextureStorage, CallbackSlot,
-    HeadlessAtlasBackend, PlatformDispatcher, SystemNotificationResponses, TasksIncluded,
+    AtlasInvalidationFlag, AtlasState, AtlasTextureList, AtlasTextureStorage, HeadlessAtlasBackend,
+    PlatformDispatcher, SystemNotificationResponses, TasksIncluded,
 };
 pub use platform::{
     A11yCallbacks, ActivityGuard, AppLifecyclePhase, AsKeystroke, AtlasEntry, AtlasKey,
@@ -305,6 +305,7 @@ pub use platform::{
     WindowVisibility, WindowingRequest, get_gamma_correction_ratios, popup,
     refresh_interval_from_hz, validate_url_scheme,
 };
+pub use platform::{CallbackSlot, WindowCallbacks};
 #[cfg(feature = "bench-support")]
 pub use platform::{GpuStats, GpuStatsUnsupported};
 #[expect(deprecated)]

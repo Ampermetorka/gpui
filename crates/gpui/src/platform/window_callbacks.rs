@@ -1,0 +1,225 @@
+use crate::{
+    DispatchEventResult, KeyDownEvent, NativeViewId, Pixels, PlatformInput, Point,
+    RequestFrameOptions, Size, WindowControlArea, WindowInsets, WindowVisibility,
+};
+use std::cell::Cell;
+
+/// Keeps a callback that can call back into its owner.
+///
+/// The slot is empty while the callback runs, so a nested call finds nothing to run and the
+/// callback can register another one. It goes back into the slot afterwards, unless it was
+/// replaced or cleared meanwhile.
+pub struct CallbackSlot<T> {
+    value: Cell<Option<T>>,
+    generation: Cell<u64>,
+}
+
+impl<T> Default for CallbackSlot<T> {
+    fn default() -> Self {
+        Self {
+            value: Cell::new(None),
+            generation: Cell::new(0),
+        }
+    }
+}
+
+impl<T> CallbackSlot<T> {
+    /// Registers a callback. A running callback that it replaces is dropped once it returns.
+    pub fn set(&self, value: T) {
+        self.replace(Some(value));
+    }
+
+    /// Empties the slot. A running callback is dropped once it returns.
+    pub fn clear(&self) {
+        self.replace(None);
+    }
+
+    /// Changes what the slot holds, like [`Self::set`] and [`Self::clear`], and returns what it
+    /// held.
+    pub fn replace(&self, value: Option<T>) -> Option<T> {
+        self.generation.set(self.generation.get().wrapping_add(1));
+        self.value.replace(value)
+    }
+
+    /// Takes the callback out of the slot. A running callback isn't in the slot, so it still goes
+    /// back into it.
+    pub fn take(&self) -> Option<T> {
+        self.value.take()
+    }
+
+    /// Whether the slot holds a callback, which it doesn't while the callback runs.
+    pub fn is_some(&self) -> bool {
+        let value = self.value.take();
+        let is_some = value.is_some();
+        self.value.set(value);
+        is_some
+    }
+
+    /// Calls `run` with the callback, or returns `None` if the slot is empty.
+    pub fn with<R>(&self, run: impl FnOnce(&mut T) -> R) -> Option<R> {
+        let mut running = RunningCallback {
+            value: Some(self.value.take()?),
+            generation: self.generation.get(),
+            slot: self,
+        };
+        running.value.as_mut().map(run)
+    }
+}
+
+/// Puts a callback back into its slot, also when it panics.
+struct RunningCallback<'a, T> {
+    slot: &'a CallbackSlot<T>,
+    value: Option<T>,
+    generation: u64,
+}
+
+impl<T> Drop for RunningCallback<'_, T> {
+    fn drop(&mut self) {
+        if self.slot.generation.get() == self.generation {
+            self.slot.value.set(self.value.take());
+        }
+    }
+}
+
+/// The callbacks through which a [`PlatformWindow`](crate::PlatformWindow) reports to GPUI.
+///
+/// GPUI registers all of them when it opens the window, and a platform calls the ones it has a
+/// source for. Call them outside of any window update.
+#[derive(Default)]
+#[expect(missing_docs)]
+pub struct WindowCallbacks {
+    pub request_frame: CallbackSlot<Box<dyn FnMut(RequestFrameOptions)>>,
+    pub input: CallbackSlot<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
+    pub active_status_change: CallbackSlot<Box<dyn FnMut(bool)>>,
+    pub visibility_change: CallbackSlot<Box<dyn FnMut(WindowVisibility)>>,
+    pub hover_status_change: CallbackSlot<Box<dyn FnMut(bool)>>,
+    pub resize: CallbackSlot<Box<dyn FnMut(Size<Pixels>, f32)>>,
+    pub moved: CallbackSlot<Box<dyn FnMut()>>,
+    pub display_changed: CallbackSlot<Box<dyn FnMut()>>,
+    pub should_close: CallbackSlot<Box<dyn FnMut() -> bool>>,
+    pub close: CallbackSlot<Box<dyn FnOnce()>>,
+    pub appearance_changed: CallbackSlot<Box<dyn FnMut()>>,
+    pub button_layout_changed: CallbackSlot<Box<dyn FnMut()>>,
+    pub insets_changed: CallbackSlot<Box<dyn FnMut(WindowInsets)>>,
+    pub visual_viewport_changed: CallbackSlot<Box<dyn FnMut()>>,
+    pub hit_test_window_control: CallbackSlot<Box<dyn FnMut() -> Option<WindowControlArea>>>,
+    pub hit_test_native_view: CallbackSlot<Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>>,
+    pub native_view_focused: CallbackSlot<Box<dyn FnMut(NativeViewId)>>,
+    pub key_down_before_native_view: CallbackSlot<Box<dyn FnMut(KeyDownEvent) -> bool>>,
+    #[cfg(target_os = "macos")]
+    pub move_tab_to_new_window: CallbackSlot<Box<dyn FnMut()>>,
+    #[cfg(target_os = "macos")]
+    pub merge_all_windows: CallbackSlot<Box<dyn FnMut()>>,
+    #[cfg(target_os = "macos")]
+    pub select_previous_tab: CallbackSlot<Box<dyn FnMut()>>,
+    #[cfg(target_os = "macos")]
+    pub select_next_tab: CallbackSlot<Box<dyn FnMut()>>,
+    #[cfg(target_os = "macos")]
+    pub toggle_tab_bar: CallbackSlot<Box<dyn FnMut()>>,
+}
+
+impl WindowCallbacks {
+    /// Passes input to GPUI and returns whether GPUI handled it. Input that arrives while GPUI
+    /// handles other input is dropped.
+    pub fn dispatch_input(&self, input: PlatformInput) -> bool {
+        let result = self.input.with(|callback| callback(input));
+        result.is_some_and(|result| !result.propagate)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FileDropEvent;
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
+        rc::Rc,
+    };
+
+    fn slot() -> CallbackSlot<&'static str> {
+        let slot = CallbackSlot::default();
+        slot.set("first");
+        slot
+    }
+
+    #[test]
+    fn a_callback_is_out_of_its_slot_only_while_it_runs() {
+        let slot = slot();
+        let nested = slot.with(|_| (slot.is_some(), slot.with(|_| ()), slot.take()));
+        assert_eq!(nested, Some((false, None, None)));
+        assert!(slot.is_some());
+        assert_eq!(slot.with(|callback| *callback), Some("first"));
+        assert_eq!(slot.take(), Some("first"));
+        assert!(!slot.is_some());
+        assert_eq!(slot.with(|callback| *callback), None);
+    }
+
+    #[test]
+    fn a_running_callback_does_not_return_over_a_later_change() {
+        let slot = slot();
+        slot.with(|_| slot.set("second"));
+        assert_eq!(slot.with(|callback| *callback), Some("second"));
+
+        slot.with(|_| {
+            slot.set("third");
+            assert_eq!(slot.take(), Some("third"));
+        });
+        assert_eq!(slot.take(), None);
+
+        slot.set("fourth");
+        slot.with(|_| slot.clear());
+        assert_eq!(slot.take(), None);
+    }
+
+    #[test]
+    fn a_callback_that_panics_returns_to_its_slot() {
+        let slot = slot();
+        let panics = |change: fn(&CallbackSlot<&'static str>)| {
+            catch_unwind(AssertUnwindSafe(|| {
+                slot.with(|_| {
+                    change(&slot);
+                    panic!("in a callback");
+                })
+            }))
+            .is_err()
+        };
+        assert!(panics(|_| {}));
+        assert_eq!(slot.with(|callback| *callback), Some("first"));
+        assert!(panics(|slot| slot.set("second")));
+        assert_eq!(slot.with(|callback| *callback), Some("second"));
+    }
+
+    #[test]
+    fn a_dropped_callback_can_use_the_slot() {
+        struct Registers(Rc<CallbackSlot<Option<Self>>>);
+
+        impl Drop for Registers {
+            fn drop(&mut self) {
+                self.0.set(None);
+            }
+        }
+
+        let slot = Rc::new(CallbackSlot::default());
+        slot.set(Some(Registers(slot.clone())));
+        slot.clear();
+        assert!(slot.take().is_some());
+
+        slot.set(Some(Registers(slot.clone())));
+        slot.with(|_| slot.clear());
+        assert!(slot.take().is_some());
+    }
+
+    #[test]
+    fn input_is_handled_unless_it_propagates() {
+        let callbacks = WindowCallbacks::default();
+        let input = || PlatformInput::FileDrop(FileDropEvent::Exited);
+        assert!(!callbacks.dispatch_input(input()));
+        for propagate in [true, false] {
+            callbacks.input.set(Box::new(move |_| DispatchEventResult {
+                propagate,
+                default_prevented: false,
+            }));
+            assert_eq!(callbacks.dispatch_input(input()), !propagate);
+        }
+    }
+}

@@ -100,7 +100,7 @@ impl WaylandWindow {
         };
         Self(WaylandWindowStatePtr {
             state: Rc::new(RefCell::new(state)),
-            callbacks: Rc::new(Callbacks::default()),
+            callbacks: Rc::default(),
             input_handler: Rc::new(InputHandlerSlot::default()),
             frame_loop: Rc::new(Cell::new(FrameLoop::Unconfigured)),
             frame_ping,

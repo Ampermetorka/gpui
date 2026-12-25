@@ -16,8 +16,8 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
     RequestFrameOptions, SharedString, Size, SystemWindowTab, Task, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowParams, WindowVisibility, point,
-    px, size,
+    WindowBackgroundAppearance, WindowBounds, WindowCallbacks, WindowKind, WindowParams,
+    WindowVisibility, point, px, size,
 };
 
 use core_foundation::base::{CFRelease, CFTypeRef};
@@ -714,21 +714,11 @@ struct MacWindowState {
     drawable: DrawableRequest,
     /// Set while the window is hidden. Gives back its buffers some time after its last frame.
     buffer_release: Option<Task<()>>,
-    request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
-    event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
-    activate_callback: Option<Box<dyn FnMut(bool)>>,
+    callbacks: Rc<WindowCallbacks>,
     hovered: bool,
-    hover_callback: Option<Box<dyn FnMut(bool)>>,
-    visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
     // `None` until a callback is registered, so notifications during
     // construction are not queued for delivery to a callback registered later.
     last_visibility: Option<WindowVisibility>,
-    resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
-    moved_callback: Option<Box<dyn FnMut()>>,
-    display_changed_callback: Option<Box<dyn FnMut()>>,
-    should_close_callback: Option<Box<dyn FnMut() -> bool>>,
-    close_callback: Option<Box<dyn FnOnce()>>,
-    appearance_changed_callback: Option<Box<dyn FnMut()>>,
     input_handler: Option<PlatformInputHandler>,
     input_handler_generation: u64,
     last_key_equivalent: Option<KeyDownEvent>,
@@ -759,11 +749,6 @@ struct MacWindowState {
     fullscreen_restore_bounds: Bounds<Pixels>,
     is_exiting_fullscreen: bool,
     simple_fullscreen_state: Option<SimpleFullscreenState>,
-    move_tab_to_new_window_callback: Option<Box<dyn FnMut()>>,
-    merge_all_windows_callback: Option<Box<dyn FnMut()>>,
-    select_next_tab_callback: Option<Box<dyn FnMut()>>,
-    select_previous_tab_callback: Option<Box<dyn FnMut()>>,
-    toggle_tab_bar_callback: Option<Box<dyn FnMut()>>,
     activated_least_once: bool,
     closed: Arc<AtomicBool>,
     accesskit_adapter: Option<accesskit_macos::SubclassingAdapter>,
@@ -1280,19 +1265,9 @@ impl MacWindow {
                     renderer,
                     drawable: DrawableRequest::default(),
                     buffer_release: None,
-                    request_frame_callback: None,
-                    event_callback: None,
-                    activate_callback: None,
+                    callbacks: Rc::default(),
                     hovered: false,
-                    hover_callback: None,
-                    visibility_callback: None,
                     last_visibility: None,
-                    resize_callback: None,
-                    moved_callback: None,
-                    display_changed_callback: None,
-                    should_close_callback: None,
-                    close_callback: None,
-                    appearance_changed_callback: None,
                     input_handler: None,
                     input_handler_generation: 0,
                     last_key_equivalent: None,
@@ -1320,11 +1295,6 @@ impl MacWindow {
                     fullscreen_restore_bounds: Bounds::default(),
                     is_exiting_fullscreen: false,
                     simple_fullscreen_state: None,
-                    move_tab_to_new_window_callback: None,
-                    merge_all_windows_callback: None,
-                    select_next_tab_callback: None,
-                    select_previous_tab_callback: None,
-                    toggle_tab_bar_callback: None,
                     activated_least_once: false,
                     closed: Arc::new(AtomicBool::new(false)),
                     accesskit_adapter: None,
@@ -1630,8 +1600,8 @@ impl Drop for MacWindow {
         this.input_handler.take();
         // A delivery task queued by `report_visibility` may still run after the
         // GPUI window is gone; without a callback it has nothing to notify.
-        this.visibility_callback.take();
-        this.hover_callback.take();
+        this.callbacks.visibility_change.take();
+        this.callbacks.hover_status_change.take();
         this.foreground_executor
             .spawn(async move {
                 unsafe {
@@ -2396,50 +2366,14 @@ impl PlatformWindow for MacWindow {
         }
     }
 
-    fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
-        self.0.as_ref().lock().request_frame_callback = Some(callback);
-    }
-
-    fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>) {
-        self.0.as_ref().lock().event_callback = Some(callback);
-    }
-
-    fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.0.as_ref().lock().activate_callback = Some(callback);
+    fn callbacks(&self) -> Rc<WindowCallbacks> {
+        self.0.lock().callbacks.clone()
     }
 
     fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>) {
         let mut state = self.0.lock();
         state.last_visibility = Some(visibility(&state));
-        state.visibility_callback = Some(callback);
-    }
-
-    fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.0.lock().hover_callback = Some(callback);
-    }
-
-    fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
-        self.0.as_ref().lock().resize_callback = Some(callback);
-    }
-
-    fn on_display_changed(&self, callback: Box<dyn FnMut()>) {
-        self.0.as_ref().lock().display_changed_callback = Some(callback);
-    }
-
-    fn on_moved(&self, callback: Box<dyn FnMut()>) {
-        self.0.as_ref().lock().moved_callback = Some(callback);
-    }
-
-    fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
-        self.0.as_ref().lock().should_close_callback = Some(callback);
-    }
-
-    fn on_close(&self, callback: Box<dyn FnOnce()>) {
-        self.0.as_ref().lock().close_callback = Some(callback);
-    }
-
-    fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
-        self.0.lock().appearance_changed_callback = Some(callback);
+        state.callbacks.visibility_change.set(callback);
     }
 
     fn tabbed_windows(&self) -> Option<Vec<SystemWindowTab>> {
@@ -2473,26 +2407,6 @@ impl PlatformWindow for MacWindow {
         let tabbed_windows: *mut AnyObject =
             unsafe { msg_send![self.0.lock().native_window, tabbedWindows] };
         !tabbed_windows.is_null()
-    }
-
-    fn on_move_tab_to_new_window(&self, callback: Box<dyn FnMut()>) {
-        self.0.as_ref().lock().move_tab_to_new_window_callback = Some(callback);
-    }
-
-    fn on_merge_all_windows(&self, callback: Box<dyn FnMut()>) {
-        self.0.as_ref().lock().merge_all_windows_callback = Some(callback);
-    }
-
-    fn on_select_next_tab(&self, callback: Box<dyn FnMut()>) {
-        self.0.as_ref().lock().select_next_tab_callback = Some(callback);
-    }
-
-    fn on_select_previous_tab(&self, callback: Box<dyn FnMut()>) {
-        self.0.as_ref().lock().select_previous_tab_callback = Some(callback);
-    }
-
-    fn on_toggle_tab_bar(&self, callback: Box<dyn FnMut()>) {
-        self.0.as_ref().lock().toggle_tab_bar_callback = Some(callback);
     }
 
     fn draw(&self, scene: &gpui::Scene) -> gpui::DrawOutcome {
@@ -2543,21 +2457,6 @@ impl PlatformWindow for MacWindow {
 
     fn set_focused_native_view(&self, id: Option<gpui::NativeViewId>) {
         native_views::set_focused(&self.0, id);
-    }
-
-    fn on_hit_test_native_view(
-        &self,
-        callback: Box<dyn FnMut(Point<Pixels>) -> Option<gpui::NativeViewId>>,
-    ) {
-        self.0.lock().native_views.hit_test_callback = Some(callback);
-    }
-
-    fn on_native_view_focused(&self, callback: Box<dyn FnMut(gpui::NativeViewId)>) {
-        self.0.lock().native_views.focused_callback = Some(callback);
-    }
-
-    fn on_key_down_before_native_view(&self, callback: Box<dyn FnMut(KeyDownEvent) -> bool>) {
-        self.0.lock().native_views.key_down_before_callback = Some(callback);
     }
 
     // GPUI calls this without waking the frame waker when a window only needs
@@ -2635,7 +2534,7 @@ impl PlatformWindow for MacWindow {
                 "presents_with_transaction": state.renderer.presents_with_transaction(),
                 "layer": layer,
             },
-            "request_frame_callback_installed": state.request_frame_callback.is_some(),
+            "request_frame_callback_installed": state.callbacks.request_frame.is_some(),
             "last_reported_visibility": state
                 .last_visibility
                 .map(|visibility| format!("{visibility:?}")),
@@ -3381,14 +3280,8 @@ extern "C" fn handle_key_event(
     name_release_like_press(key_code, &mut event);
 
     let run_callback = |event: PlatformInput| -> Bool {
-        let mut callback = window_state.as_ref().lock().event_callback.take();
-        let handled: Bool = if let Some(callback) = callback.as_mut() {
-            (!callback(event).propagate).to_objc()
-        } else {
-            Bool::NO
-        };
-        window_state.as_ref().lock().event_callback = callback;
-        handled
+        let callbacks = window_state.lock().callbacks.clone();
+        callbacks.dispatch_input(event).to_objc()
     };
 
     match event {
@@ -3569,11 +3462,10 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
                     let Some(state) = state.upgrade() else {
                         return;
                     };
-                    let callback = state.lock().hover_callback.take();
-                    if let Some(mut callback) = callback {
-                        callback(hovered);
-                        state.lock().hover_callback.get_or_insert(callback);
-                    }
+                    let callbacks = state.lock().callbacks.clone();
+                    callbacks
+                        .hover_status_change
+                        .with(|callback| callback(hovered));
                 })
                 .detach();
         }
@@ -3701,15 +3593,15 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
             _ => {}
         }
 
-        if let Some(mut callback) = lock.event_callback.take() {
-            drop(lock);
+        let callbacks = lock.callbacks.clone();
+        drop(lock);
+        callbacks.input.with(|callback| {
             let release = swipe_release(native_event_type, &event);
             callback(event);
             if let Some(release) = release {
                 callback(release);
             }
-            window_state.lock().event_callback = Some(callback);
-        }
+        });
     }
 }
 
@@ -3747,11 +3639,11 @@ fn report_visibility(window_state: &Rc<Mutex<MacWindowState>>) {
                     return;
                 }
                 state.last_visibility = Some(visibility);
-                if let Some(mut callback) = state.visibility_callback.take() {
-                    drop(state);
-                    callback(visibility);
-                    window_state.lock().visibility_callback = Some(callback);
-                }
+                let callbacks = state.callbacks.clone();
+                drop(state);
+                callbacks
+                    .visibility_change
+                    .with(|callback| callback(visibility));
             }
         })
         .detach();
@@ -3892,12 +3784,8 @@ fn ns_error_description(error: *mut AnyObject) -> String {
 
 extern "C" fn window_did_move(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
-    let mut lock = window_state.as_ref().lock();
-    if let Some(mut callback) = lock.moved_callback.take() {
-        drop(lock);
-        callback();
-        window_state.lock().moved_callback = Some(callback);
-    }
+    let callbacks = window_state.lock().callbacks.clone();
+    callbacks.moved.with(|callback| callback());
 }
 
 // Update the window scale factor and drawable size, and call the resize callback if any.
@@ -3918,13 +3806,13 @@ fn update_window_scale_factor(window_state: &Rc<Mutex<MacWindowState>>) {
 
     lock.renderer.update_drawable_size(drawable_size);
 
-    if let Some(mut callback) = lock.resize_callback.take() {
-        let content_size = lock.content_size();
-        let scale_factor = lock.scale_factor();
-        drop(lock);
-        callback(content_size, scale_factor);
-        window_state.as_ref().lock().resize_callback = Some(callback);
-    };
+    let content_size = lock.content_size();
+    let scale_factor = lock.scale_factor();
+    let callbacks = lock.callbacks.clone();
+    drop(lock);
+    callbacks
+        .resize
+        .with(|callback| callback(content_size, scale_factor));
 }
 
 extern "C" fn window_did_change_screen(this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -3946,11 +3834,8 @@ fn report_display_change(window_state: &Rc<Mutex<MacWindowState>>) {
         .spawn({
             let window_state = window_state.clone();
             async move {
-                let callback = window_state.lock().display_changed_callback.take();
-                if let Some(mut callback) = callback {
-                    callback();
-                    window_state.lock().display_changed_callback = Some(callback);
-                }
+                let callbacks = window_state.lock().callbacks.clone();
+                callbacks.display_changed.with(|callback| callback());
             }
         })
         .detach();
@@ -3973,14 +3858,13 @@ fn report_modifiers(window_state: &Rc<Mutex<MacWindowState>>) {
     if unchanged {
         return;
     }
-    let Some(mut callback) = lock.event_callback.take() else {
-        return;
-    };
-    let event = PlatformInput::ModifiersChanged(current);
-    lock.previous_modifiers_changed_event = Some(event.clone());
-    drop(lock);
-    callback(event);
-    window_state.lock().event_callback = Some(callback);
+    let callbacks = lock.callbacks.clone();
+    callbacks.input.with(|callback| {
+        let event = PlatformInput::ModifiersChanged(current);
+        lock.previous_modifiers_changed_event = Some(event.clone());
+        drop(lock);
+        callback(event);
+    });
 }
 
 extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *mut AnyObject) {
@@ -4035,7 +3919,8 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
         let mut lock = window_state.lock();
 
         if lock.activated_least_once {
-            if let Some(mut callback) = lock.request_frame_callback.take() {
+            let callbacks = lock.callbacks.clone();
+            callbacks.request_frame.with(|callback| {
                 lock.renderer.set_presents_with_transaction(true);
                 lock.stop_display_link();
                 drop(lock);
@@ -4046,10 +3931,9 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
                 });
 
                 let mut lock = window_state.lock();
-                lock.request_frame_callback = Some(callback);
                 lock.renderer.set_presents_with_transaction(false);
                 lock.start_display_link();
-            }
+            });
         } else {
             lock.activated_least_once = true;
         }
@@ -4062,13 +3946,11 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
                 lock.move_traffic_light();
             }
 
-            if let Some(mut callback) = lock.activate_callback.take() {
-                drop(lock);
-                callback(is_active);
-                window_state.lock().activate_callback = Some(callback);
-            } else {
-                drop(lock);
-            }
+            let callbacks = lock.callbacks.clone();
+            drop(lock);
+            callbacks
+                .active_status_change
+                .with(|callback| callback(is_active));
             report_modifiers(&window_state);
         })
         .detach();
@@ -4076,19 +3958,9 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
 
 extern "C" fn window_should_close(this: &AnyObject, _: Sel, _: *mut AnyObject) -> Bool {
     let window_state = unsafe { get_window_state(this) };
-    let mut lock = window_state.as_ref().lock();
-    if let Some(mut callback) = lock.should_close_callback.take() {
-        drop(lock);
-        let should_close = callback();
-        // The callback may have registered its replacement.
-        window_state
-            .lock()
-            .should_close_callback
-            .get_or_insert(callback);
-        should_close.to_objc()
-    } else {
-        Bool::YES
-    }
+    let callbacks = window_state.lock().callbacks.clone();
+    let should_close = callbacks.should_close.with(|callback| callback());
+    should_close.unwrap_or(true).to_objc()
 }
 
 extern "C" fn close_window(this: &AnyObject, _: Sel) {
@@ -4099,7 +3971,7 @@ extern "C" fn close_window(this: &AnyObject, _: Sel) {
             let was_closed = lock.closed.swap(true, Ordering::AcqRel);
             (
                 (!was_closed).then_some(lock.native_view),
-                lock.close_callback.take(),
+                lock.callbacks.close.take(),
                 lock.simple_fullscreen_state.take(),
             )
         };
@@ -4171,20 +4043,21 @@ extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
     let drawable_size = new_size.to_device_pixels(scale_factor);
     lock.renderer.update_drawable_size(drawable_size);
 
-    if let Some(mut callback) = lock.resize_callback.take() {
-        let content_size = lock.content_size();
-        let scale_factor = lock.scale_factor();
-        drop(lock);
-        callback(content_size, scale_factor);
-        window_state.lock().resize_callback = Some(callback);
-    };
+    let content_size = lock.content_size();
+    let scale_factor = lock.scale_factor();
+    let callbacks = lock.callbacks.clone();
+    drop(lock);
+    callbacks
+        .resize
+        .with(|callback| callback(content_size, scale_factor));
 }
 
 extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
-    if let Some(mut callback) = lock.request_frame_callback.take() {
+    let callbacks = lock.callbacks.clone();
+    let drawn = callbacks.request_frame.with(|callback| {
         lock.renderer.set_presents_with_transaction(true);
         lock.stop_display_link();
         drop(lock);
@@ -4195,10 +4068,10 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
         });
 
         let mut lock = window_state.lock();
-        lock.request_frame_callback = Some(callback);
         lock.renderer.set_presents_with_transaction(false);
         lock.start_display_link();
-        drop(lock);
+    });
+    if drawn.is_some() {
         native_views::check_pointer_after_frame(&window_state);
     }
 }
@@ -4206,9 +4079,10 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
 extern "C" fn step(view: *mut c_void) {
     let view = view as *mut AnyObject;
     let window_state = unsafe { get_window_state(&*view) };
-    let mut lock = window_state.lock();
+    let lock = window_state.lock();
 
-    if let Some(mut callback) = lock.request_frame_callback.take() {
+    let callbacks = lock.callbacks.clone();
+    let drawn = callbacks.request_frame.with(|callback| {
         let signal = match &lock.frame_source {
             FrameSource::DisplayLink(Some(frame_source)) => frame_source.take_signal(),
             _ => None,
@@ -4223,30 +4097,33 @@ extern "C" fn step(view: *mut c_void) {
             signal_source,
             ..Default::default()
         });
-        window_state.lock().request_frame_callback = Some(callback);
+    });
+    if drawn.is_some() {
         native_views::check_pointer_after_frame(&window_state);
     }
 }
 
 fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
     let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
-    let mut lock = window_state.lock();
+    let lock = window_state.lock();
     let FrameSource::View(frames) = &lock.frame_source else {
         return;
     };
     let frames = frames.clone();
-    let Some(mut callback) = lock.request_frame_callback.take() else {
-        return;
-    };
+    let callbacks = lock.callbacks.clone();
     drop(lock);
-    frames.begin_frame();
-    callback(RequestFrameOptions {
-        signal_at,
-        signal_source: FrameRequestSource::NativeCallback,
-        ..Default::default()
+    let drawn = callbacks.request_frame.with(|callback| {
+        frames.begin_frame();
+        callback(RequestFrameOptions {
+            signal_at,
+            signal_source: FrameRequestSource::NativeCallback,
+            ..Default::default()
+        });
     });
-    let mut lock = window_state.lock();
-    lock.request_frame_callback = Some(callback);
+    if drawn.is_none() {
+        return;
+    }
+    let lock = window_state.lock();
     // Acquire at most one frame ahead, and only while GPUI wants another frame.
     // Without that demand, return the drawable so a window that went idle
     // doesn't hold one of the layer's three.
@@ -4269,7 +4146,7 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
 fn draw_after_input(this: &AnyObject) {
     let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
     let window_state = unsafe { get_window_state(this) };
-    let mut lock = window_state.lock();
+    let lock = window_state.lock();
     let FrameSource::View(view_link) = &lock.frame_source else {
         return;
     };
@@ -4277,18 +4154,19 @@ fn draw_after_input(this: &AnyObject) {
         return;
     }
     let view_link = view_link.clone();
-    let Some(mut callback) = lock.request_frame_callback.take() else {
-        return;
-    };
+    let callbacks = lock.callbacks.clone();
     drop(lock);
-    view_link.clear_pending_wake();
-    callback(RequestFrameOptions {
-        signal_at,
-        signal_source: FrameRequestSource::LocalSchedule,
-        ..Default::default()
+    let drawn = callbacks.request_frame.with(|callback| {
+        view_link.clear_pending_wake();
+        callback(RequestFrameOptions {
+            signal_at,
+            signal_source: FrameRequestSource::LocalSchedule,
+            ..Default::default()
+        });
     });
-    window_state.lock().request_frame_callback = Some(callback);
-    native_views::check_pointer_after_frame(&window_state);
+    if drawn.is_some() {
+        native_views::check_pointer_after_frame(&window_state);
+    }
 }
 
 extern "C" fn valid_attributes_for_marked_text(_: &AnyObject, _: Sel) -> *mut AnyObject {
@@ -4460,29 +4338,23 @@ extern "C" fn do_command_by_selector(this: &AnyObject, _: Sel, _: Sel) {
     let state = unsafe { get_window_state(this) };
     let mut lock = state.as_ref().lock();
     let key_down = lock.key_down_for_do_command.take();
-    let mut event_callback = lock.event_callback.take();
+    let callbacks = lock.callbacks.clone();
     drop(lock);
 
-    if let Some((key_down, callback)) = key_down.zip(event_callback.as_mut()) {
-        let handled = (callback)(PlatformInput::KeyDown(key_down));
+    if let Some(key_down) = key_down
+        && let Some(handled) = callbacks
+            .input
+            .with(|callback| callback(PlatformInput::KeyDown(key_down)))
+    {
         state.as_ref().lock().do_command_handled = Some(!handled.propagate);
     }
-
-    state.as_ref().lock().event_callback = event_callback;
 }
 
 extern "C" fn view_did_change_effective_appearance(this: &AnyObject, _: Sel) {
     unsafe {
         let state = get_window_state(this);
-        let appearance_changed_callback = {
-            let mut lock = state.as_ref().lock();
-            lock.appearance_changed_callback.take()
-        };
-
-        if let Some(mut callback) = appearance_changed_callback {
-            callback();
-            state.lock().appearance_changed_callback = Some(callback);
-        }
+        let callbacks = state.lock().callbacks.clone();
+        callbacks.appearance_changed.with(|callback| callback());
 
         // AppKit can relayout the standard traffic light buttons as part of
         // applying a new appearance, so reapply GPUI's custom position.
@@ -4704,14 +4576,14 @@ async fn synthetic_drag(
             lock.synthetic_drag_counter += 1;
             break;
         }
-        if let Some(mut callback) = lock.event_callback.take() {
-            drop(lock);
+        let callbacks = lock.callbacks.clone();
+        drop(lock);
+        callbacks.input.with(|callback| {
             callback(PlatformInput::MouseMove(replayed_drag(
                 &event,
                 current_modifiers(),
-            )));
-            window_state.lock().event_callback = Some(callback);
-        }
+            )))
+        });
     }
 }
 
@@ -4742,22 +4614,20 @@ fn send_file_drop_event(
         FileDropEvent::Pending { .. } | FileDropEvent::Submit { .. } => None,
     };
 
-    let mut lock = window_state.lock();
+    let lock = window_state.lock();
     if !accepts_file_drop_event(&file_drop_event, lock.external_files_dragged) {
         return false;
     }
-    if let Some(mut callback) = lock.event_callback.take() {
-        drop(lock);
-        callback(PlatformInput::FileDrop(file_drop_event));
-        let mut lock = window_state.lock();
-        lock.event_callback = Some(callback);
-        if let Some(external_files_dragged) = external_files_dragged {
-            lock.external_files_dragged = external_files_dragged;
-        }
-        true
-    } else {
-        false
+    let callbacks = lock.callbacks.clone();
+    drop(lock);
+    let delivered = callbacks
+        .input
+        .with(|callback| callback(PlatformInput::FileDrop(file_drop_event)))
+        .is_some();
+    if delivered && let Some(external_files_dragged) = external_files_dragged {
+        window_state.lock().external_files_dragged = external_files_dragged;
     }
+    delivered
 }
 
 fn drag_event_position(
@@ -4910,12 +4780,8 @@ extern "C" fn move_tab_to_new_window(this: &AnyObject, _: Sel, _: *mut AnyObject
         let _: () = msg_send![super(this, class!(NSWindow)), moveTabToNewWindow:ptr::null_mut::<AnyObject>()];
 
         let window_state = get_window_state(this);
-        let mut lock = window_state.as_ref().lock();
-        if let Some(mut callback) = lock.move_tab_to_new_window_callback.take() {
-            drop(lock);
-            callback();
-            window_state.lock().move_tab_to_new_window_callback = Some(callback);
-        }
+        let callbacks = window_state.lock().callbacks.clone();
+        callbacks.move_tab_to_new_window.with(|callback| callback());
     }
 }
 
@@ -4925,33 +4791,21 @@ extern "C" fn merge_all_windows(this: &AnyObject, _: Sel, _: *mut AnyObject) {
             msg_send![super(this, class!(NSWindow)), mergeAllWindows:ptr::null_mut::<AnyObject>()];
 
         let window_state = get_window_state(this);
-        let mut lock = window_state.as_ref().lock();
-        if let Some(mut callback) = lock.merge_all_windows_callback.take() {
-            drop(lock);
-            callback();
-            window_state.lock().merge_all_windows_callback = Some(callback);
-        }
+        let callbacks = window_state.lock().callbacks.clone();
+        callbacks.merge_all_windows.with(|callback| callback());
     }
 }
 
 extern "C" fn select_next_tab(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
-    let mut lock = window_state.as_ref().lock();
-    if let Some(mut callback) = lock.select_next_tab_callback.take() {
-        drop(lock);
-        callback();
-        window_state.lock().select_next_tab_callback = Some(callback);
-    }
+    let callbacks = window_state.lock().callbacks.clone();
+    callbacks.select_next_tab.with(|callback| callback());
 }
 
 extern "C" fn select_previous_tab(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
-    let mut lock = window_state.as_ref().lock();
-    if let Some(mut callback) = lock.select_previous_tab_callback.take() {
-        drop(lock);
-        callback();
-        window_state.lock().select_previous_tab_callback = Some(callback);
-    }
+    let callbacks = window_state.lock().callbacks.clone();
+    callbacks.select_previous_tab.with(|callback| callback());
 }
 
 extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
@@ -4963,11 +4817,9 @@ extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
         let mut lock = window_state.as_ref().lock();
         lock.move_traffic_light();
 
-        if let Some(mut callback) = lock.toggle_tab_bar_callback.take() {
-            drop(lock);
-            callback();
-            window_state.lock().toggle_tab_bar_callback = Some(callback);
-        }
+        let callbacks = lock.callbacks.clone();
+        drop(lock);
+        callbacks.toggle_tab_bar.with(|callback| callback());
     }
 }
 

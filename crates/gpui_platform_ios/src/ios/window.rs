@@ -14,11 +14,11 @@ use super::text_input::TextInputView;
 use super::{IosDisplay, platform::IosPlatformState};
 use gpui::{
     AnyWindowHandle, BackGestureEvent, BackGesturePhase, Bounds, CallbackSlot, Capslock, Corners,
-    DevicePixels, DispatchEventResult, DisplayId, Edges, GpuSpecs, Modifiers,
-    ModifiersChangedEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
-    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
-    Scene, Size, TextInputConfiguration, TextInputStateChange, TouchEvent, TouchId, TouchPhase,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowInsets, WindowParams,
+    DevicePixels, DisplayId, Edges, GpuSpecs, Modifiers, ModifiersChangedEvent, Pixels,
+    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration,
+    TextInputStateChange, TouchEvent, TouchId, TouchPhase, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowCallbacks, WindowInsets, WindowParams,
     WindowVisibility, px, size,
 };
 use gpui_platform_apple::main_thread_marker;
@@ -254,30 +254,10 @@ pub(crate) struct IosWindowState {
     scale_factor: Cell<f32>,
     /// Input handler for text input
     input_handler: CallbackSlot<PlatformInputHandler>,
-    request_frame_callback: CallbackSlot<Box<dyn FnMut(RequestFrameOptions)>>,
+    callbacks: Rc<WindowCallbacks>,
     force_next_frame: Cell<bool>,
-    /// Callback for input events
-    input_callback: CallbackSlot<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
-    /// Callback for active status changes
-    active_status_callback: CallbackSlot<Box<dyn FnMut(bool)>>,
     visibility: Cell<WindowVisibility>,
-    visibility_callback: CallbackSlot<Box<dyn FnMut(WindowVisibility)>>,
-    /// Callback for hover status changes (not really applicable on iOS)
-    hover_status_callback: CallbackSlot<Box<dyn FnMut(bool)>>,
-    /// Callback for resize events
-    resize_callback: CallbackSlot<Box<dyn FnMut(Size<Pixels>, f32)>>,
     display_id: Cell<DisplayId>,
-    display_changed_callback: CallbackSlot<Box<dyn FnMut()>>,
-    /// Callback for move events (not applicable on iOS)
-    moved_callback: CallbackSlot<Box<dyn FnMut()>>,
-    /// Callback for should close
-    should_close_callback: CallbackSlot<Box<dyn FnMut() -> bool>>,
-    /// Callback for hit test
-    /// Callback for close
-    close_callback: CallbackSlot<Box<dyn FnOnce()>>,
-    /// Callback for appearance changes
-    appearance_changed_callback: CallbackSlot<Box<dyn FnMut()>>,
-    insets_changed_callback: CallbackSlot<Box<dyn FnMut(WindowInsets)>>,
     keyboard_dismiss_touch: Cell<Option<KeyboardDismissTouch>>,
     /// Where the back gesture an element claimed started, while it runs.
     back_gesture_start: Cell<Option<Point<Pixels>>>,
@@ -419,7 +399,6 @@ impl IosWindow {
             platform: Rc::downgrade(platform),
             keyboard_observers: RefCell::default(),
             display_id: Cell::new(IosDisplay::from_screen(window.screen()).id()),
-            display_changed_callback: CallbackSlot::default(),
             window,
             view_controller,
             view,
@@ -427,19 +406,9 @@ impl IosWindow {
             bounds: Cell::new(screen_bounds),
             scale_factor: Cell::new(scale_factor),
             input_handler: CallbackSlot::default(),
-            request_frame_callback: CallbackSlot::default(),
+            callbacks: Rc::default(),
             force_next_frame: Cell::new(true),
-            input_callback: CallbackSlot::default(),
-            active_status_callback: CallbackSlot::default(),
             visibility: Cell::new(WindowVisibility::Visible),
-            visibility_callback: CallbackSlot::default(),
-            hover_status_callback: CallbackSlot::default(),
-            resize_callback: CallbackSlot::default(),
-            moved_callback: CallbackSlot::default(),
-            should_close_callback: CallbackSlot::default(),
-            close_callback: CallbackSlot::default(),
-            appearance_changed_callback: CallbackSlot::default(),
-            insets_changed_callback: CallbackSlot::default(),
             keyboard_dismiss_touch: Cell::new(None),
             back_gesture_start: Cell::new(None),
             keyboard_frame: Cell::new(CGRect::ZERO),
@@ -556,7 +525,8 @@ impl IosWindowState {
         self.handle_keyboard_dismiss_touch(&event);
         let phase = event.phase;
         let claimed = self
-            .input_callback
+            .callbacks
+            .input
             .with(|callback| callback(PlatformInput::Touch(event)))
             .is_some_and(|result| result.default_prevented);
         // An element that claims the drag owns its movement, also downwards.
@@ -576,7 +546,7 @@ impl IosWindowState {
         if self.modifiers.replace(modifiers) == modifiers {
             return;
         }
-        self.input_callback.with(|callback| {
+        self.callbacks.input.with(|callback| {
             callback(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
                 modifiers,
                 capslock: Capslock { on: false },
@@ -591,7 +561,8 @@ impl IosWindowState {
         };
         self.mouse_position.set(event.position);
         self.modifiers.set(event.modifiers);
-        self.input_callback
+        self.callbacks
+            .input
             .with(|callback| callback(PlatformInput::Scroll(event)));
     }
 
@@ -601,7 +572,8 @@ impl IosWindowState {
         let location = recognizer.locationInView(Some(&self.view));
         let start_position = Point::new(px(location.x as f32), px(location.y as f32));
         let claimed = self
-            .input_callback
+            .callbacks
+            .input
             .with(|callback| {
                 callback(PlatformInput::BackGesture(BackGestureEvent {
                     phase: BackGesturePhase::Started,
@@ -629,7 +601,8 @@ impl IosWindowState {
         ) {
             self.back_gesture_start.set(None);
         }
-        self.input_callback
+        self.callbacks
+            .input
             .with(|callback| callback(PlatformInput::BackGesture(event)));
     }
 
@@ -674,7 +647,7 @@ impl IosWindowState {
     }
 
     pub(super) fn request_frame(&self) {
-        self.request_frame_callback.with(|callback| {
+        self.callbacks.request_frame.with(|callback| {
             let force_render = self.force_next_frame.replace(false);
             callback(RequestFrameOptions {
                 force_render,
@@ -729,12 +702,15 @@ impl IosWindowState {
     }
 
     fn notify_insets_changed(&self) {
-        self.insets_changed_callback
+        self.callbacks
+            .insets_changed
             .with(|callback| callback(self.current_insets()));
     }
 
     fn notify_appearance_changed(&self) {
-        self.appearance_changed_callback.with(|callback| callback());
+        self.callbacks
+            .appearance_changed
+            .with(|callback| callback());
     }
 
     /// How much of the bottom of the view the keyboard covers.
@@ -780,15 +756,18 @@ impl IosWindowState {
         log::info!("GPUI iOS: Window active status changed to: {}", is_active);
 
         // Hover follows activation. Update it first so activation observers see both change.
-        self.hover_status_callback
+        self.callbacks
+            .hover_status_change
             .with(|callback| callback(is_active));
-        self.active_status_callback
+        self.callbacks
+            .active_status_change
             .with(|callback| callback(is_active));
     }
 
     pub(crate) fn notify_visibility_change(&self, visibility: WindowVisibility) {
         if self.visibility.replace(visibility) != visibility {
-            self.visibility_callback
+            self.callbacks
+                .visibility_change
                 .with(|callback| callback(visibility));
         }
     }
@@ -797,7 +776,7 @@ impl IosWindowState {
         let view_bounds = self.view.bounds();
         let display = IosDisplay::from_screen(self.window.screen());
         if self.display_id.replace(display.id()) != display.id() {
-            self.display_changed_callback.with(|callback| callback());
+            self.callbacks.display_changed.with(|callback| callback());
         }
         let scale = display.scale() as f64;
 
@@ -840,7 +819,8 @@ impl IosWindowState {
             .lock()
             .update_drawable_size(size(DevicePixels(pixel_width), DevicePixels(pixel_height)));
 
-        self.resize_callback
+        self.callbacks
+            .resize
             .with(|callback| callback(new_size, new_scale));
     }
 }
@@ -938,10 +918,6 @@ impl PlatformWindow for IosWindow {
         Some(Rc::new(IosDisplay::from_screen(self.window.screen())))
     }
 
-    fn on_display_changed(&self, callback: Box<dyn FnMut()>) {
-        self.display_changed_callback.set(callback);
-    }
-
     fn mouse_position(&self) -> Point<Pixels> {
         self.mouse_position.get()
     }
@@ -968,6 +944,9 @@ impl PlatformWindow for IosWindow {
         // reconciliation reads has changed, so don't schedule one per frame.
         if handler.is_some() {
             self.text_input_view.refresh_keyboard();
+        } else {
+            // The handler can be in use, and is withdrawn once the call returns.
+            self.input_handler.clear();
         }
         handler
     }
@@ -1023,48 +1002,12 @@ impl PlatformWindow for IosWindow {
         true
     }
 
-    fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
-        self.request_frame_callback.set(callback);
-    }
-
-    fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
-        self.input_callback.set(callback);
-    }
-
-    fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.active_status_callback.set(callback);
+    fn callbacks(&self) -> Rc<WindowCallbacks> {
+        self.callbacks.clone()
     }
 
     fn visibility(&self) -> WindowVisibility {
         self.visibility.get()
-    }
-
-    fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>) {
-        self.visibility_callback.set(callback);
-    }
-
-    fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.hover_status_callback.set(callback);
-    }
-
-    fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
-        self.resize_callback.set(callback);
-    }
-
-    fn on_moved(&self, callback: Box<dyn FnMut()>) {
-        self.moved_callback.set(callback);
-    }
-
-    fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
-        self.should_close_callback.set(callback);
-    }
-
-    fn on_close(&self, callback: Box<dyn FnOnce()>) {
-        self.close_callback.set(callback);
-    }
-
-    fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
-        self.appearance_changed_callback.set(callback);
     }
 
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
@@ -1099,10 +1042,6 @@ impl PlatformWindow for IosWindow {
 
     fn insets(&self) -> WindowInsets {
         self.current_insets()
-    }
-
-    fn on_insets_changed(&self, callback: Box<dyn FnMut(WindowInsets)>) {
-        self.insets_changed_callback.set(callback);
     }
 
     fn show_soft_keyboard(&self) {

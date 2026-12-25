@@ -169,7 +169,7 @@ struct WindowsWindowState {
     restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
     minimized_buffer_release: RefCell<Option<Task<()>>>,
 
-    callbacks: Callbacks,
+    callbacks: Rc<WindowCallbacks>,
     frame_signal: Arc<PlatformFrameSignal>,
     pressed_key_names: RefCell<events::PressedKeyNames>,
     /// Set when GPUI wants a frame. The vsync worker clears it when it
@@ -274,7 +274,7 @@ impl WindowsWindowState {
         };
         let restore_from_minimized = None;
         let renderer = graphics.create_renderer(hwnd)?;
-        let callbacks = Callbacks::default();
+        let callbacks = Rc::default();
         let input_handler = None;
         let pending_surrogate = None;
         let last_reported_modifiers = None;
@@ -919,7 +919,7 @@ impl WindowsWindowInner {
                 require_presentation: true,
                 ..Default::default()
             });
-            self.redraw_held_frame(request_frame.as_mut());
+            self.redraw_held_frame(request_frame);
         });
         if !self.is_registered() {
             return;
@@ -951,22 +951,6 @@ impl WindowsWindowInner {
     fn system_settings(&self) -> &WindowsSystemSettings {
         &self.system_settings
     }
-}
-
-#[derive(Default)]
-struct Callbacks {
-    request_frame: CallbackSlot<Box<dyn FnMut(RequestFrameOptions)>>,
-    input: CallbackSlot<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
-    active_status_change: CallbackSlot<Box<dyn FnMut(bool)>>,
-    visibility_change: CallbackSlot<Box<dyn FnMut(WindowVisibility)>>,
-    hovered_status_change: CallbackSlot<Box<dyn FnMut(bool)>>,
-    resize: CallbackSlot<Box<dyn FnMut(Size<Pixels>, f32)>>,
-    moved: CallbackSlot<Box<dyn FnMut()>>,
-    display_changed: CallbackSlot<Box<dyn FnMut()>>,
-    should_close: CallbackSlot<Box<dyn FnMut() -> bool>>,
-    close: CallbackSlot<Box<dyn FnOnce()>>,
-    hit_test_window_control: CallbackSlot<Box<dyn FnMut() -> Option<WindowControlArea>>>,
-    appearance_changed: CallbackSlot<Box<dyn FnMut()>>,
 }
 
 struct WindowCreateContext {
@@ -1226,7 +1210,7 @@ impl Drop for WindowsWindow {
         self.inner.unregister();
         // Hiding the HWND can report deactivation, visibility changes and a
         // leaving pointer after the GPUI window is gone.
-        self.inner.state.callbacks.hovered_status_change.clear();
+        self.inner.state.callbacks.hover_status_change.clear();
         self.inner.state.callbacks.input.clear();
         self.inner.state.callbacks.active_status_change.clear();
         self.inner.state.callbacks.visibility_change.clear();
@@ -1613,68 +1597,15 @@ impl PlatformWindow for WindowsWindow {
         self.state.is_fullscreen()
     }
 
-    fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
-        self.state.callbacks.request_frame.set(callback);
-    }
-
-    fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
-        self.state.callbacks.input.set(callback);
-    }
-
-    fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.inner
-            .state
-            .callbacks
-            .active_status_change
-            .set(callback);
+    fn callbacks(&self) -> Rc<WindowCallbacks> {
+        self.state.callbacks.clone()
     }
 
     fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>) {
-        self.inner
-            .state
+        self.state
             .last_visibility
             .set(Some(self.inner.visibility()));
-        self.inner.state.callbacks.visibility_change.set(callback);
-    }
-
-    fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.inner
-            .state
-            .callbacks
-            .hovered_status_change
-            .set(callback);
-    }
-
-    fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
-        self.state.callbacks.resize.set(callback);
-    }
-
-    fn on_display_changed(&self, callback: Box<dyn FnMut()>) {
-        self.state.callbacks.display_changed.set(callback);
-    }
-
-    fn on_moved(&self, callback: Box<dyn FnMut()>) {
-        self.state.callbacks.moved.set(callback);
-    }
-
-    fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
-        self.state.callbacks.should_close.set(callback);
-    }
-
-    fn on_close(&self, callback: Box<dyn FnOnce()>) {
-        self.state.callbacks.close.set(callback);
-    }
-
-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
-        self.inner
-            .state
-            .callbacks
-            .hit_test_window_control
-            .set(callback);
-    }
-
-    fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
-        self.inner.state.callbacks.appearance_changed.set(callback);
+        self.state.callbacks.visibility_change.set(callback);
     }
 
     fn draw_if_changed(&self, scene: &Scene) -> gpui::DrawOutcome {
@@ -1922,7 +1853,7 @@ impl WindowsDragDropHandler {
     }
 
     fn handle_drag_drop(&self, input: PlatformInput) {
-        self.0.state.callbacks.input.with(|func| func(input));
+        self.0.state.callbacks.dispatch_input(input);
     }
 
     fn enabled(&self) -> bool {
@@ -4892,7 +4823,7 @@ pub(crate) mod tests {
                 let hover_changes = Rc::new(Cell::new(0));
                 let mouse_exits = Rc::new(Cell::new(0));
                 let callbacks = &inner.state.callbacks;
-                callbacks.hovered_status_change.set(Box::new({
+                callbacks.hover_status_change.set(Box::new({
                     let hover_changes = hover_changes.clone();
                     move |_| hover_changes.update(|count| count + 1)
                 }));
@@ -6089,7 +6020,7 @@ pub(crate) mod tests {
                 cx.update(|window, _| window.remove_window()).unwrap();
                 let callbacks = &inner.state.callbacks;
                 (
-                    callbacks.hovered_status_change.take().is_none(),
+                    callbacks.hover_status_change.take().is_none(),
                     callbacks.input.take().is_none(),
                 )
             },

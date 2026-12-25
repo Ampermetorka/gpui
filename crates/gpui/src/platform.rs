@@ -3,6 +3,7 @@ mod deprecated;
 mod keyboard;
 mod keystroke;
 mod platform_info;
+mod window_callbacks;
 
 cfg_select! {
     all(any(target_os = "linux", target_os = "freebsd"), feature = "x11") => {
@@ -78,6 +79,7 @@ pub use test::{TestPlatform, TestWindow};
 pub use threaded_dispatcher::ThreadedDispatcher;
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
 pub use visual_test::VisualTestPlatform;
+pub use window_callbacks::{CallbackSlot, WindowCallbacks};
 
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, AtlasTextureId, AtlasTextureKind, AtlasTile,
@@ -1575,23 +1577,47 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
         None
     }
-    fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>);
-    fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>);
-    fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>);
+    /// Returns where the window keeps the callbacks that the methods below register.
+    fn callbacks(&self) -> Rc<WindowCallbacks>;
+    fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
+        self.callbacks().request_frame.set(callback);
+    }
+    fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
+        self.callbacks().input.set(callback);
+    }
+    fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
+        self.callbacks().active_status_change.set(callback);
+    }
     /// Registers the callback invoked when [`Self::visibility`] changes. Only
     /// transitions are reported; the callback runs on the main thread outside
     /// of any window update.
-    fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>);
-    fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>);
-    fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>);
-    fn on_moved(&self, callback: Box<dyn FnMut()>);
+    fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>) {
+        self.callbacks().visibility_change.set(callback);
+    }
+    fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
+        self.callbacks().hover_status_change.set(callback);
+    }
+    fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
+        self.callbacks().resize.set(callback);
+    }
+    fn on_moved(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().moved.set(callback);
+    }
     /// Registers the callback invoked when the window moves to another
     /// display. Calls may be spurious. The callback runs on the main thread
     /// outside of any window update.
-    fn on_display_changed(&self, callback: Box<dyn FnMut()>);
-    fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>);
-    fn on_close(&self, callback: Box<dyn FnOnce()>);
-    fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
+    fn on_display_changed(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().display_changed.set(callback);
+    }
+    fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
+        self.callbacks().should_close.set(callback);
+    }
+    fn on_close(&self, callback: Box<dyn FnOnce()>) {
+        self.callbacks().close.set(callback);
+    }
+    fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().appearance_changed.set(callback);
+    }
 
     fn draw(&self, scene: &Scene) -> DrawOutcome;
     /// Draws a rebuilt scene that doesn't have to be presented for its own sake. A platform
@@ -1628,8 +1654,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Registers the callback that identifies the window control under the pointer.
     fn on_hit_test_window_control(
         &self,
-        _callback: Box<dyn FnMut() -> Option<crate::WindowControlArea>>,
+        callback: Box<dyn FnMut() -> Option<crate::WindowControlArea>>,
     ) {
+        self.callbacks().hit_test_window_control.set(callback);
     }
     fn start_window_move(&self) {}
     fn start_window_resize(&self, _edge: ResizeEdge) {}
@@ -1675,12 +1702,15 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// position belongs to a native view instead of the window's content.
     fn on_hit_test_native_view(
         &self,
-        _callback: Box<dyn FnMut(Point<Pixels>) -> Option<crate::NativeViewId>>,
+        callback: Box<dyn FnMut(Point<Pixels>) -> Option<crate::NativeViewId>>,
     ) {
+        self.callbacks().hit_test_native_view.set(callback);
     }
     /// Registers the callback invoked when the user moves keyboard input to
     /// a native view through the platform, such as by clicking in it.
-    fn on_native_view_focused(&self, _callback: Box<dyn FnMut(crate::NativeViewId)>) {}
+    fn on_native_view_focused(&self, callback: Box<dyn FnMut(crate::NativeViewId)>) {
+        self.callbacks().native_view_focused.set(callback);
+    }
     /// Registers the callback offered each key press before the native view
     /// that has keyboard input, which returns whether it used the key.
     ///
@@ -1688,8 +1718,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// view doesn't use either arrive afterwards as ordinary input.
     fn on_key_down_before_native_view(
         &self,
-        _callback: Box<dyn FnMut(crate::KeyDownEvent) -> bool>,
+        callback: Box<dyn FnMut(crate::KeyDownEvent) -> bool>,
     ) {
+        self.callbacks().key_down_before_native_view.set(callback);
     }
 
     fn can_preview_files(&self) -> bool {
@@ -1705,7 +1736,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn window_decorations(&self) -> Decorations {
         Decorations::Server
     }
-    fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_button_layout_changed(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().button_layout_changed.set(callback);
+    }
     fn set_client_inset(&self, _inset: Pixels) {}
     fn set_app_id(&mut self, _app_id: &str) {}
     fn set_input_region(&self, _region: Option<&[Bounds<Pixels>]>) {}
@@ -1721,7 +1754,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Contract: fires continuously during animated transitions (Android
     /// `WindowInsetsAnimation` progress; on iOS the platform interpolates
     /// the keyboard animation curve on frame ticks) and is exact at rest.
-    fn on_insets_changed(&self, _callback: Box<dyn FnMut(WindowInsets)>) {}
+    fn on_insets_changed(&self, callback: Box<dyn FnMut(WindowInsets)>) {
+        self.callbacks().insets_changed.set(callback);
+    }
 
     /// Requests that the soft keyboard be shown.
     fn show_soft_keyboard(&self) {}
@@ -1758,7 +1793,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     ///
     /// This requests a frame; backends can sample the new viewport and safe-area
     /// geometry in `prepare_frame` rather than updating it inside the callback.
-    fn on_visual_viewport_changed(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_visual_viewport_changed(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().visual_viewport_changed.set(callback);
+    }
     /// Samples platform geometry before a draw, returning whether view caches must be invalidated.
     ///
     /// Geometry getters must remain consistent throughout the ensuing draw.
@@ -1789,15 +1826,25 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     #[cfg(target_os = "macos")]
     fn tab_bar_visible(&self) -> bool;
     #[cfg(target_os = "macos")]
-    fn on_move_tab_to_new_window(&self, callback: Box<dyn FnMut()>);
+    fn on_move_tab_to_new_window(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().move_tab_to_new_window.set(callback);
+    }
     #[cfg(target_os = "macos")]
-    fn on_merge_all_windows(&self, callback: Box<dyn FnMut()>);
+    fn on_merge_all_windows(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().merge_all_windows.set(callback);
+    }
     #[cfg(target_os = "macos")]
-    fn on_select_previous_tab(&self, callback: Box<dyn FnMut()>);
+    fn on_select_previous_tab(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().select_previous_tab.set(callback);
+    }
     #[cfg(target_os = "macos")]
-    fn on_select_next_tab(&self, callback: Box<dyn FnMut()>);
+    fn on_select_next_tab(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().select_next_tab.set(callback);
+    }
     #[cfg(target_os = "macos")]
-    fn on_toggle_tab_bar(&self, callback: Box<dyn FnMut()>);
+    fn on_toggle_tab_bar(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().toggle_tab_bar.set(callback);
+    }
     #[cfg(target_os = "macos")]
     fn merge_all_windows(&self);
     #[cfg(target_os = "macos")]
@@ -4446,101 +4493,6 @@ impl From<String> for ClipboardString {
     }
 }
 
-/// Single-threaded slot for a platform callback or handler that may re-enter the window or
-/// application while running.
-///
-/// [`Self::with`] takes the stored value before invoking user code so re-entrant updates never
-/// borrow-conflict, tracks mutations with a generation counter so a replacement or withdrawal made
-/// during dispatch is never overwritten or resurrected, and restores an unmodified value even if
-/// user code unwinds.
-#[doc(hidden)]
-pub struct CallbackSlot<T> {
-    value: RefCell<Option<T>>,
-    generation: Cell<u64>,
-}
-
-impl<T> Default for CallbackSlot<T> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<T> CallbackSlot<T> {
-    /// Creates an empty callback slot.
-    pub const fn new() -> Self {
-        Self {
-            value: RefCell::new(None),
-            generation: Cell::new(0),
-        }
-    }
-
-    fn bump_generation(&self) {
-        self.generation.set(self.generation.get().wrapping_add(1));
-    }
-
-    /// Stores `value`, invalidating any in-flight [`Self::with`] restore and dropping any previous
-    /// value outside the slot's borrow.
-    pub fn set(&self, value: T) {
-        drop(self.replace(Some(value)));
-    }
-
-    /// Replaces the stored option, invalidating any in-flight [`Self::with`] restore and returning
-    /// the previous value outside the slot's borrow.
-    pub fn replace(&self, value: Option<T>) -> Option<T> {
-        self.bump_generation();
-        self.value.replace(value)
-    }
-
-    /// Removes and returns the stored value, invalidating any in-flight [`Self::with`] restore
-    /// even when the slot is already empty.
-    pub fn take(&self) -> Option<T> {
-        self.replace(None)
-    }
-
-    /// Removes any stored value, invalidating any in-flight [`Self::with`] restore and dropping
-    /// the removed value outside the slot's borrow.
-    pub fn clear(&self) {
-        drop(self.take());
-    }
-
-    /// Returns whether a value is currently stored in the slot.
-    pub fn is_some(&self) -> bool {
-        self.value.borrow().is_some()
-    }
-
-    /// Temporarily takes the stored value and passes it to `callback`.
-    ///
-    /// Returns `None` if the slot is empty (including during nested dispatch). Restores the value
-    /// when `callback` returns or unwinds unless the slot was mutated in the meantime.
-    pub fn with<R>(&self, callback: impl FnOnce(&mut T) -> R) -> Option<R> {
-        struct RestoreGuard<'a, T> {
-            slot: &'a CallbackSlot<T>,
-            generation: u64,
-            value: Option<T>,
-        }
-
-        impl<T> Drop for RestoreGuard<'_, T> {
-            fn drop(&mut self) {
-                if self.slot.generation.get() == self.generation {
-                    // Drop any displaced value outside the RefCell borrow.
-                    let previous = self.slot.value.replace(self.value.take());
-                    drop(previous);
-                }
-            }
-        }
-
-        let value = self.value.borrow_mut().take()?;
-        let mut guard = RestoreGuard {
-            slot: self,
-            generation: self.generation.get(),
-            value: Some(value),
-        };
-        Some(callback(
-            guard.value.as_mut().expect("guard holds checked-out value"),
-        ))
-    }
-}
-
 #[cfg(test)]
 mod clipboard_tests {
     use crate::{App, ClipboardEntry, ClipboardItem, ClipboardKind, ExternalPaths};
@@ -4879,158 +4831,6 @@ mod frame_signal_tests {
         let signal = PlatformFrameSignal::new();
         signal.record(Instant::now(), FrameRequestSource::LocalSchedule);
         assert_eq!(signal.take(), None);
-    }
-}
-
-#[cfg(test)]
-mod callback_slot_tests {
-    use super::CallbackSlot;
-    use std::cell::Cell;
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::rc::Rc;
-
-    #[test]
-    fn unavailable_during_dispatch_and_restored_afterward() {
-        let slot = CallbackSlot::new();
-        assert!(!slot.is_some());
-        assert_eq!(slot.with(|_: &mut i32| 0), None);
-
-        slot.set(1);
-        assert!(slot.is_some());
-        assert_eq!(
-            slot.with(|value| {
-                assert!(!slot.is_some());
-                *value += 1;
-                assert!(slot.with(|_| panic!("reentered active slot")).is_none());
-                *value
-            }),
-            Some(2)
-        );
-        assert!(slot.is_some());
-        assert_eq!(slot.with(|value| *value), Some(2));
-
-        let hits = Rc::new(Cell::new(0));
-        let callbacks: CallbackSlot<Box<dyn FnMut(u32)>> = CallbackSlot::default();
-        callbacks.set(Box::new({
-            let hits = hits.clone();
-            move |delta| hits.set(hits.get() + delta)
-        }));
-        fn call_dyn(f: &mut dyn FnMut(u32)) {
-            f(3);
-        }
-        callbacks.with(|cb| {
-            cb(2);
-            call_dyn(cb.as_mut());
-        });
-        assert_eq!(hits.get(), 5);
-
-        let notified: CallbackSlot<Box<dyn FnMut()>> = CallbackSlot::default();
-        notified.set(Box::new({
-            let hits = hits.clone();
-            move || hits.set(hits.get() + 1)
-        }));
-        notified.with(|cb| cb());
-        assert_eq!(hits.get(), 6);
-    }
-
-    #[test]
-    fn reentrant_replacement_and_withdrawal_govern_restore() {
-        let slot = CallbackSlot::default();
-        slot.set(1);
-        slot.with(|_| {
-            slot.set(2);
-            slot.with(|value| *value += 1);
-        });
-        assert_eq!(slot.take(), Some(3));
-
-        slot.set(1);
-        slot.with(|_| assert!(slot.take().is_none()));
-        assert!(!slot.is_some());
-        assert!(slot.with(|_| panic!("resurrected taken handler")).is_none());
-
-        slot.set(1);
-        slot.with(|_| slot.clear());
-        assert!(!slot.is_some());
-
-        slot.set(1);
-        slot.with(|_| {
-            slot.set(2);
-            assert_eq!(slot.take(), Some(2));
-        });
-        assert!(slot.take().is_none());
-
-        assert_eq!(slot.replace(Some(10)), None);
-        assert_eq!(slot.replace(Some(20)), Some(10));
-        assert_eq!(slot.replace(None), Some(20));
-        assert!(!slot.is_some());
-    }
-
-    #[test]
-    fn unwind_restores_unchanged_slot_and_skips_mutated_slot() {
-        let slot = CallbackSlot::default();
-        slot.set(1);
-        assert!(
-            catch_unwind(AssertUnwindSafe(|| {
-                slot.with(|value| {
-                    *value = 2;
-                    panic!("expected unwind");
-                });
-            }))
-            .is_err()
-        );
-        assert_eq!(slot.with(|value| *value), Some(2));
-
-        assert!(
-            catch_unwind(AssertUnwindSafe(|| {
-                slot.with(|_| {
-                    slot.set(9);
-                    panic!("expected unwind");
-                });
-            }))
-            .is_err()
-        );
-        assert_eq!(slot.with(|value| *value), Some(9));
-
-        assert!(
-            catch_unwind(AssertUnwindSafe(|| {
-                slot.with(|_| {
-                    slot.clear();
-                    panic!("expected unwind");
-                });
-            }))
-            .is_err()
-        );
-        assert!(!slot.is_some());
-    }
-
-    #[test]
-    fn dropping_displaced_value_can_reenter_slot() {
-        enum Entry {
-            ReenterOnDrop(Rc<CallbackSlot<Entry>>, Rc<Cell<bool>>),
-            Marker(u8),
-        }
-
-        impl Drop for Entry {
-            fn drop(&mut self) {
-                if let Self::ReenterOnDrop(slot, saw_new) = self {
-                    saw_new.set(slot.is_some());
-                    slot.set(Entry::Marker(2));
-                }
-            }
-        }
-
-        let slot = Rc::new(CallbackSlot::new());
-        let saw_new = Rc::new(Cell::new(false));
-        slot.set(Entry::ReenterOnDrop(slot.clone(), saw_new.clone()));
-        slot.set(Entry::Marker(1));
-        assert!(saw_new.get());
-        assert!(matches!(slot.take(), Some(Entry::Marker(2))));
-
-        saw_new.set(true);
-        slot.set(Entry::ReenterOnDrop(slot.clone(), saw_new.clone()));
-        slot.clear();
-        assert!(!saw_new.get());
-        assert!(matches!(slot.take(), Some(Entry::Marker(2))));
     }
 }
 

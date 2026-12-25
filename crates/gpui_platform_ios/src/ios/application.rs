@@ -517,7 +517,7 @@ mod tests {
             move |phase| {
                 events.borrow_mut().push(phase);
                 let state = state.upgrade().unwrap();
-                state.app_lifecycle.take();
+                state.app_lifecycle.clear();
                 state.notify_app_lifecycle(AppLifecyclePhase::Inactive);
             }
         }));

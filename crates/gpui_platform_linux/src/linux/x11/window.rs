@@ -12,13 +12,13 @@ use crate::linux::{
     reaches_blocked_window,
 };
 use gpui::{
-    AnyWindowHandle, BackdropEffect, Bounds, CallbackSlot, Decorations, DevicePixels, DisplayId,
-    EffectBuild, EffectState, ExternalDragPayload, FileDropEvent, ForegroundExecutor, GpuSpecs,
-    Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
-    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge,
-    ScaledPixels, Scene, Size, Task, Tiling, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
-    popup::PopupNotSupportedError, px,
+    AnyWindowHandle, BackdropEffect, Bounds, Decorations, DevicePixels, DisplayId, EffectBuild,
+    EffectState, ExternalDragPayload, FileDropEvent, ForegroundExecutor, GpuSpecs, Modifiers,
+    Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
+    Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, ScaledPixels, Scene, Size,
+    Task, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowCallbacks,
+    WindowDecorations, WindowKind, WindowParams, WindowVisibility, popup::PopupNotSupportedError,
+    px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuSurfaceConfig};
 
@@ -400,22 +400,6 @@ unsafe impl Send for RawWindow {}
 unsafe impl Sync for RawWindow {}
 
 #[derive(Default)]
-pub(crate) struct Callbacks {
-    request_frame: CallbackSlot<Box<dyn FnMut(RequestFrameOptions)>>,
-    input: CallbackSlot<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
-    active_status_change: CallbackSlot<Box<dyn FnMut(bool)>>,
-    visibility_change: CallbackSlot<Box<dyn FnMut(WindowVisibility)>>,
-    hovered_status_change: CallbackSlot<Box<dyn FnMut(bool)>>,
-    resize: CallbackSlot<Box<dyn FnMut(Size<Pixels>, f32)>>,
-    moved: CallbackSlot<Box<dyn FnMut()>>,
-    display_changed: CallbackSlot<Box<dyn FnMut()>>,
-    should_close: CallbackSlot<Box<dyn FnMut() -> bool>>,
-    close: CallbackSlot<Box<dyn FnOnce()>>,
-    appearance_changed: CallbackSlot<Box<dyn FnMut()>>,
-    button_layout_changed: CallbackSlot<Box<dyn FnMut()>>,
-}
-
-#[derive(Default)]
 struct WmState {
     fullscreen: bool,
     hidden: bool,
@@ -632,7 +616,7 @@ enum NextFrame {
 #[derive(Clone)]
 pub(crate) struct X11WindowStatePtr {
     pub(super) state: Rc<RefCell<X11WindowState>>,
-    pub(crate) callbacks: Rc<Callbacks>,
+    pub(crate) callbacks: Rc<WindowCallbacks>,
     input_handler: Rc<InputHandlerSlot>,
     next_frame: Rc<Cell<NextFrame>>,
     client: X11ClientStatePtr,
@@ -1475,7 +1459,7 @@ impl X11Window {
                 supports_xinput_touch,
                 is_bgr,
             )?)),
-            callbacks: Rc::new(Callbacks::default()),
+            callbacks: Rc::default(),
             input_handler: Rc::new(InputHandlerSlot::default()),
             next_frame: Rc::new(Cell::new(NextFrame::Unscheduled)),
             client,
@@ -1594,7 +1578,7 @@ impl X11WindowStatePtr {
     pub(crate) fn should_close(&self) -> bool {
         self.callbacks
             .should_close
-            .with(|should_close| should_close())
+            .with(|callback| callback())
             .unwrap_or(true)
     }
 
@@ -1718,7 +1702,7 @@ impl X11WindowStatePtr {
         self.fix_size_if_restored(&mut state);
         drop(state);
         if maximized_changed {
-            self.callbacks.moved.with(|fun| fun());
+            self.callbacks.moved.with(|callback| callback());
         }
 
         Ok(())
@@ -1870,8 +1854,8 @@ impl X11WindowStatePtr {
             }
         }
 
-        if let Some(fun) = self.callbacks.close.take() {
-            fun()
+        if let Some(callback) = self.callbacks.close.take() {
+            callback();
         }
     }
 
@@ -2019,13 +2003,13 @@ impl X11WindowStatePtr {
             self.request_redraw();
             return;
         }
-        self.callbacks.request_frame.with(|fun| {
+        self.callbacks.request_frame.with(|callback| {
             // Expose events can present a frame before the refresh timer runs, so every frame
             // request must honor a pending redraw: after device recovery, when the renderer needs
             // one, or after a setting that changes what text paints.
             request_frame_options.force_render |=
                 std::mem::take(&mut self.state.borrow_mut().redraw_requested);
-            fun(request_frame_options);
+            callback(request_frame_options);
         });
         self.answer_sync_request(&mut self.state.borrow_mut());
     }
@@ -2058,12 +2042,7 @@ impl X11WindowStatePtr {
             }
             _ => return,
         };
-        if self
-            .callbacks
-            .input
-            .with(|fun| fun(input.clone()))
-            .is_some_and(|result| !result.propagate)
-        {
+        if self.callbacks.dispatch_input(input.clone()) {
             return;
         }
         if let PlatformInput::KeyDown(event) = input {
@@ -2194,7 +2173,7 @@ impl X11WindowStatePtr {
         state.display = Rc::new(display);
         drop(state);
 
-        self.callbacks.display_changed.with(|fun| fun());
+        self.callbacks.display_changed.with(|callback| callback());
     }
 
     pub(crate) fn get_ime_area(&self) -> Option<Bounds<ScaledPixels>> {
@@ -2269,9 +2248,9 @@ impl X11WindowStatePtr {
         if is_resize {
             self.callbacks
                 .resize
-                .with(|fun| fun(content_size, scale_factor));
+                .with(|callback| callback(content_size, scale_factor));
         } else if did_move {
-            self.callbacks.moved.with(|fun| fun());
+            self.callbacks.moved.with(|callback| callback());
         }
 
         Ok(())
@@ -2328,7 +2307,7 @@ impl X11WindowStatePtr {
         self.fix_size_after_scale_change();
         self.callbacks
             .resize
-            .with(|fun| fun(content_size, scale_factor));
+            .with(|callback| callback(content_size, scale_factor));
     }
 
     pub(crate) fn set_active(&self, focus: bool) {
@@ -2342,12 +2321,16 @@ impl X11WindowStatePtr {
         if focus {
             set_wm_hints_urgency(&self.xcb, self.x_window, false);
         }
-        self.callbacks.active_status_change.with(|fun| fun(focus));
+        self.callbacks
+            .active_status_change
+            .with(|callback| callback(focus));
     }
 
     pub(crate) fn set_hovered(&self, focus: bool) {
         self.state.borrow_mut().hovered = focus;
-        self.callbacks.hovered_status_change.with(|fun| fun(focus));
+        self.callbacks
+            .hover_status_change
+            .with(|callback| callback(focus));
     }
 
     pub(crate) fn set_mapped(&self, is_mapped: bool) {
@@ -2392,7 +2375,9 @@ impl X11WindowStatePtr {
         }
         self.keep_buffers_while(visibility, &mut state);
         drop(state);
-        self.callbacks.visibility_change.with(|fun| fun(visibility));
+        self.callbacks
+            .visibility_change
+            .with(|callback| callback(visibility));
     }
 
     pub(crate) fn set_appearance(&mut self, appearance: WindowAppearance) {
@@ -2401,7 +2386,9 @@ impl X11WindowStatePtr {
         state.update_transparency();
         state.appearance = appearance;
         drop(state);
-        self.callbacks.appearance_changed.with(|fun| fun());
+        self.callbacks
+            .appearance_changed
+            .with(|callback| callback());
     }
 
     /// Tells the window manager whether to draw its title bar light or dark, or with `None`, to
@@ -2487,11 +2474,15 @@ impl X11WindowStatePtr {
         }
 
         drop(state);
-        self.callbacks.appearance_changed.with(|fun| fun());
+        self.callbacks
+            .appearance_changed
+            .with(|callback| callback());
     }
 
     pub(crate) fn set_button_layout(&self) {
-        self.callbacks.button_layout_changed.with(|fun| fun());
+        self.callbacks
+            .button_layout_changed
+            .with(|callback| callback());
     }
 }
 
@@ -2961,52 +2952,8 @@ impl PlatformWindow for X11Window {
         self.0.state.borrow().wm_state.fullscreen
     }
 
-    fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
-        self.0.callbacks.request_frame.set(callback);
-    }
-
-    fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>) {
-        self.0.callbacks.input.set(callback);
-    }
-
-    fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.0.callbacks.active_status_change.set(callback);
-    }
-
-    fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>) {
-        self.0.callbacks.visibility_change.set(callback);
-    }
-
-    fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.0.callbacks.hovered_status_change.set(callback);
-    }
-
-    fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
-        self.0.callbacks.resize.set(callback);
-    }
-
-    fn on_moved(&self, callback: Box<dyn FnMut()>) {
-        self.0.callbacks.moved.set(callback);
-    }
-
-    fn on_display_changed(&self, callback: Box<dyn FnMut()>) {
-        self.0.callbacks.display_changed.set(callback);
-    }
-
-    fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
-        self.0.callbacks.should_close.set(callback);
-    }
-
-    fn on_close(&self, callback: Box<dyn FnOnce()>) {
-        self.0.callbacks.close.set(callback);
-    }
-
-    fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
-        self.0.callbacks.appearance_changed.set(callback);
-    }
-
-    fn on_button_layout_changed(&self, callback: Box<dyn FnMut()>) {
-        self.0.callbacks.button_layout_changed.set(callback);
+    fn callbacks(&self) -> Rc<WindowCallbacks> {
+        self.0.callbacks.clone()
     }
 
     fn draw_if_changed(&self, scene: &Scene) -> gpui::DrawOutcome {
@@ -4237,38 +4184,6 @@ mod tests {
                 PlatformInputHandler::new(window.to_async(cx), Box::new(handler))
             })
             .unwrap()
-    }
-
-    #[test]
-    fn hovered_status_change_keeps_reentrant_replacement_and_restores_otherwise() {
-        let callbacks = Rc::new(Callbacks::default());
-        let seen = Rc::new(RefCell::new(Vec::new()));
-
-        callbacks.hovered_status_change.set(Box::new({
-            let seen = seen.clone();
-            move |hovered| seen.borrow_mut().push(("initial", hovered))
-        }));
-        callbacks.hovered_status_change.with(|fun| fun(true));
-        callbacks.hovered_status_change.with(|fun| fun(false));
-        assert_eq!(*seen.borrow(), [("initial", true), ("initial", false)]);
-
-        seen.borrow_mut().clear();
-        callbacks.hovered_status_change.set(Box::new({
-            let callbacks = callbacks.clone();
-            let seen = seen.clone();
-            move |hovered| {
-                seen.borrow_mut().push(("first", hovered));
-                let seen = seen.clone();
-                callbacks
-                    .hovered_status_change
-                    .set(Box::new(move |hovered| {
-                        seen.borrow_mut().push(("second", hovered));
-                    }));
-            }
-        }));
-        callbacks.hovered_status_change.with(|fun| fun(true));
-        callbacks.hovered_status_change.with(|fun| fun(false));
-        assert_eq!(*seen.borrow(), [("first", true), ("second", false)]);
     }
 
     #[gpui::test]

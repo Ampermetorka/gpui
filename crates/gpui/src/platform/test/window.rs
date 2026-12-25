@@ -1,11 +1,11 @@
 use crate::{
-    AnyWindowHandle, BackdropEffect, Bounds, Capslock, Decorations, DevicePixels,
-    DispatchEventResult, DisplayId, DrawOutcome, EffectBuild, EffectState, GpuSpecs, HeadlessAtlas,
-    KeyDownEvent, Modifiers, NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay,
-    PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, RequestFrameOptions, Scene, Size, TextInputConfiguration, TextInputStateChange,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowInsets,
-    WindowParams, WindowVisibility, platform::test::TestPlatform,
+    AnyWindowHandle, BackdropEffect, Bounds, Capslock, Decorations, DevicePixels, DisplayId,
+    DrawOutcome, EffectBuild, EffectState, GpuSpecs, HeadlessAtlas, Modifiers, NativeViewId,
+    Pixels, Platform, PlatformAtlas, PlatformDisplay, PlatformHeadlessRenderer,
+    PlatformInputHandler, PlatformWindow, Point, PromptButton, RequestFrameOptions, Scene, Size,
+    TextInputConfiguration, TextInputStateChange, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowCallbacks, WindowInsets, WindowParams, WindowVisibility,
+    platform::test::TestPlatform,
 };
 use gpui_util::ResultExt as _;
 use parking_lot::Mutex;
@@ -60,31 +60,15 @@ pub(super) struct TestWindowState {
     platform: Weak<TestPlatform>,
     sprite_atlas: Rc<dyn PlatformAtlas>,
     renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
-    should_close_handler: Option<Box<dyn FnMut() -> bool>>,
-    close_callback: Option<Box<dyn FnOnce()>>,
-    hit_test_window_control_callback: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
+    callbacks: Rc<WindowCallbacks>,
     attached_native_views: Rc<Cell<usize>>,
     focused_native_view: Option<NativeViewId>,
-    hit_test_native_view_callback: Option<Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>>,
-    native_view_focused_callback: Option<Box<dyn FnMut(NativeViewId)>>,
-    key_down_before_native_view_callback: Option<Box<dyn FnMut(KeyDownEvent) -> bool>>,
-    input_callback: Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
-    active_status_change_callback: Option<Box<dyn FnMut(bool)>>,
     visibility: WindowVisibility,
-    visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
     hovered: bool,
-    hover_status_change_callback: Option<Box<dyn FnMut(bool)>>,
-    resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     visual_viewport: Option<Bounds<Pixels>>,
-    visual_viewport_callback: Option<Box<dyn FnMut()>>,
     insets: WindowInsets,
-    insets_callback: Option<Box<dyn FnMut(WindowInsets)>>,
     virtual_keyboard_requests: usize,
     virtual_keyboard_dismissals: usize,
-    moved_callback: Option<Box<dyn FnMut()>>,
-    display_changed_callback: Option<Box<dyn FnMut()>>,
-    appearance_change_callback: Option<Box<dyn FnMut()>>,
-    request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     frame_wake_count: Rc<Cell<usize>>,
     frame_scheduled: Rc<Cell<bool>>,
     next_draw_outcome: Option<DrawOutcome>,
@@ -221,6 +205,7 @@ impl TestWindow {
             handle,
             sprite_atlas,
             renderer,
+            callbacks: Rc::default(),
             title: params
                 .titlebar
                 .and_then(|bar| bar.title)
@@ -230,31 +215,14 @@ impl TestWindow {
             #[cfg(any(target_os = "macos", test, feature = "test-support"))]
             document_path: None,
             previewed_file: None,
-            should_close_handler: None,
-            close_callback: None,
-            hit_test_window_control_callback: None,
-            input_callback: None,
-            active_status_change_callback: None,
             visibility: WindowVisibility::Visible,
-            visibility_callback: None,
             hovered: false,
-            hover_status_change_callback: None,
-            resize_callback: None,
             visual_viewport: None,
-            visual_viewport_callback: None,
             insets: WindowInsets::default(),
-            insets_callback: None,
             virtual_keyboard_requests: 0,
             virtual_keyboard_dismissals: 0,
-            moved_callback: None,
-            display_changed_callback: None,
-            appearance_change_callback: None,
             attached_native_views: Rc::new(Cell::new(0)),
             focused_native_view: None,
-            hit_test_native_view_callback: None,
-            native_view_focused_callback: None,
-            key_down_before_native_view_callback: None,
-            request_frame_callback: None,
             frame_wake_count: Rc::new(Cell::new(0)),
             frame_scheduled: Rc::default(),
             next_draw_outcome: None,
@@ -302,15 +270,11 @@ impl TestWindow {
     /// Deliver a platform tick even without a pending request. Use default
     /// options to exercise normal frame pacing. Call between updates.
     pub fn simulate_frame_request(&self, options: RequestFrameOptions) -> bool {
-        let mut state = self.0.lock();
-        let Some(mut callback) = state.request_frame_callback.take() else {
-            return false;
-        };
-        state.frame_scheduled.set(false);
-        drop(state);
-        callback(options);
-        self.0.lock().request_frame_callback = Some(callback);
-        true
+        let requested = self.callbacks().request_frame.with(|callback| {
+            self.0.lock().frame_scheduled.set(false);
+            callback(options);
+        });
+        requested.is_some()
     }
 
     /// Returns whether a display tick is pending, even if no redraw is needed.
@@ -321,26 +285,19 @@ impl TestWindow {
     /// Resizes the window in logical pixels and notifies the application.
     pub fn simulate_resize(&self, size: Size<Pixels>) {
         let scale_factor = self.scale_factor();
-        let mut lock = self.0.lock();
-        // Always update bounds, even if no callback is registered
-        lock.bounds.size = size;
-        let Some(mut callback) = lock.resize_callback.take() else {
-            return;
-        };
-        drop(lock);
-        callback(size, scale_factor);
-        self.0.lock().resize_callback = Some(callback);
+        self.0.lock().bounds.size = size;
+        let callbacks = self.callbacks();
+        callbacks
+            .resize
+            .with(|callback| callback(size, scale_factor));
     }
 
     pub(crate) fn simulate_active_status_change(&self, active: bool) {
-        let mut lock = self.0.lock();
-        lock.is_active = active;
-        let Some(mut callback) = lock.active_status_change_callback.take() else {
-            return;
-        };
-        drop(lock);
-        callback(active);
-        self.0.lock().active_status_change_callback = Some(callback);
+        self.0.lock().is_active = active;
+        let callbacks = self.callbacks();
+        callbacks
+            .active_status_change
+            .with(|callback| callback(active));
     }
 
     /// Sets the [`DrawOutcome`] returned by the next [`PlatformWindow::draw`] call.
@@ -386,35 +343,18 @@ impl TestWindow {
                 let Some(state) = state.upgrade() else {
                     return;
                 };
+                let callbacks = state.lock().callbacks.clone();
                 if display_changed {
-                    let callback = state.lock().display_changed_callback.take();
-                    if let Some(mut callback) = callback {
-                        callback();
-                        state
-                            .lock()
-                            .display_changed_callback
-                            .get_or_insert(callback);
-                    }
+                    callbacks.display_changed.with(|callback| callback());
                 }
                 if size_changed {
-                    let (size, scale, callback) = {
-                        let mut lock = state.lock();
-                        (
-                            lock.bounds.size,
-                            lock.scale_factor,
-                            lock.resize_callback.take(),
-                        )
+                    let (size, scale) = {
+                        let lock = state.lock();
+                        (lock.bounds.size, lock.scale_factor)
                     };
-                    if let Some(mut callback) = callback {
-                        callback(size, scale);
-                        state.lock().resize_callback.get_or_insert(callback);
-                    }
+                    callbacks.resize.with(|callback| callback(size, scale));
                 } else if origin_changed {
-                    let callback = state.lock().moved_callback.take();
-                    if let Some(mut callback) = callback {
-                        callback();
-                        state.lock().moved_callback.get_or_insert(callback);
-                    }
+                    callbacks.moved.with(|callback| callback());
                 }
             })
             .detach();
@@ -459,16 +399,8 @@ impl PlatformWindow for TestWindow {
             .unwrap_or_else(|| Bounds::new(Point::default(), state.bounds.size))
     }
 
-    fn on_visual_viewport_changed(&self, callback: Box<dyn FnMut()>) {
-        self.0.lock().visual_viewport_callback = Some(callback);
-    }
-
     fn insets(&self) -> WindowInsets {
         self.0.lock().insets.clone()
-    }
-
-    fn on_insets_changed(&self, callback: Box<dyn FnMut(WindowInsets)>) {
-        self.0.lock().insets_callback = Some(callback);
     }
 
     fn show_soft_keyboard(&self) {
@@ -659,21 +591,6 @@ impl PlatformWindow for TestWindow {
     }
 
     #[cfg(target_os = "macos")]
-    fn on_move_tab_to_new_window(&self, _callback: Box<dyn FnMut()>) {}
-
-    #[cfg(target_os = "macos")]
-    fn on_merge_all_windows(&self, _callback: Box<dyn FnMut()>) {}
-
-    #[cfg(target_os = "macos")]
-    fn on_select_previous_tab(&self, _callback: Box<dyn FnMut()>) {}
-
-    #[cfg(target_os = "macos")]
-    fn on_select_next_tab(&self, _callback: Box<dyn FnMut()>) {}
-
-    #[cfg(target_os = "macos")]
-    fn on_toggle_tab_bar(&self, _callback: Box<dyn FnMut()>) {}
-
-    #[cfg(target_os = "macos")]
     fn merge_all_windows(&self) {}
 
     #[cfg(target_os = "macos")]
@@ -738,52 +655,12 @@ impl PlatformWindow for TestWindow {
         }))
     }
 
-    fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
-        self.0.lock().request_frame_callback = Some(callback);
+    fn callbacks(&self) -> Rc<WindowCallbacks> {
+        self.0.lock().callbacks.clone()
     }
 
     fn schedule_frame(&self) {
         self.0.lock().frame_scheduled.set(true);
-    }
-
-    fn on_input(&self, callback: Box<dyn FnMut(crate::PlatformInput) -> DispatchEventResult>) {
-        self.0.lock().input_callback = Some(callback)
-    }
-
-    fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.0.lock().active_status_change_callback = Some(callback)
-    }
-
-    fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>) {
-        self.0.lock().visibility_callback = Some(callback);
-    }
-
-    fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.0.lock().hover_status_change_callback = Some(callback)
-    }
-
-    fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
-        self.0.lock().resize_callback = Some(callback)
-    }
-
-    fn on_moved(&self, callback: Box<dyn FnMut()>) {
-        self.0.lock().moved_callback = Some(callback)
-    }
-
-    fn on_display_changed(&self, callback: Box<dyn FnMut()>) {
-        self.0.lock().display_changed_callback = Some(callback)
-    }
-
-    fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
-        self.0.lock().should_close_handler = Some(callback);
-    }
-
-    fn on_close(&self, callback: Box<dyn FnOnce()>) {
-        self.0.lock().close_callback = Some(callback);
-    }
-
-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
-        self.0.lock().hit_test_window_control_callback = Some(callback);
     }
 
     /// Counts the view as attached without ever reading `_view`, so tests may
@@ -808,25 +685,6 @@ impl PlatformWindow for TestWindow {
 
     fn set_focused_native_view(&self, id: Option<NativeViewId>) {
         self.0.lock().focused_native_view = id;
-    }
-
-    fn on_key_down_before_native_view(&self, callback: Box<dyn FnMut(KeyDownEvent) -> bool>) {
-        self.0.lock().key_down_before_native_view_callback = Some(callback);
-    }
-
-    fn on_hit_test_native_view(
-        &self,
-        callback: Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>,
-    ) {
-        self.0.lock().hit_test_native_view_callback = Some(callback);
-    }
-
-    fn on_native_view_focused(&self, callback: Box<dyn FnMut(NativeViewId)>) {
-        self.0.lock().native_view_focused_callback = Some(callback);
-    }
-
-    fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
-        self.0.lock().appearance_change_callback = Some(callback);
     }
 
     fn draw_if_changed(&self, scene: &Scene) -> DrawOutcome {

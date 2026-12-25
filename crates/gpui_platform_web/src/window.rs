@@ -3,35 +3,19 @@ use crate::event_translation::{ClickState, TouchIds, ime_mirror_bounds};
 use crate::events::{EventListenerHandle, WebEventListeners, is_mac_platform};
 use crate::ime_mirror::ImeMirror;
 use crate::platform::WebWindowLifecycle;
-use crate::reentrant_slot::ReentrantSlot;
 use crate::viewport::WebViewport;
 use std::{cell::Cell, cell::RefCell, rc::Rc};
 
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, Decorations, DevicePixels, DispatchEventResult,
-    FrameRequestSource, GpuSpecs, Modifiers, MouseButton, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
-    RequestFrameOptions, ResizeEdge, Scene, Size, TextInputConfiguration, TextInputStateChange,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowInsets,
-    WindowParams, WindowVisibility, px,
+    AnyWindowHandle, Bounds, CallbackSlot, Capslock, Decorations, DevicePixels, FrameRequestSource,
+    GpuSpecs, Modifiers, MouseButton, Pixels, PlatformAtlas, PlatformDisplay, PlatformInputHandler,
+    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size,
+    TextInputConfiguration, TextInputStateChange, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowCallbacks, WindowControls, WindowInsets, WindowParams, WindowVisibility,
+    px,
 };
 use gpui_renderer_wgpu::{WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 use wasm_bindgen::prelude::*;
-
-#[derive(Default)]
-pub(crate) struct WebWindowCallbacks {
-    pub(crate) request_frame: ReentrantSlot<Box<dyn FnMut(RequestFrameOptions)>>,
-    pub(crate) input: ReentrantSlot<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
-    pub(crate) active_status_change: ReentrantSlot<Box<dyn FnMut(bool)>>,
-    pub(crate) visibility_change: ReentrantSlot<Box<dyn FnMut(WindowVisibility)>>,
-    pub(crate) hover_status_change: ReentrantSlot<Box<dyn FnMut(bool)>>,
-    pub(crate) resize: ReentrantSlot<Box<dyn FnMut(Size<Pixels>, f32)>>,
-    pub(crate) visual_viewport_changed: ReentrantSlot<Box<dyn FnMut()>>,
-    pub(crate) moved: ReentrantSlot<Box<dyn FnMut()>>,
-    pub(crate) should_close: ReentrantSlot<Box<dyn FnMut() -> bool>>,
-    pub(crate) close: ReentrantSlot<Box<dyn FnOnce()>>,
-    pub(crate) appearance_changed: ReentrantSlot<Box<dyn FnMut()>>,
-}
 
 pub(crate) struct WebWindowMutableState {
     pub(crate) renderer: WgpuRenderer,
@@ -39,7 +23,6 @@ pub(crate) struct WebWindowMutableState {
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) scale_factor: f32,
     pub(crate) max_texture_dimension: u32,
-    pub(crate) input_handler: ReentrantSlot<PlatformInputHandler>,
     pub(crate) is_fullscreen: bool,
     pub(crate) is_active: bool,
     pub(crate) visibility: WindowVisibility,
@@ -58,7 +41,8 @@ pub(crate) struct WebWindowInner {
     pub(crate) is_mac: bool,
     pub(crate) touch_input: bool,
     pub(crate) state: RefCell<WebWindowMutableState>,
-    pub(crate) callbacks: RefCell<WebWindowCallbacks>,
+    pub(crate) callbacks: Rc<WindowCallbacks>,
+    pub(crate) input_handler: CallbackSlot<PlatformInputHandler>,
     pub(crate) click_state: RefCell<ClickState>,
     pub(crate) touch_ids: RefCell<TouchIds>,
     pub(crate) pressed_button: Cell<Option<MouseButton>>,
@@ -195,7 +179,6 @@ impl WebWindow {
             bounds: initial_bounds,
             scale_factor: dpr,
             max_texture_dimension,
-            input_handler: ReentrantSlot::new(),
             is_fullscreen: false,
             is_active: document_is_active(&browser_window),
             visibility: document_visibility(&browser_window),
@@ -216,7 +199,8 @@ impl WebWindow {
             is_mac,
             touch_input,
             state: RefCell::new(mutable_state),
-            callbacks: RefCell::new(WebWindowCallbacks::default()),
+            callbacks: Rc::default(),
+            input_handler: CallbackSlot::default(),
             click_state: RefCell::new(ClickState::default()),
             touch_ids: RefCell::new(TouchIds::default()),
             pressed_button: Cell::new(None),
@@ -338,10 +322,10 @@ impl WebWindow {
                     s.scale_factor = dpr_f32;
                 }
                 // Still fire the callback so GPUI knows the window is gone.
-                inner.with_callback(
-                    |callbacks| &mut callbacks.resize,
-                    |callback| callback(Size::default(), dpr_f32),
-                );
+                inner
+                    .callbacks
+                    .resize
+                    .with(|callback| callback(Size::default(), dpr_f32));
                 return;
             }
 
@@ -381,27 +365,24 @@ impl WebWindow {
                 height: px(logical_height),
             };
 
-            inner.with_callback(
-                |callbacks| &mut callbacks.resize,
-                |callback| callback(new_size, dpr_f32),
-            );
+            inner
+                .callbacks
+                .resize
+                .with(|callback| callback(new_size, dpr_f32));
 
             // ResizeObserver runs after layout but before the browser paints.
             // Render synchronously here so the newly resized CSS canvas is
             // never presented with its previous backing image stretched into
             // the new viewport dimensions.
-            inner.with_callback(
-                |callbacks| &mut callbacks.request_frame,
-                |callback| {
-                    callback(RequestFrameOptions {
-                        bypass_inactive_throttling: false,
-                        require_presentation: true,
-                        force_render: true,
-                        signal_at: None,
-                        signal_source: FrameRequestSource::NativeCallback,
-                    })
-                },
-            );
+            inner.callbacks.request_frame.with(|callback| {
+                callback(RequestFrameOptions {
+                    bypass_inactive_throttling: false,
+                    require_presentation: true,
+                    force_render: true,
+                    signal_at: None,
+                    signal_source: FrameRequestSource::NativeCallback,
+                })
+            });
         })
     }
 }
@@ -422,45 +403,18 @@ impl WebWindowInner {
     }
 
     pub(crate) fn notify_viewport_changed(&self) {
-        self.with_callback(
-            |callbacks| &mut callbacks.visual_viewport_changed,
-            |callback| callback(),
-        );
+        self.callbacks
+            .visual_viewport_changed
+            .with(|callback| callback());
     }
 
     pub(crate) fn refresh_active_status(&self) {
         let active = document_is_active(&self.browser_window);
         if std::mem::replace(&mut self.state.borrow_mut().is_active, active) != active {
-            self.with_callback(
-                |callbacks| &mut callbacks.active_status_change,
-                |callback| callback(active),
-            );
+            self.callbacks
+                .active_status_change
+                .with(|callback| callback(active));
         }
-    }
-
-    /// Invokes a registered callback with take/call/restore semantics.
-    ///
-    /// The callback is removed from the slot for the duration of the call, so
-    /// the `RefCell` is not borrowed while user code runs: a callback that
-    /// re-enters the platform window (dispatching input, registering
-    /// handlers) would otherwise panic with a `BorrowMutError`. A re-entrant
-    /// invocation of the same callback finds the slot empty and is a no-op.
-    /// If the slot is replaced during the call, the checked-out callback is
-    /// dropped instead of overwriting the updated slot.
-    pub(crate) fn with_callback<C, R>(
-        &self,
-        select: impl Fn(&mut WebWindowCallbacks) -> &mut ReentrantSlot<C>,
-        invoke: impl FnOnce(&mut C) -> R,
-    ) -> Option<R> {
-        ReentrantSlot::with_in(&self.callbacks, select, invoke)
-    }
-
-    fn set_callback<C>(
-        &self,
-        select: impl FnOnce(&mut WebWindowCallbacks) -> &mut ReentrantSlot<C>,
-        callback: C,
-    ) {
-        ReentrantSlot::set_in(&self.callbacks, select, callback);
     }
 
     fn create_raf_closure(self: &Rc<Self>) -> Closure<dyn FnMut()> {
@@ -471,18 +425,15 @@ impl WebWindowInner {
             // (e.g. views invalidated during draw) schedule the next request
             // instead of being swallowed.
             this.raf_id.set(None);
-            this.with_callback(
-                |callbacks| &mut callbacks.request_frame,
-                |callback| {
-                    callback(RequestFrameOptions {
-                        bypass_inactive_throttling: false,
-                        require_presentation: false,
-                        force_render: this.redraw_requested.take(),
-                        signal_at: None,
-                        signal_source: FrameRequestSource::NativeCallback,
-                    })
-                },
-            );
+            this.callbacks.request_frame.with(|callback| {
+                callback(RequestFrameOptions {
+                    bypass_inactive_throttling: false,
+                    require_presentation: false,
+                    force_render: this.redraw_requested.take(),
+                    signal_at: None,
+                    signal_source: FrameRequestSource::NativeCallback,
+                })
+            });
         });
 
         let js_func: js_sys::Function =
@@ -555,10 +506,9 @@ impl WebWindowInner {
                 };
                 this.refresh_active_status();
                 if visibility_changed {
-                    this.with_callback(
-                        |callbacks| &mut callbacks.visibility_change,
-                        |callback| callback(visibility),
-                    );
+                    this.callbacks
+                        .visibility_change
+                        .with(|callback| callback(visibility));
                 }
             },
         ))
@@ -588,7 +538,7 @@ impl WebWindowInner {
         &self,
         f: impl FnOnce(&mut PlatformInputHandler) -> R,
     ) -> Option<R> {
-        ReentrantSlot::with_in(&self.state, |state| &mut state.input_handler, f)
+        self.input_handler.with(f)
     }
 
     /// Moves the hidden input element to the caret of the composition in progress.
@@ -626,10 +576,9 @@ impl WebWindowInner {
             mql.as_ref(),
             "change",
             move |_event: JsValue| {
-                this.with_callback(
-                    |callbacks| &mut callbacks.appearance_changed,
-                    |callback| callback(),
-                );
+                this.callbacks
+                    .appearance_changed
+                    .with(|callback| callback());
             },
         ))
     }
@@ -810,15 +759,11 @@ impl PlatformWindow for WebWindow {
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
-        ReentrantSlot::set_in(
-            &self.inner.state,
-            |state| &mut state.input_handler,
-            input_handler,
-        );
+        self.inner.input_handler.set(input_handler);
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
-        ReentrantSlot::take_in(&self.inner.state, |state| &mut state.input_handler)
+        self.inner.input_handler.take()
     }
 
     fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {
@@ -870,11 +815,6 @@ impl PlatformWindow for WebWindow {
 
     fn prepare_frame(&self) -> bool {
         self.inner.sample_viewport()
-    }
-
-    fn on_visual_viewport_changed(&self, callback: Box<dyn FnMut()>) {
-        self.inner
-            .set_callback(|callbacks| &mut callbacks.visual_viewport_changed, callback);
     }
 
     fn insets(&self) -> WindowInsets {
@@ -1020,57 +960,8 @@ impl PlatformWindow for WebWindow {
         }))
     }
 
-    fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
-        self.inner
-            .set_callback(|callbacks| &mut callbacks.request_frame, callback);
-    }
-
-    fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
-        self.inner
-            .set_callback(|callbacks| &mut callbacks.input, callback);
-    }
-
-    fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.inner
-            .set_callback(|callbacks| &mut callbacks.active_status_change, callback);
-    }
-
-    fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>) {
-        self.inner
-            .set_callback(|callbacks| &mut callbacks.visibility_change, callback);
-    }
-
-    fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.inner
-            .set_callback(|callbacks| &mut callbacks.hover_status_change, callback);
-    }
-
-    fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
-        self.inner
-            .set_callback(|callbacks| &mut callbacks.resize, callback);
-    }
-
-    fn on_moved(&self, callback: Box<dyn FnMut()>) {
-        self.inner
-            .set_callback(|callbacks| &mut callbacks.moved, callback);
-    }
-
-    // The browser is the only display, and it never changes.
-    fn on_display_changed(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
-        self.inner
-            .set_callback(|callbacks| &mut callbacks.should_close, callback);
-    }
-
-    fn on_close(&self, callback: Box<dyn FnOnce()>) {
-        self.inner
-            .set_callback(|callbacks| &mut callbacks.close, callback);
-    }
-
-    fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
-        self.inner
-            .set_callback(|callbacks| &mut callbacks.appearance_changed, callback);
+    fn callbacks(&self) -> Rc<WindowCallbacks> {
+        self.inner.callbacks.clone()
     }
 
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
