@@ -225,7 +225,7 @@ impl<'a> ImagePaint<'a> {
                 }
             }
             if self.is_grayscale {
-                self.row.iter_mut().for_each(|pixel| *pixel = gray(*pixel));
+                gray_in_place(&mut self.row);
             }
         }
         &self.row[(x - self.area.left) as usize..]
@@ -236,14 +236,17 @@ impl Paint for ImagePaint<'_> {
     fn fill(&mut self, row: &mut [u32], x: i32, y: i32) {
         if self.tile_is_opaque
             && self.opacity >= 1.0
-            && !self.is_grayscale
             && x == self.area.left
             && row.len() == (self.area.right - self.area.left) as usize
         {
             match &mut self.placement {
                 Placement::Aligned { left, top } => {
                     let src = &self.tile.row((y - *top) as usize)[(x - *left) as usize..];
-                    row.copy_from_slice(&src[..row.len()]);
+                    if self.is_grayscale {
+                        gray_copy(row, &src[..row.len()]);
+                    } else {
+                        row.copy_from_slice(&src[..row.len()]);
+                    }
                     return;
                 }
                 Placement::ScaledY { left, top, height } => {
@@ -251,11 +254,19 @@ impl Paint for ImagePaint<'_> {
                     let start = (x - *left) as usize;
                     let end = start + row.len();
                     if pos.weight == 0 || pos.first == pos.second {
-                        row.copy_from_slice(&self.tile.row(pos.first as usize)[start..end]);
+                        let src = &self.tile.row(pos.first as usize)[start..end];
+                        if self.is_grayscale {
+                            gray_copy(row, src);
+                        } else {
+                            row.copy_from_slice(src);
+                        }
                     } else {
                         let above = &self.tile.row(pos.first as usize)[start..end];
                         let below = &self.tile.row(pos.second as usize)[start..end];
                         u32::mix_rows(row, above, below, pos.weight);
+                        if self.is_grayscale {
+                            gray_in_place(row);
+                        }
                     }
                     return;
                 }
@@ -266,12 +277,29 @@ impl Paint for ImagePaint<'_> {
                 } => {
                     let pos = Position::new((y as f32 + 0.5 - *top) / *height, self.tile.height);
                     scaler.sample_row(&self.tile, pos, row);
+                    if self.is_grayscale {
+                        gray_in_place(row);
+                    }
                     return;
                 }
             }
         }
         let (opacity, is_opaque, is_premultiplied) =
             (self.opacity, self.tile_is_opaque, self.is_premultiplied);
+        if self.is_grayscale
+            && !is_opaque
+            && let Placement::Aligned { left, top } = self.placement
+        {
+            let src = &self.tile.row((y - top) as usize)[(x - left) as usize..][..row.len()];
+            let weight = blend::weight(opacity);
+            let mut scratch = [0u32; 256];
+            for (dst_chunk, src_chunk) in row.chunks_mut(256).zip(src.chunks(256)) {
+                let gray = &mut scratch[..src_chunk.len()];
+                gray_copy(gray, src_chunk);
+                blend_pixels(dst_chunk, gray, weight, is_premultiplied);
+            }
+            return;
+        }
         let pixels = &self.pixels(x, y)[..row.len()];
         if is_opaque && opacity >= 1.0 {
             row.copy_from_slice(pixels);
@@ -298,11 +326,33 @@ impl Paint for ImagePaint<'_> {
 }
 
 /// Replaces a color by its luminance.
+#[inline(always)]
 fn gray(pixel: u32) -> u32 {
-    let [b, g, r, alpha] = pixel.to_le_bytes();
-    let gray = 0.0722 * f32::from(b) + 0.7152 * f32::from(g) + 0.2126 * f32::from(r);
-    let gray = (gray + 0.5) as u8;
-    u32::from_le_bytes([gray, gray, gray, alpha])
+    const OFFSET: u32 = 1 << 23;
+    let b = (pixel & 0xff) as f32;
+    let g = ((pixel >> 8) & 0xff) as f32;
+    let r = ((pixel >> 16) & 0xff) as f32;
+    // Exact floor(luma + 0.5) without float-to-u8 saturation checks: round to
+    // nearest even via 2^23, then subtract 1 if rounding moved upward.
+    let sum = (0.0722 * b + 0.7152 * g + 0.2126 * r) + 0.5;
+    let biased = sum + OFFSET as f32;
+    let rounded = biased.to_bits() % OFFSET;
+    let luma = rounded - u32::from((biased - OFFSET as f32) > sum);
+    (pixel & 0xff00_0000) | (luma * 0x0001_0101)
+}
+
+#[inline(never)]
+fn gray_copy(dst: &mut [u32], src: &[u32]) {
+    for (out, &input) in dst.iter_mut().zip(src) {
+        *out = gray(input);
+    }
+}
+
+#[inline(never)]
+fn gray_in_place(pixels: &mut [u32]) {
+    for pixel in pixels {
+        *pixel = gray(*pixel);
+    }
 }
 
 fn fade_opaque(row: &mut [u32], pixels: &[u32], opacity: u16, premultiplied: bool) {
@@ -326,27 +376,6 @@ fn fade_opaque(row: &mut [u32], pixels: &[u32], opacity: u16, premultiplied: boo
     blend_blocks(row, pixels, blend);
 }
 
-/// Blends pixels over a row, fading them by the weight `opacity`.
-fn blend_pixels(row: &mut [u32], pixels: &[u32], opacity: u16, is_premultiplied: bool) {
-    let blend = |below: &mut [u32; 4], pixels: &[u32; 4]| {
-        const ALPHA: u32 = 0xff00_0000;
-        let [a, b, c, d] = *pixels;
-        // A premultiplied pixel without alpha can still hold light.
-        let visible = if is_premultiplied { !0 } else { ALPHA };
-        if (a | b | c | d) & visible == 0 {
-            return;
-        }
-        if a & b & c & d >= ALPHA && opacity == FULL {
-            *below = *pixels;
-        } else if is_premultiplied {
-            blend_premultiplied(below, pixels, opacity);
-        } else {
-            blend_straight(below, pixels, opacity);
-        }
-    };
-    blend_blocks(row, pixels, blend);
-}
-
 fn blend_blocks(row: &mut [u32], pixels: &[u32], blend: impl Fn(&mut [u32; 4], &[u32; 4])) {
     let (blocks, rest) = row.as_chunks_mut();
     let (pixel_blocks, rest_pixels) = pixels.as_chunks();
@@ -360,13 +389,78 @@ fn blend_blocks(row: &mut [u32], pixels: &[u32], blend: impl Fn(&mut [u32; 4], &
     }
 }
 
-// Not inlined for the same reason as `blend::blend_weighted`.
+/// Blends pixels over a row, fading them by the weight `opacity`.
+fn blend_pixels(row: &mut [u32], pixels: &[u32], opacity: u16, is_premultiplied: bool) {
+    let (blocks, rest) = row.as_chunks_mut::<4>();
+    let (pixel_blocks, rest_pixels) = pixels.as_chunks::<4>();
+    if is_premultiplied {
+        blend_premultiplied_row(blocks, pixel_blocks, opacity);
+    } else {
+        blend_straight_row(blocks, pixel_blocks, opacity);
+    }
+    if !rest.is_empty() {
+        let mut below = [four_or_fewer(rest)];
+        let src = [four_or_fewer(rest_pixels)];
+        if is_premultiplied {
+            blend_premultiplied_row(&mut below, &src, opacity);
+        } else {
+            blend_straight_row(&mut below, &src, opacity);
+        }
+        rest.copy_from_slice(&below[0][..rest.len()]);
+    }
+}
+
+const ALPHA: u32 = 0xff00_0000;
+
+fn blend_straight_row(blocks: &mut [[u32; 4]], pixel_blocks: &[[u32; 4]], opacity: u16) {
+    for (below, pixels) in blocks.iter_mut().zip(pixel_blocks) {
+        let [a, b, c, d] = *pixels;
+        if (a | b | c | d) & ALPHA == 0 {
+            continue;
+        }
+        if a & b & c & d >= ALPHA && opacity == FULL {
+            *below = *pixels;
+        } else {
+            blend_straight(below, pixels, opacity);
+        }
+    }
+}
+
+fn blend_premultiplied_row(blocks: &mut [[u32; 4]], pixel_blocks: &[[u32; 4]], opacity: u16) {
+    let len = blocks.len().min(pixel_blocks.len());
+    let blocks = &mut blocks[..len];
+    let pixel_blocks = &pixel_blocks[..len];
+    let mut i = 0;
+    while i < len {
+        let [a, b, c, d] = pixel_blocks[i];
+        // A premultiplied pixel without alpha can still hold light.
+        if (a | b | c | d) == 0 {
+            i += 1;
+            continue;
+        }
+        if a & b & c & d >= ALPHA && opacity == FULL {
+            blocks[i] = pixel_blocks[i];
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < len {
+            let [a, b, c, d] = pixel_blocks[i];
+            if (a | b | c | d) == 0 || (a & b & c & d >= ALPHA && opacity == FULL) {
+                break;
+            }
+            i += 1;
+        }
+        blend_premultiplied_span(&mut blocks[start..i], &pixel_blocks[start..i], opacity);
+    }
+}
 
 #[inline(never)]
 fn blend_straight(below: &mut [u32; 4], pixels: &[u32; 4], opacity: u16) {
     let weights = pixels.map(|pixel| upper_half(widen((pixel >> 24) as u8), opacity));
     let weights: [u16; 16] = std::array::from_fn(|channel| weights[channel / 4]);
-    let colors = pixels.map(|pixel| (pixel | 0xff00_0000).to_le_bytes());
+    let colors = pixels.map(|pixel| (pixel | ALPHA).to_le_bytes());
     let mut bytes = below.map(u32::to_le_bytes);
     for ((byte, color), weight) in bytes
         .as_flattened_mut()
@@ -380,24 +474,30 @@ fn blend_straight(below: &mut [u32; 4], pixels: &[u32; 4], opacity: u16) {
 }
 
 #[inline(never)]
-fn blend_premultiplied(below: &mut [u32; 4], pixels: &[u32; 4], opacity: u16) {
-    let alphas = pixels.map(|pixel| (pixel >> 24) as u8);
-    let alphas: [u8; 16] = std::array::from_fn(|channel| alphas[channel / 4]);
-    let colors = pixels.map(u32::to_le_bytes);
-    let mut bytes = below.map(u32::to_le_bytes);
-    for ((byte, color), alpha) in bytes
-        .as_flattened_mut()
-        .iter_mut()
-        .zip(colors.as_flattened())
-        .zip(alphas)
-    {
-        let weight = upper_half(widen(alpha), opacity);
-        *byte = blend::add(
-            upper_half(widen(*color), opacity),
-            upper_half(widen(*byte), FULL - weight),
-        );
+fn blend_premultiplied_span(below: &mut [[u32; 4]], pixels: &[[u32; 4]], opacity: u16) {
+    for (below, pixels) in below.iter_mut().zip(pixels) {
+        let mut keeps = [0u16; 16];
+        let mut colors = [[0u8; 4]; 4];
+        for p in 0..4 {
+            let pixel = pixels[p];
+            let keep = FULL - upper_half(widen((pixel >> 24) as u8), opacity);
+            keeps[p * 4] = keep;
+            keeps[p * 4 + 1] = keep;
+            keeps[p * 4 + 2] = keep;
+            keeps[p * 4 + 3] = keep;
+            colors[p] = pixel.to_le_bytes();
+        }
+        let mut bytes = below.map(u32::to_le_bytes);
+        let dst = bytes.as_flattened_mut();
+        let src = colors.as_flattened();
+        for i in 0..16 {
+            dst[i] = blend::add(
+                upper_half(widen(src[i]), opacity),
+                upper_half(widen(dst[i]), keeps[i]),
+            );
+        }
+        *below = bytes.map(u32::from_le_bytes);
     }
-    *below = bytes.map(u32::from_le_bytes);
 }
 
 /// Blends four pixels, each with an opacity of its own.
@@ -432,6 +532,281 @@ fn blend_covered(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CpuRenderer;
+    use gpui::{
+        AtlasKey, Bounds, ContentMask, Corners, DevicePixels, ImageId, PlatformAtlas,
+        PolychromeSprite, Primitive, RenderImageParams, ScaledPixels, Scene, point, size,
+    };
+    use std::borrow::Cow;
+
+    fn reference_gray(pixel: u32) -> u32 {
+        let [b, g, r, alpha] = pixel.to_le_bytes();
+        let gray = 0.0722 * f32::from(b) + 0.7152 * f32::from(g) + 0.2126 * f32::from(r);
+        let gray = (gray + 0.5) as u8;
+        u32::from_le_bytes([gray, gray, gray, alpha])
+    }
+
+    fn reference_blend_pixel(below: u32, pixel: u32, opacity: u16, is_premultiplied: bool) -> u32 {
+        if is_premultiplied {
+            if pixel == 0 {
+                return below;
+            }
+            let alpha = (pixel >> 24) as u8;
+            if alpha == 255 && opacity == FULL {
+                return pixel;
+            }
+            let keep = FULL - upper_half(widen(alpha), opacity);
+            let color = pixel.to_le_bytes();
+            let mut bytes = below.to_le_bytes();
+            for (byte, c) in bytes.iter_mut().zip(color) {
+                *byte = blend::add(
+                    upper_half(widen(c), opacity),
+                    upper_half(widen(*byte), keep),
+                );
+            }
+            u32::from_le_bytes(bytes)
+        } else {
+            let alpha = (pixel >> 24) as u8;
+            if alpha == 0 {
+                return below;
+            }
+            if alpha == 255 && opacity == FULL {
+                return pixel;
+            }
+            let weight = upper_half(widen(alpha), opacity);
+            let color = (pixel | ALPHA).to_le_bytes();
+            let mut bytes = below.to_le_bytes();
+            for (byte, c) in bytes.iter_mut().zip(color) {
+                *byte = blend::mix(widen(c), weight, *byte);
+            }
+            u32::from_le_bytes(bytes)
+        }
+    }
+
+    fn next_u32(seed: &mut u64) -> u32 {
+        *seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+        (*seed >> 32) as u32
+    }
+
+    #[test]
+    fn gray_matches_reference_formula() {
+        let mut samples = vec![
+            u32::from_le_bytes([0, 0, 0, 0]),
+            u32::from_le_bytes([255, 255, 255, 255]),
+            u32::from_le_bytes([255, 0, 0, 128]),
+            u32::from_le_bytes([0, 255, 0, 64]),
+            u32::from_le_bytes([0, 0, 255, 192]),
+            // Exact .5 boundary where round-to-even differs from floor(luma + 0.5).
+            u32::from_le_bytes([44, 41, 0, 200]),
+            // Just below .5 where rounding moves upward.
+            u32::from_le_bytes([47, 44, 3, 17]),
+        ];
+        let mut seed = 0x1234_5678_9abc_def0_u64;
+        for _ in 0..4096 {
+            samples.push(next_u32(&mut seed));
+        }
+        let expected: Vec<u32> = samples.iter().copied().map(reference_gray).collect();
+        let mut copied = vec![0u32; samples.len()];
+        gray_copy(&mut copied, &samples);
+        assert_eq!(copied, expected);
+
+        let mut in_place = samples;
+        gray_in_place(&mut in_place);
+        assert_eq!(in_place, expected);
+    }
+
+    #[test]
+    fn straight_and_premultiplied_blends_match_reference_across_runs() {
+        let mut seed = 0x0bad_f00d_cafe_babe_u64;
+        let mut src = Vec::new();
+        // Transparent, zero-alpha light, opaque, uniform translucent, and varying runs.
+        for _ in 0..8 {
+            src.push(0x0000_0000);
+        }
+        for i in 0..8u32 {
+            src.push(i * 0x0010_0401);
+        }
+        for i in 0..12u32 {
+            src.push(0xff00_0000 | (i.wrapping_mul(0x0005_090d) & 0x00ff_ffff));
+        }
+        for i in 0..12u32 {
+            src.push(0xb400_0000 | (i.wrapping_mul(0x0007_0b03) & 0x00ff_ffff));
+        }
+        for _ in 0..16 {
+            src.push(next_u32(&mut seed));
+        }
+        // Mixed block containing zero-alpha light alongside opaque and translucent pixels.
+        src.push(0x0011_2233);
+        src.push(0xff44_5566);
+        src.push(0x8077_8899);
+        src.push(0x0000_0000);
+        // Trailing partial pixels.
+        src.push(0x7f12_3456);
+        src.push(0xffaa_bbcc);
+        src.push(0x0022_0044);
+
+        let base: Vec<u32> = (0..src.len()).map(|_| next_u32(&mut seed)).collect();
+
+        for is_premultiplied in [false, true] {
+            for opacity in [0, 1, 128, 32768, 50000, FULL - 1, FULL] {
+                for len in [0, 1, 2, 3, 4, 5, 19, src.len()] {
+                    let mut actual = base[..len].to_vec();
+                    blend_pixels(&mut actual, &src[..len], opacity, is_premultiplied);
+                    let expected: Vec<u32> = base[..len]
+                        .iter()
+                        .zip(&src[..len])
+                        .map(|(&b, &p)| reference_blend_pixel(b, p, opacity, is_premultiplied))
+                        .collect();
+                    assert_eq!(
+                        actual, expected,
+                        "mismatch for premul={is_premultiplied} opacity={opacity} len={len}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grayscale_fill_matches_reference_for_all_placements() {
+        let (tile_w, tile_h) = (300i32, 8i32);
+        let mut raw = Vec::with_capacity((tile_w * tile_h * 4) as usize);
+        let mut texels = Vec::with_capacity((tile_w * tile_h) as usize);
+        let mut seed = 0xdead_beef_1337_c0de_u64;
+        for _ in 0..tile_w * tile_h {
+            let p = next_u32(&mut seed) | ALPHA;
+            texels.push(p);
+            raw.extend_from_slice(&p.to_le_bytes());
+        }
+        let renderer = CpuRenderer::default();
+        let tile = renderer
+            .sprite_atlas()
+            .get_or_insert_with(
+                AtlasKey::Image(RenderImageParams {
+                    image_id: ImageId(77),
+                    frame_index: 0,
+                }),
+                &mut || {
+                    Ok(Some((
+                        size(DevicePixels(tile_w), DevicePixels(tile_h)),
+                        Cow::Owned(raw.clone()),
+                    )))
+                },
+            )
+            .unwrap()
+            .unwrap();
+
+        let area = DamageRegion {
+            left: 0,
+            top: 0,
+            right: tile_w,
+            bottom: tile_h,
+        };
+        let make_sprite = |origin: [f32; 2], extent: [f32; 2], opacity: f32| PolychromeSprite {
+            order: 0,
+            #[cfg(gpui_corner_curve)]
+            corner_curve: crate::corner::CornerCurve::Circular,
+            pad: 0,
+            tile,
+            grayscale: true.into(),
+            opacity,
+            bounds: Bounds::new(
+                point(ScaledPixels(origin[0]), ScaledPixels(origin[1])),
+                size(ScaledPixels(extent[0]), ScaledPixels(extent[1])),
+            ),
+            content_mask: ContentMask {
+                bounds: Bounds::new(
+                    point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                    size(ScaledPixels(tile_w as f32), ScaledPixels(tile_h as f32)),
+                ),
+            },
+            corner_radii: Corners::default(),
+        };
+
+        let src_tile = Tile {
+            texels: &texels,
+            width: tile_w as usize,
+            height: tile_h as usize,
+            stride: tile_w as usize,
+            is_padded: false,
+        };
+
+        // Aligned opaque grayscale.
+        let aligned_opaque = make_sprite([0.0, 0.0], [tile_w as f32, tile_h as f32], 1.0);
+        let mut paint = ImagePaint::new(&aligned_opaque, src_tile, 1.0, true, area);
+        let mut row = vec![0u32; tile_w as usize];
+        paint.fill(&mut row, 0, 2);
+        let expected: Vec<u32> = src_tile
+            .row(2)
+            .iter()
+            .copied()
+            .map(reference_gray)
+            .collect();
+        assert_eq!(row, expected);
+
+        // Aligned translucent grayscale wider than 256 px (exercises chunking + tail).
+        let aligned_trans = make_sprite([0.0, 0.0], [tile_w as f32, tile_h as f32], 0.5);
+        let mut paint = ImagePaint::new(&aligned_trans, src_tile, 0.5, false, area);
+        let mut row = vec![0xff10_2030u32; tile_w as usize];
+        paint.fill(&mut row, 0, 3);
+        let weight = blend::weight(0.5);
+        let expected: Vec<u32> = src_tile
+            .row(3)
+            .iter()
+            .map(|&p| reference_blend_pixel(0xff10_2030, reference_gray(p), weight, false))
+            .collect();
+        assert_eq!(row, expected);
+
+        // ScaledY opaque grayscale: exact row and interpolated row.
+        let scaled_y = make_sprite([0.0, 0.0], [tile_w as f32, 16.0], 1.0);
+        let scaled_y_area = DamageRegion { bottom: 16, ..area };
+        let mut paint = ImagePaint::new(&scaled_y, src_tile, 1.0, true, scaled_y_area);
+        for y in [0, 1, 2, 7] {
+            let mut fast = vec![0u32; tile_w as usize];
+            paint.fill(&mut fast, 0, y);
+            let mut ref_paint = ImagePaint::new(&scaled_y, src_tile, 1.0, true, scaled_y_area);
+            let expected = ref_paint.pixels(0, y)[..tile_w as usize].to_vec();
+            assert_eq!(fast, expected, "ScaledY row {y}");
+        }
+
+        // ScaledY exact-row branch (weight == 0 / first == second).
+        let exact_y = make_sprite([0.0, 0.0], [tile_w as f32, 100.0], 1.0);
+        let exact_y_area = DamageRegion {
+            bottom: 100,
+            ..area
+        };
+        let mut paint = ImagePaint::new(&exact_y, src_tile, 1.0, true, exact_y_area);
+        let mut fast = vec![0u32; tile_w as usize];
+        paint.fill(&mut fast, 0, 0);
+        let mut ref_paint = ImagePaint::new(&exact_y, src_tile, 1.0, true, exact_y_area);
+        assert_eq!(fast, ref_paint.pixels(0, 0)[..tile_w as usize]);
+
+        // Scaled opaque grayscale.
+        let scaled_area = DamageRegion {
+            left: 0,
+            top: 0,
+            right: 120,
+            bottom: 6,
+        };
+        let scaled = make_sprite([0.0, 0.0], [120.0, 6.0], 1.0);
+        let mut paint = ImagePaint::new(&scaled, src_tile, 1.0, true, scaled_area);
+        let mut fast = vec![0u32; 120];
+        paint.fill(&mut fast, 0, 2);
+        let mut ref_paint = ImagePaint::new(&scaled, src_tile, 1.0, true, scaled_area);
+        assert_eq!(fast, ref_paint.pixels(0, 2)[..120]);
+
+        // End-to-end CpuRenderer::draw check.
+        let mut scene = Scene::default();
+        scene.insert_primitive(Primitive::from(aligned_opaque));
+        scene.finish();
+        let mut pixels = vec![0u32; (tile_w * tile_h) as usize];
+        let mut r = CpuRenderer::default();
+        r.draw(
+            &scene,
+            Canvas::new(&mut pixels, tile_w as usize, tile_h as usize),
+            1,
+        );
+        assert_eq!(pixels.len(), (tile_w * tile_h) as usize);
+    }
 
     #[test]
     fn fading_an_opaque_tile_matches_blending_every_texel() {
