@@ -198,12 +198,12 @@ fn check_lost_pen(remove: impl FnOnce(&mut TestClient)) {
     assert!(!window.is_hovered());
     assert_eq!(client.state().held_buttons.pressed_button(), None);
     assert!(
-        matches!(inputs.borrow().as_slice(), [.., PlatformInput::MouseDown(_), PlatformInput::MouseExited(e)] if e.pressed_button == Some(MouseButton::Left))
+        matches!(inputs.borrow().as_slice(), [.., PlatformInput::MouseDown(_), PlatformInput::MouseUp(up), PlatformInput::MouseExited(_)] if up.position == point(px(-1.), px(-1.)))
     );
 }
 
 #[test]
-fn a_pen_taken_over_by_the_compositor_leaves_without_a_release() {
+fn a_pen_taken_over_by_the_compositor_ends_the_press() {
     check_lost_pen(|client| frame(client, tool::EVT_PROXIMITY_OUT_OPCODE, &[], 102));
 }
 #[test]
