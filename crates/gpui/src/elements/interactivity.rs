@@ -5417,11 +5417,11 @@ impl ScrollAnchor {
                 (state.inner_bounds().origin - *this.last_origin.borrow()).map(PrecisePixels::from);
             let mut offset = state.offset.borrow_mut();
             let previous = *offset;
-            // The user has no way to scroll an axis with visible overflow back.
-            if state.overflow.x != Overflow::Visible {
+            // The user has no way to scroll an axis with visible or clipped overflow back.
+            if allows_programmatic_scroll(state.overflow.x) {
                 offset.x = target.x;
             }
-            if state.overflow.y != Overflow::Visible {
+            if allows_programmatic_scroll(state.overflow.y) {
                 offset.y = target.y;
             }
             // Drawing clamps the offset. A target past the end must not redraw
@@ -5899,9 +5899,8 @@ impl ScrollHandle {
                         }
                     }
                     // As in CSS, an app can't scroll clipped content.
-                    ScrollStrategy::Top if state.overflow.y == Overflow::Clip => {}
                     ScrollStrategy::Top => {
-                        if state.overflow.y != Overflow::Visible {
+                        if allows_programmatic_scroll(state.overflow.y) {
                             scroll_offset.y = viewport.top() - bounds.top();
                         }
                     }
