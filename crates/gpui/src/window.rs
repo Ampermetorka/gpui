@@ -1043,9 +1043,10 @@ impl TextStyleStack {
         self.refinements.push(style);
     }
 
-    fn pop(&mut self) {
-        self.refinements.pop();
+    fn pop(&mut self) -> Option<TextStyleRefinement> {
+        let popped = self.refinements.pop();
         self.resolved.get_mut().truncate(self.refinements.len());
+        popped
     }
 
     fn clear(&mut self) {
