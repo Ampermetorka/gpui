@@ -144,36 +144,98 @@ impl CornerShape {
             CornerCurve::Continuous => self.radius * CONTINUOUS_CORNER_REACH,
         }
     }
+}
 
-    /// How a pixel is covered whose center is this far inside the left and the upper edge.
-    fn cover(&self, inside: [f32; 2]) -> Cover {
+/// Row-invariant values for evaluating pixel coverage along one horizontal row of a corner.
+struct RowShape<'a> {
+    shape: &'a CornerShape,
+    from_corner_y: f32,
+    from_middle_y: f32,
+    is_continuous: bool,
+    reach: f32,
+    y_near_corner: bool,
+    border_y: f32,
+    inner_y: f32,
+    is_hard: bool,
+    y_outer_sq: f32,
+    outer_y: (f32, f32),
+    inner_y_axis: (f32, f32),
+}
+
+impl<'a> RowShape<'a> {
+    #[inline(always)]
+    fn new(shape: &'a CornerShape, inside_y: f32) -> Self {
+        let from_corner_y = -inside_y;
+        let radius = shape.radius;
+        let from_middle_y = from_corner_y + radius;
+        let is_continuous = shape.curve == CornerCurve::Continuous && radius > 0.0;
+        let reach = if is_continuous { shape.reach() } else { radius };
+        let y_near_corner = from_corner_y >= -reach;
+        let to_opposite_y = 2.0 * shape.half_size[1] - inside_y;
+        let (border_y, inner_y) = if is_opposite_deeper(
+            [inside_y, to_opposite_y],
+            [shape.border[1], shape.opposite[1]],
+        ) {
+            let border = inner_edge(shape.opposite[1]);
+            (border, border - to_opposite_y)
+        } else {
+            let border = inner_edge(shape.border[1]);
+            (border, border - inside_y)
+        };
+        let is_hard = shape.has_border || shape.edges == StraightEdges::Hard;
+        let y_outer_pos = from_middle_y.max(0.0);
+        let y_outer_sq = y_outer_pos * y_outer_pos;
+        let outer_y = if is_continuous {
+            continuous_axis(from_corner_y, shape.half_size[1], radius)
+        } else {
+            (0.0, 0.0)
+        };
+        let inner_y_axis = if is_continuous && shape.has_border {
+            continuous_axis(inner_y, shape.half_size[1] - border_y, radius - border_y)
+        } else {
+            (0.0, 0.0)
+        };
+        Self {
+            shape,
+            from_corner_y,
+            from_middle_y,
+            is_continuous,
+            reach,
+            y_near_corner,
+            border_y,
+            inner_y,
+            is_hard,
+            y_outer_sq,
+            outer_y,
+            inner_y_axis,
+        }
+    }
+
+    /// How a pixel is covered whose center is `inside_x` inside the left edge.
+    #[inline(always)]
+    fn cover(&self, inside_x: f32) -> Cover {
+        let shape = self.shape;
         // From here on everything is mirrored to the bottom right, as in the shaders of
         // `gpui_renderer_wgpu`.
-        let from_corner = inside.map(|distance| -distance);
-        let radius = self.radius;
-        let from_middle = from_corner.map(|distance| distance + radius);
-        let is_continuous = self.curve == CornerCurve::Continuous && radius > 0.0;
-        let reach = if is_continuous { self.reach() } else { radius };
-        let is_near_corner = from_corner.iter().all(|distance| *distance >= -reach);
+        let from_corner_x = -inside_x;
+        let radius = shape.radius;
+        let from_middle_x = from_corner_x + radius;
+        let is_near_corner = from_corner_x >= -self.reach && self.y_near_corner;
 
-        let [(border_x, inner_x), (border_y, inner_y)] = [0, 1].map(|axis| {
-            let to_opposite = 2.0 * self.half_size[axis] - inside[axis];
-            if is_opposite_deeper(
-                [inside[axis], to_opposite],
-                [self.border[axis], self.opposite[axis]],
-            ) {
-                let border = inner_edge(self.opposite[axis]);
-                (border, border - to_opposite)
-            } else {
-                let border = inner_edge(self.border[axis]);
-                (border, border - inside[axis])
-            }
-        });
-        let border = [border_x, border_y];
-        let from_inner_corner = [inner_x, inner_y];
-        let past_border = -from_inner_corner[0].max(from_inner_corner[1]);
-        let is_hard = self.has_border || self.edges == StraightEdges::Hard;
-        if is_hard && past_border > 0.5 && !is_near_corner {
+        let to_opposite_x = 2.0 * shape.half_size[0] - inside_x;
+        let (border_x, inner_x) = if is_opposite_deeper(
+            [inside_x, to_opposite_x],
+            [shape.border[0], shape.opposite[0]],
+        ) {
+            let border = inner_edge(shape.opposite[0]);
+            (border, border - to_opposite_x)
+        } else {
+            let border = inner_edge(shape.border[0]);
+            (border, border - inside_x)
+        };
+        let border = [border_x, self.border_y];
+        let past_border = -inner_x.max(self.inner_y);
+        if self.is_hard && past_border > 0.5 && !is_near_corner {
             return Cover {
                 whole: 1.0,
                 border: 0.0,
@@ -181,33 +243,49 @@ impl CornerShape {
         }
 
         // The distances from the outer and the inner edge, negative on the border.
-        let outer = if is_continuous {
-            continuous_corner_distance(from_corner, self.half_size, [radius; 2])
+        let outer = if self.is_continuous {
+            let (square_x, slope_x) = continuous_axis(from_corner_x, shape.half_size[0], radius);
+            let square = square_x + self.outer_y.0;
+            if square == 0.0 {
+                from_corner_x.max(self.from_corner_y)
+            } else {
+                (square - square.sqrt()) / (slope_x + self.outer_y.1)
+            }
+        } else if radius == 0.0 {
+            from_middle_x.max(self.from_middle_y)
         } else {
-            circular_corner_distance(from_middle, radius)
+            let x_pos = from_middle_x.max(0.0);
+            let along = from_middle_x.max(self.from_middle_y);
+            (x_pos * x_pos + self.y_outer_sq).sqrt() + along.min(0.0) - radius
         };
         let whole = (0.5 - outer).clamp(0.0, 1.0);
         // The edge of a corner between two sides without a border is soft too.
-        if !self.has_border || border == [inner_edge(0.0); 2] {
+        if whole == 0.0 || !shape.has_border || border == [inner_edge(0.0); 2] {
             return Cover { whole, border: 0.0 };
         }
         let radii = border.map(|width| radius - width);
         let is_straight = cfg!(gpui_overlapping_borders)
             && radii.iter().any(|radius| *radius <= 0.0)
-            || !is_continuous && from_middle.iter().any(|distance| *distance <= 0.0);
+            || !self.is_continuous && (from_middle_x <= 0.0 || self.from_middle_y <= 0.0);
         let inner = if is_straight {
             past_border
-        } else if is_continuous {
-            let half_size = [self.half_size[0] - border[0], self.half_size[1] - border[1]];
-            -continuous_corner_distance(from_inner_corner, half_size, radii)
+        } else if self.is_continuous {
+            let (square_x, slope_x) =
+                continuous_axis(inner_x, shape.half_size[0] - border_x, radii[0]);
+            let square = square_x + self.inner_y_axis.0;
+            -if square == 0.0 {
+                inner_x.max(self.inner_y)
+            } else {
+                (square - square.sqrt()) / (slope_x + self.inner_y_axis.1)
+            }
         } else if past_border < 0.0 {
             -1.0
-        } else if border[0] == border[1] {
-            -(outer + border[0])
+        } else if border_x == self.border_y {
+            -(outer + border_x)
         } else {
             // An approximation of the distance from an ellipse.
             let radii = radii.map(|radius| radius.max(1e-3));
-            let circle: [f32; 2] = std::array::from_fn(|axis| from_middle[axis] / radii[axis]);
+            let circle = [from_middle_x / radii[0], self.from_middle_y / radii[1]];
             let length = circle[0].hypot(circle[1]);
             let gradient = (circle[0] / radii[0]).hypot(circle[1] / radii[1]) / length;
             (1.0 - length) / gradient
@@ -236,41 +314,138 @@ impl Corner {
             let past = past.min(shape.half_size[axis] + 1.0);
             (past + shape.offset[axis]) as i32 + 1
         });
+        let symmetric = shape.border[0] == shape.border[1]
+            && shape.opposite == [0.0, 0.0]
+            && shape.offset[0] == shape.offset[1]
+            && shape.half_size[0] == shape.half_size[1]
+            && columns == rows;
+        let capacity = rows.max(0) as usize * 8;
         let mut corner = Self {
             rows: Vec::with_capacity(rows as usize + 1),
-            left: Covers::default(),
-            right: Covers::default(),
+            left: Covers::with_capacity(capacity),
+            right: Covers::with_capacity(capacity),
         };
+        let mut scratch = Vec::new();
         for row in 0..=rows {
-            let inside = |pixel: i32, axis: usize| pixel as f32 + 0.5 - shape.offset[axis];
-            let cover = |column: i32| shape.cover([inside(column, 0), inside(row, 1)]);
+            let row_shape = RowShape::new(shape, row as f32 + 0.5 - shape.offset[1]);
+            let cover = |column: i32| row_shape.cover(column as f32 + 0.5 - shape.offset[0]);
             let middle = cover(columns);
-            let is_middle = |column| cover(column) == middle;
-            let is_covered = |column| cover(column).whole > 0.0;
-            // A circle that is larger than the window has millions of pixels at its corner. Its
-            // edges are far apart, so that a search finds them without looking at all of these.
-            let (start, end) = if columns > 64 && shape.opposite[0] == 0.0 {
-                let end = first_past(0..columns, is_middle);
-                (first_past(0..end, is_covered), end)
-            } else {
-                let last = (0..columns).rfind(|column| !is_middle(*column));
-                let end = last.map_or(0, |last| last + 1);
-                let start = (0..end).find(|column| is_covered(*column));
-                (start.unwrap_or(end), end)
-            };
-            let first = corner.left.whole.len();
-            corner.rows.push(CornerRow {
-                start,
-                end,
-                middle,
-                first,
-            });
-            (start..end).for_each(|column| corner.left.push(cover(column)));
-            let Covers { whole, border } = &corner.left;
-            corner.right.whole.extend(whole[first..].iter().rev());
-            corner.right.border.extend(border[first..].iter().rev());
+            let is_plain_middle = middle
+                == Cover {
+                    whole: 1.0,
+                    border: 0.0,
+                };
+            let circular_band = !row_shape.is_continuous
+                && shape.opposite == [0.0, 0.0]
+                && (!shape.has_border || shape.border[0] == shape.border[1])
+                && row_shape.inner_y <= -0.5
+                && row_shape.from_middle_y > 0.0
+                && shape.radius > 0.0
+                && is_plain_middle;
+            if circular_band {
+                let r = shape.radius;
+                let r_out = r + 0.5;
+                let d_out_sq = r_out * r_out - row_shape.y_outer_sq;
+                let lo = if d_out_sq > 0.0 {
+                    ((r - d_out_sq.sqrt() + shape.offset[0] - 0.5).floor() as i32 - 2)
+                        .clamp(0, columns)
+                } else {
+                    columns
+                };
+                let border_width = if shape.has_border {
+                    inner_edge(shape.border[0]).max(0.0)
+                } else {
+                    0.0
+                };
+                let r_in = (r - border_width - 0.5).max(0.0);
+                let d_in_sq = r_in * r_in - row_shape.y_outer_sq;
+                let hi = if d_in_sq > 0.0 {
+                    ((r - d_in_sq.sqrt() + shape.offset[0] - 0.5).ceil() as i32 + 2)
+                        .clamp(lo, columns)
+                } else {
+                    (r.max(border_width + 0.5) + shape.offset[0] + 2.0).min(columns as f32) as i32
+                }
+                .clamp(lo, columns);
+                scratch.clear();
+                for column in lo..hi {
+                    scratch.push(cover(column));
+                }
+                let end_rel = scratch
+                    .iter()
+                    .rposition(|&pixel| pixel != middle)
+                    .map_or(0, |last| last + 1);
+                let start_rel = scratch[..end_rel]
+                    .iter()
+                    .position(|&pixel| pixel.whole > 0.0)
+                    .unwrap_or(end_rel);
+                // Without any other pixel, all are like the middle.
+                let (start, end) = if end_rel == 0 {
+                    (0, 0)
+                } else {
+                    (lo + start_rel as i32, lo + end_rel as i32)
+                };
+                corner.push_row(start, end, middle, &scratch[start_rel..end_rel]);
+                continue;
+            }
+            if columns > 64 && shape.opposite[0] == 0.0 {
+                // A circle that is larger than the window has millions of pixels at its corner. Its
+                // edges are far apart, so that a search finds them without looking at all of these.
+                let end = first_past(0..columns, |column| cover(column) == middle);
+                let start = first_past(0..end, |column| cover(column).whole > 0.0);
+                scratch.clear();
+                for column in start..end {
+                    scratch.push(cover(column));
+                }
+                corner.push_row(start, end, middle, &scratch);
+                continue;
+            }
+            scratch.clear();
+            let mirror_columns = if symmetric { row.min(columns) } else { 0 };
+            for column in 0..mirror_columns {
+                let prev = corner.rows[column as usize];
+                let pixel = if row < prev.start {
+                    Cover::default()
+                } else if row >= prev.end {
+                    prev.middle
+                } else {
+                    let index = prev.first + (row - prev.start) as usize;
+                    Cover {
+                        whole: corner.left.whole[index],
+                        border: corner.left.border[index],
+                    }
+                };
+                scratch.push(pixel);
+            }
+            for column in mirror_columns..columns {
+                scratch.push(cover(column));
+            }
+            let end = scratch
+                .iter()
+                .rposition(|&pixel| pixel != middle)
+                .map_or(0, |last| last + 1);
+            let start = scratch[..end]
+                .iter()
+                .position(|&pixel| pixel.whole > 0.0)
+                .unwrap_or(end);
+            corner.push_row(start as i32, end as i32, middle, &scratch[start..end]);
         }
         corner
+    }
+
+    fn push_row(&mut self, start: i32, end: i32, middle: Cover, pixels: &[Cover]) {
+        let first = self.left.whole.len();
+        self.rows.push(CornerRow {
+            start,
+            end,
+            middle,
+            first,
+        });
+        for &pixel in pixels {
+            self.left.push(pixel);
+        }
+        let Covers { whole, border } = &self.left;
+        self.right.whole.extend(whole[first..].iter().rev());
+        self.right.border.extend(border[first..].iter().rev());
     }
 
     /// After how many rows from the edge all others are alike.
@@ -293,6 +468,13 @@ impl Corner {
 }
 
 impl Covers {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            whole: Vec::with_capacity(capacity),
+            border: Vec::with_capacity(capacity),
+        }
+    }
+
     fn push(&mut self, Cover { whole, border }: Cover) {
         self.whole.push(whole);
         self.border.push(border);
@@ -331,39 +513,294 @@ pub(crate) fn inner_edge(border_width: f32) -> f32 {
     }
 }
 
-/// The signed distance from the edge of a box, negative inside. `from_middle` is the vector from
-/// the middle of the corner's circle.
-fn circular_corner_distance(from_middle: [f32; 2], radius: f32) -> f32 {
-    let along = from_middle[0].max(from_middle[1]);
-    if radius == 0.0 {
-        return along;
-    }
-    let [x, y] = from_middle.map(|distance| distance.max(0.0));
-    (x * x + y * y).sqrt() + along.min(0.0) - radius
+/// One axis of Core Animation's continuous corner curve.
+/// See `continuous_corner_sdf` in the shaders of `gpui_renderer_wgpu`.
+#[inline(always)]
+fn continuous_axis(from_corner: f32, half_size: f32, radius: f32) -> (f32, f32) {
+    let extension = CONTINUOUS_CORNER_REACH - 1.0;
+    let circle = from_corner / radius + 1.0;
+    let bend = ((1.14 - extension - circle) / 1.14).clamp(0.0, 1.0);
+    let bend_squared = bend * bend;
+    let curve =
+        (circle + bend_squared * (0.28182 + bend * (0.672913 - 0.426068 * bend_squared))).max(0.0);
+    let curve_slope = 1.0 - bend * (0.494421 + bend * (1.770824 - 1.868719 * bend_squared));
+    let arc = circle.max(0.0);
+    let blend = ((half_size / radius - 1.0) / extension).clamp(0.0, 1.0);
+    let mix = |from: f32, to: f32| from + (to - from) * blend;
+    (
+        mix(arc * arc, curve * curve),
+        mix(arc, curve * curve_slope) / radius,
+    )
 }
 
-/// The distance from the edge of a box whose corners follow Core Animation's continuous curve.
-/// See `continuous_corner_sdf` in the shaders of `gpui_renderer_wgpu`.
-fn continuous_corner_distance(from_corner: [f32; 2], half_size: [f32; 2], radii: [f32; 2]) -> f32 {
-    let extension = CONTINUOUS_CORNER_REACH - 1.0;
-    let mut square = 0.0;
-    let mut slope = 0.0;
-    for axis in 0..2 {
-        let circle = from_corner[axis] / radii[axis] + 1.0;
-        let bend = ((1.14 - extension - circle) / 1.14).clamp(0.0, 1.0);
-        let bend_squared = bend * bend;
-        let curve = (circle
-            + bend_squared * (0.28182 + bend * (0.672913 - 0.426068 * bend_squared)))
-            .max(0.0);
-        let curve_slope = 1.0 - bend * (0.494421 + bend * (1.770824 - 1.868719 * bend_squared));
-        let arc = circle.max(0.0);
-        let blend = ((half_size[axis] / radii[axis] - 1.0) / extension).clamp(0.0, 1.0);
-        let mix = |from: f32, to: f32| from + (to - from) * blend;
-        square += mix(arc * arc, curve * curve);
-        slope += mix(arc, curve * curve_slope) / radii[axis];
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_continuous(from_corner: [f32; 2], half_size: [f32; 2], radii: [f32; 2]) -> f32 {
+        let extension = CONTINUOUS_CORNER_REACH - 1.0;
+        let mut square = 0.0;
+        let mut slope = 0.0;
+        for axis in 0..2 {
+            let circle = from_corner[axis] / radii[axis] + 1.0;
+            let bend = ((1.14 - extension - circle) / 1.14).clamp(0.0, 1.0);
+            let bend_squared = bend * bend;
+            let curve = (circle
+                + bend_squared * (0.28182 + bend * (0.672913 - 0.426068 * bend_squared)))
+                .max(0.0);
+            let curve_slope = 1.0 - bend * (0.494421 + bend * (1.770824 - 1.868719 * bend_squared));
+            let arc = circle.max(0.0);
+            let blend = ((half_size[axis] / radii[axis] - 1.0) / extension).clamp(0.0, 1.0);
+            let mix = |from: f32, to: f32| from + (to - from) * blend;
+            square += mix(arc * arc, curve * curve);
+            slope += mix(arc, curve * curve_slope) / radii[axis];
+        }
+        if square == 0.0 {
+            return from_corner[0].max(from_corner[1]);
+        }
+        (square - square.sqrt()) / slope
     }
-    if square == 0.0 {
-        return from_corner[0].max(from_corner[1]);
+
+    fn reference_cover(shape: &CornerShape, inside: [f32; 2]) -> Cover {
+        let from_corner = inside.map(|distance| -distance);
+        let radius = shape.radius;
+        let from_middle = from_corner.map(|distance| distance + radius);
+        let is_continuous = shape.curve == CornerCurve::Continuous && radius > 0.0;
+        let reach = if is_continuous { shape.reach() } else { radius };
+        let is_near_corner = from_corner.iter().all(|distance| *distance >= -reach);
+        let [(border_x, inner_x), (border_y, inner_y)] = [0, 1].map(|axis| {
+            let to_opposite = 2.0 * shape.half_size[axis] - inside[axis];
+            if is_opposite_deeper(
+                [inside[axis], to_opposite],
+                [shape.border[axis], shape.opposite[axis]],
+            ) {
+                let border = inner_edge(shape.opposite[axis]);
+                (border, border - to_opposite)
+            } else {
+                let border = inner_edge(shape.border[axis]);
+                (border, border - inside[axis])
+            }
+        });
+        let border = [border_x, border_y];
+        let from_inner_corner = [inner_x, inner_y];
+        let past_border = -from_inner_corner[0].max(from_inner_corner[1]);
+        let is_hard = shape.has_border || shape.edges == StraightEdges::Hard;
+        if is_hard && past_border > 0.5 && !is_near_corner {
+            return Cover {
+                whole: 1.0,
+                border: 0.0,
+            };
+        }
+        let outer = if is_continuous {
+            reference_continuous(from_corner, shape.half_size, [radius; 2])
+        } else if radius == 0.0 {
+            from_middle[0].max(from_middle[1])
+        } else {
+            let [x, y] = from_middle.map(|distance| distance.max(0.0));
+            (x * x + y * y).sqrt() + from_middle[0].max(from_middle[1]).min(0.0) - radius
+        };
+        let whole = (0.5 - outer).clamp(0.0, 1.0);
+        if !shape.has_border || border == [inner_edge(0.0); 2] {
+            return Cover { whole, border: 0.0 };
+        }
+        let radii = border.map(|width| radius - width);
+        let is_straight = cfg!(gpui_overlapping_borders)
+            && radii.iter().any(|radius| *radius <= 0.0)
+            || !is_continuous && from_middle.iter().any(|distance| *distance <= 0.0);
+        let inner = if is_straight {
+            past_border
+        } else if is_continuous {
+            let half_size = [
+                shape.half_size[0] - border[0],
+                shape.half_size[1] - border[1],
+            ];
+            -reference_continuous(from_inner_corner, half_size, radii)
+        } else if past_border < 0.0 {
+            -1.0
+        } else if border[0] == border[1] {
+            -(outer + border[0])
+        } else {
+            let radii = radii.map(|radius| radius.max(1e-3));
+            let circle: [f32; 2] = std::array::from_fn(|axis| from_middle[axis] / radii[axis]);
+            let length = circle[0].hypot(circle[1]);
+            let gradient = (circle[0] / radii[0]).hypot(circle[1] / radii[1]) / length;
+            (1.0 - length) / gradient
+        };
+        Cover {
+            whole,
+            border: if inner.max(outer) < 0.5 {
+                (0.5 - inner).clamp(0.0, 1.0) * whole
+            } else {
+                0.0
+            },
+        }
     }
-    (square - square.sqrt()) / slope
+
+    fn assert_matches_reference(shape: &CornerShape) {
+        let reach = shape.reach();
+        let [columns, rows]: [i32; 2] = std::array::from_fn(|axis| {
+            let past = if shape.opposite[axis] > 0.0 {
+                f32::INFINITY
+            } else {
+                reach.max(shape.border[axis] + 0.5)
+            };
+            let past = past.min(shape.half_size[axis] + 1.0);
+            (past + shape.offset[axis]) as i32 + 1
+        });
+        let got = Corner::new(shape);
+        assert_eq!(got.rows.len(), rows as usize + 1);
+        for row in 0..=rows {
+            let inside_y = row as f32 + 0.5 - shape.offset[1];
+            let cover = |column: i32| {
+                reference_cover(shape, [column as f32 + 0.5 - shape.offset[0], inside_y])
+            };
+            let middle = cover(columns);
+            let last = (0..columns).rfind(|&column| cover(column) != middle);
+            let end = last.map_or(0, |last| last + 1);
+            let start = (0..end)
+                .find(|&column| cover(column).whole > 0.0)
+                .unwrap_or(end);
+            let actual = got.rows[row as usize];
+            assert_eq!(
+                (actual.start, actual.end),
+                (start, end),
+                "r={} b={:?} o={:?} off={:?} hs={:?} row={row}",
+                shape.radius,
+                shape.border,
+                shape.opposite,
+                shape.offset,
+                shape.half_size
+            );
+            assert_eq!(actual.middle.whole.to_bits(), middle.whole.to_bits());
+            assert_eq!(actual.middle.border.to_bits(), middle.border.to_bits());
+            let (lw, lb) = got.covers(&actual, false);
+            let (rw, rb) = got.covers(&actual, true);
+            for (index, column) in (start..end).enumerate() {
+                let expected = cover(column);
+                assert_eq!(
+                    lw[index].to_bits(),
+                    expected.whole.to_bits(),
+                    "lw r={} row={row} col={column}",
+                    shape.radius
+                );
+                assert_eq!(
+                    lb[index].to_bits(),
+                    expected.border.to_bits(),
+                    "lb r={} row={row} col={column}",
+                    shape.radius
+                );
+                let rev = (end - start) as usize - 1 - index;
+                assert_eq!(
+                    rw[rev].to_bits(),
+                    expected.whole.to_bits(),
+                    "rw r={} row={row} col={column}",
+                    shape.radius
+                );
+                assert_eq!(
+                    rb[rev].to_bits(),
+                    expected.border.to_bits(),
+                    "rb r={} row={row} col={column}",
+                    shape.radius
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn circular_corners_match_reference_bit_for_bit() {
+        for curve in [CornerCurve::Circular] {
+            for edges in [StraightEdges::Hard, StraightEdges::Soft] {
+                for radius in [0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 8.3, 16.0, 40.7, 72.1] {
+                    for (has_border, border) in [
+                        (false, [0.0, 0.0]),
+                        (true, [0.0, 0.0]),
+                        (true, [0.5, 0.5]),
+                        (true, [2.0, 2.0]),
+                        (true, [3.5, 3.5]),
+                        (true, [1.0, 3.0]),
+                        (true, [4.0, 0.0]),
+                        (true, [8.0, 8.0]),
+                    ] {
+                        for offset in [[0.0, 0.0], [0.25, 0.5], [0.5, 0.5], [0.9, 0.1]] {
+                            assert_matches_reference(&CornerShape {
+                                radius,
+                                curve,
+                                edges,
+                                border,
+                                opposite: [0.0, 0.0],
+                                has_border,
+                                offset,
+                                half_size: [f32::INFINITY, f32::INFINITY],
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The first row with a corner has a free pixel and then only covered ones.
+    #[test]
+    fn a_box_just_before_a_pixel_line_leaves_that_pixel_free() {
+        let shape = CornerShape {
+            radius: 23.456793,
+            curve: CornerCurve::Circular,
+            edges: StraightEdges::Soft,
+            border: [0.0, 0.0],
+            opposite: [0.0, 0.0],
+            has_border: false,
+            offset: [1.0_f32.next_down(), 0.04411437],
+            half_size: [f32::INFINITY, f32::INFINITY],
+        };
+        assert_matches_reference(&shape);
+        let free = |row: &CornerRow| row.start == row.end && row.end > 0;
+        assert!(Corner::new(&shape).rows.iter().any(free));
+    }
+
+    #[test]
+    fn continuous_and_opposite_border_corners_match_reference_bit_for_bit() {
+        for radius in [0.0, 2.0, 8.5, 20.0, 45.0] {
+            for (has_border, border) in [
+                (false, [0.0, 0.0]),
+                (true, [0.0, 0.0]),
+                (true, [2.0, 2.0]),
+                (true, [1.0, 3.0]),
+            ] {
+                for half_size in [[f32::INFINITY, f32::INFINITY], [85.0, 55.0], [10.0, 10.0]] {
+                    for offset in [[0.0, 0.0], [0.25, 0.5]] {
+                        assert_matches_reference(&CornerShape {
+                            radius,
+                            curve: CornerCurve::Continuous,
+                            edges: StraightEdges::Hard,
+                            border,
+                            opposite: [0.0, 0.0],
+                            has_border,
+                            offset,
+                            half_size,
+                        });
+                    }
+                }
+            }
+        }
+        assert_matches_reference(&CornerShape {
+            radius: 12.0,
+            curve: CornerCurve::Circular,
+            edges: StraightEdges::Hard,
+            border: [2.0, 3.0],
+            opposite: [4.0, 2.0],
+            has_border: true,
+            offset: [0.25, 0.5],
+            half_size: [20.0, 18.0],
+        });
+        assert_matches_reference(&CornerShape {
+            radius: 12.0,
+            curve: CornerCurve::Continuous,
+            edges: StraightEdges::Hard,
+            border: [2.0, 2.0],
+            opposite: [4.0, 4.0],
+            has_border: true,
+            offset: [0.0, 0.0],
+            half_size: [20.0, 20.0],
+        });
+    }
 }
