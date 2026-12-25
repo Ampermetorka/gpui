@@ -7,8 +7,8 @@
 
 use crate::{
     ActivityGuard, AnyWindowHandle, ClipboardItem, ClipboardKind, CursorStyle, ForegroundExecutor,
-    PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
-    PlatformWindow, Task, WindowAppearance, WindowParams,
+    PathPromptOptions, Platform, PlatformCallbacks, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformTextSystem, PlatformWindow, Task, WindowAppearance, WindowParams,
 };
 use anyhow::Result;
 use futures::channel::oneshot;
@@ -35,7 +35,7 @@ use std::{
 /// doesn't run.
 pub struct VisualTestPlatform {
     foreground_executor: ForegroundExecutor,
-    quit_callback: super::test::QuitCallback,
+    callbacks: Rc<PlatformCallbacks>,
     platform: Rc<dyn Platform>,
     clipboards: Mutex<FxHashMap<ClipboardKind, ClipboardItem>>,
 }
@@ -49,7 +49,7 @@ impl VisualTestPlatform {
     pub fn new(platform: Rc<dyn Platform>, foreground_executor: ForegroundExecutor) -> Self {
         Self {
             foreground_executor,
-            quit_callback: Default::default(),
+            callbacks: Rc::default(),
             platform,
             clipboards: Default::default(),
         }
@@ -78,7 +78,7 @@ impl Platform for VisualTestPlatform {
     }
 
     fn quit(&self) {
-        self.quit_callback.request(&self.foreground_executor);
+        super::test::request_quit(&self.callbacks, &self.foreground_executor);
     }
 
     fn restart(&self, _binary_path: Option<PathBuf>, _arguments: Vec<std::ffi::OsString>) {}
@@ -149,8 +149,6 @@ impl Platform for VisualTestPlatform {
         self.platform.open_url(url)
     }
 
-    fn on_open_urls(&self, _callback: Box<dyn FnMut(Vec<String>)>) {}
-
     fn register_url_scheme(&self, _url: &str) -> Task<Result<()>> {
         Task::ready(Ok(()))
     }
@@ -186,11 +184,9 @@ impl Platform for VisualTestPlatform {
         self.platform.open_with_system(path)
     }
 
-    fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
-        self.quit_callback.set(callback);
+    fn callbacks(&self) -> Rc<PlatformCallbacks> {
+        self.callbacks.clone()
     }
-
-    fn on_reopen(&self, _callback: Box<dyn FnMut()>) {}
 
     fn app_path(&self) -> Result<PathBuf> {
         self.platform.app_path()
@@ -239,8 +235,6 @@ impl Platform for VisualTestPlatform {
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
         self.platform.keyboard_layout()
     }
-
-    fn on_keyboard_layout_change(&self, _callback: Box<dyn FnMut()>) {}
 
     fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
         ActivityGuard::noop()

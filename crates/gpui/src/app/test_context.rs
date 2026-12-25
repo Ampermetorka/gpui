@@ -771,8 +771,9 @@ mod tests {
     use crate::TestBackgroundExecutorExt as _;
     use crate::TestForegroundExecutorExt as _;
     use crate::{
-        App, AppContext as _, EventEmitter, Modifiers, PathPromptOptions, SystemNotification,
-        SystemNotificationAction, SystemNotificationResponse, TestAppContext, point, px, size,
+        App, AppContext as _, EventEmitter, Modifiers, PathPromptOptions, Platform as _,
+        SystemNotification, SystemNotificationAction, SystemNotificationResponse, TestAppContext,
+        point, px, size,
     };
     use futures::{FutureExt as _, StreamExt as _, stream::FusedStream as _};
     use std::cell::{Cell, RefCell};
@@ -856,8 +857,9 @@ mod tests {
                 cx.defer(move |_| reopened.set(reopened.get() + 1));
             }
         });
-        assert!(platform.app_lifecycle_callback.borrow().is_none());
-        assert!(platform.reopen_callback.take().is_none());
+        let callbacks = platform.callbacks();
+        assert!(!callbacks.app_lifecycle.is_some());
+        assert!(!callbacks.reopen.is_some());
         let launched = Rc::new(Cell::new(false));
         let flag = launched.clone();
         let handle = application.run_embedded(move |cx| {
@@ -866,8 +868,8 @@ mod tests {
             cx.defer(move |_| flag.set(true));
         });
         assert!(launched.get());
-        assert!(platform.app_lifecycle_callback.borrow().is_some());
-        let mut reopen = platform.reopen_callback.take().unwrap();
+        assert!(callbacks.app_lifecycle.is_some());
+        let mut reopen = callbacks.reopen.take().unwrap();
         reopen();
         assert_eq!(reopened.get(), 1);
         drop(handle);
@@ -886,7 +888,8 @@ mod tests {
             move |urls| opened.borrow_mut().extend(urls)
         });
         let mut open_urls = platform
-            .open_urls_callback
+            .callbacks()
+            .open_urls
             .take()
             .expect("the application registers its callback");
         open_urls(vec!["example://one".into()]);
@@ -1425,8 +1428,8 @@ mod tests {
 
         let mut callback = cx
             .test_platform
-            .app_lifecycle_callback
-            .borrow_mut()
+            .callbacks()
+            .app_lifecycle
             .take()
             .expect("App registers the native lifecycle callback");
         for phase in [
@@ -1460,8 +1463,8 @@ mod tests {
         });
         let mut callback = cx
             .test_platform
-            .memory_warning_callback
-            .borrow_mut()
+            .callbacks()
+            .memory_warning
             .take()
             .expect("App registers the native memory warning callback");
         callback();

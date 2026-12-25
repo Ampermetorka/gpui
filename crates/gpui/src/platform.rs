@@ -2,6 +2,7 @@ mod app_menu;
 mod deprecated;
 mod keyboard;
 mod keystroke;
+mod platform_callbacks;
 mod platform_info;
 mod window_callbacks;
 
@@ -70,6 +71,7 @@ pub use app_menu::*;
 pub use headless::HeadlessWindows;
 pub use keyboard::*;
 pub use keystroke::*;
+pub use platform_callbacks::PlatformCallbacks;
 pub use platform_info::{OperatingSystem, PlatformInfo, PlatformTarget};
 #[cfg(all(feature = "bench-support", not(any(test, feature = "test-support"))))]
 pub(crate) use test::TestPlatform;
@@ -437,6 +439,8 @@ pub trait Platform: 'static {
     /// Returns whether [`QuitMode::Default`](crate::QuitMode::Default) quits the
     /// application when its last window closes.
     fn quits_after_last_window_by_default(&self) -> bool;
+    /// Returns the callbacks that the `on_*` methods below fill in.
+    fn callbacks(&self) -> Rc<PlatformCallbacks>;
     /// Switches a capable platform between headless and windowed modes. See
     /// [`App::request_windowing`].
     /// Sets the windowing mode the platform starts in. Called before `run`. See
@@ -456,7 +460,9 @@ pub trait Platform: 'static {
     /// removed, or a display's properties may have changed. GPUI rereads
     /// [`Self::displays`] to find out what changed, so calls may be spurious.
     /// The callback runs on the main thread outside of any window update.
-    fn on_displays_changed(&self, callback: Box<dyn FnMut()>);
+    fn on_displays_changed(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().displays_changed.set(callback);
+    }
     fn active_window(&self) -> Option<AnyWindowHandle>;
     fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
         None
@@ -488,10 +494,14 @@ pub trait Platform: 'static {
         1.0
     }
 
-    fn on_text_scale_factor_change(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_text_scale_factor_change(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().text_scale_factor_change.set(callback);
+    }
 
     fn open_url(&self, url: &str);
-    fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>);
+    fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
+        self.callbacks().open_urls.set(callback);
+    }
     fn register_url_scheme(&self, url: &str) -> Task<Result<()>>;
 
     fn prompt_for_paths(
@@ -511,19 +521,31 @@ pub trait Platform: 'static {
     fn open_with_system(&self, path: &Path);
     fn add_recent_document(&self, _path: &Path) {}
 
-    fn on_quit(&self, callback: Box<dyn FnMut() -> bool>);
-    fn on_reopen(&self, callback: Box<dyn FnMut()>);
+    fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
+        self.callbacks().quit.set(callback);
+    }
+    fn on_reopen(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().reopen.set(callback);
+    }
     /// Registers the callback invoked when the system is about to sleep.
-    fn on_system_sleep(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_system_sleep(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().system_sleep.set(callback);
+    }
     /// Registers the callback invoked when the system resumes from sleep.
-    fn on_system_wake(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_system_wake(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().system_wake.set(callback);
+    }
 
     /// Registers a callback for OS-managed application lifecycle transitions.
     /// See [`AppLifecyclePhase`] for the mapping onto iOS and Android.
-    fn on_app_lifecycle(&self, _callback: Box<dyn FnMut(AppLifecyclePhase)>) {}
+    fn on_app_lifecycle(&self, callback: Box<dyn FnMut(AppLifecyclePhase)>) {
+        self.callbacks().app_lifecycle.set(callback);
+    }
 
     /// Registers a callback invoked when the OS signals memory pressure.
-    fn on_memory_warning(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_memory_warning(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().memory_warning.set(callback);
+    }
 
     /// Installs the application's menu bar on platforms with native menus.
     fn install_menus(&self, _menus: &[Menu], _keymap: &Keymap) {}
@@ -546,13 +568,18 @@ pub trait Platform: 'static {
 
     /// Sets the application icon's menu on platforms that support it.
     fn set_dock_menu(&self, _menu: Vec<MenuItem>, _keymap: &Keymap) {}
-    fn on_app_menu_action(&self, _callback: Box<dyn FnMut(&dyn Action)>) {}
-    fn on_will_open_app_menu(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_app_menu_action(&self, callback: Box<dyn FnMut(&dyn Action)>) {
+        self.callbacks().app_menu_action.set(callback);
+    }
+    fn on_will_open_app_menu(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().will_open_app_menu.set(callback);
+    }
     /// Validates a native command. `None` means the app is unavailable or already updating.
     fn on_validate_app_menu_command(
         &self,
-        _callback: Box<dyn FnMut(&dyn Action) -> Option<MenuCommandState>>,
+        callback: Box<dyn FnMut(&dyn Action) -> Option<MenuCommandState>>,
     ) {
+        self.callbacks().validate_app_menu_command.set(callback);
     }
 
     /// Platform-specific diagnostic state, for [`App::debug_state`].
@@ -576,7 +603,9 @@ pub trait Platform: 'static {
         PowerMode::Unknown
     }
     /// Registers a callback invoked when the reported power mode changes.
-    fn on_power_mode_change(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_power_mode_change(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().power_mode_change.set(callback);
+    }
 
     /// Sets the application's process-wide identity and user-visible name.
     ///
@@ -696,7 +725,9 @@ pub trait Platform: 'static {
     fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
         self.keyboard_layout().mapper()
     }
-    fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>);
+    fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().keyboard_layout_change.set(callback);
+    }
 
     /// The platform's gesture recognition services, if it provides any
     /// beyond gpui's portable recognizers. See

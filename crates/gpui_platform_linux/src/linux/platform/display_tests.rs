@@ -345,7 +345,8 @@ fn check_refresh_loop_stops_while_idle() {
     // The request of a callback reads an event into xcb's queue, where it doesn't wake the event
     // loop, and no timer looks for it.
     let xcb_connection = (*client).0.borrow().xcb_connection.clone();
-    common.borrow_mut().callbacks.system_wake = Some(Box::new({
+    let callbacks = common.borrow().callbacks.clone();
+    callbacks.system_wake.set(Box::new({
         let xcb_connection = xcb_connection.clone();
         move || {
             ask_to_close();

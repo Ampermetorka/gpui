@@ -1924,21 +1924,13 @@ impl X11Client {
                 for window in &windows {
                     state.follow_monitor_refresh_rate(window.x_window);
                 }
-                let common = state.common.clone();
+                let callbacks = state.common.borrow().callbacks.clone();
                 // GPUI reads the displays while it handles this.
                 drop(state);
                 for window in windows {
                     window.update_display();
                 }
-                let callback = common.borrow_mut().callbacks.displays_changed.take();
-                if let Some(mut callback) = callback {
-                    callback();
-                    common
-                        .borrow_mut()
-                        .callbacks
-                        .displays_changed
-                        .get_or_insert(callback);
-                }
+                callbacks.displays_changed.with(|callback| callback());
             }
             Event::PropertyNotify(event) => {
                 if event.state == xproto::Property::NEW_VALUE {
@@ -2829,18 +2821,9 @@ impl X11Client {
         let layout = LinuxKeyboardLayout::from_xkb(&state.xkb);
         if layout != state.keyboard_layout {
             state.keyboard_layout = layout;
-            let callback = state
-                .common
-                .borrow_mut()
-                .callbacks
-                .keyboard_layout_change
-                .take();
-            if let Some(mut callback) = callback {
-                drop(state);
-                callback();
-                state = self.0.borrow_mut();
-                state.common.borrow_mut().callbacks.keyboard_layout_change = Some(callback);
-            }
+            let callbacks = state.common.borrow().callbacks.clone();
+            drop(state);
+            callbacks.keyboard_layout_change.with(|callback| callback());
         }
     }
 }
@@ -2983,22 +2966,14 @@ impl X11Client {
         }
         state.scale_factor = scale_factor;
         let windows: Vec<_> = state.windows.values().map(|w| w.window.clone()).collect();
-        let common = state.common.clone();
+        let callbacks = state.common.borrow().callbacks.clone();
         drop(state);
 
         for window in windows {
             window.set_scale_factor(scale_factor);
         }
         // GPUI reads the displays while it handles this.
-        let callback = common.borrow_mut().callbacks.displays_changed.take();
-        if let Some(mut callback) = callback {
-            callback();
-            common
-                .borrow_mut()
-                .callbacks
-                .displays_changed
-                .get_or_insert(callback);
-        }
+        callbacks.displays_changed.with(|callback| callback());
         Ok(())
     }
 

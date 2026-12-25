@@ -1,6 +1,6 @@
 use crate::{
-    ActivityGuard, AnyWindowHandle, AppLifecyclePhase, ClipboardItem, ClipboardKind, CursorStyle,
-    ForegroundExecutor, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
+    ActivityGuard, AnyWindowHandle, ClipboardItem, ClipboardKind, CursorStyle, ForegroundExecutor,
+    Platform, PlatformCallbacks, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
     SharedString, SystemNotification, SystemNotificationResponse, Task, WindowAppearance, WindowId,
     WindowParams,
     platform::{
@@ -35,16 +35,11 @@ use simulation::TestPrompts;
 pub struct TestPlatform {
     platform_info: Cell<crate::PlatformInfo>,
     foreground_executor: ForegroundExecutor,
-    quit_callback: super::QuitCallback,
+    callbacks: Rc<PlatformCallbacks>,
 
     windows: RefCell<BTreeMap<WindowId, Weak<Mutex<TestWindowState>>>>,
     active_window: Cell<Option<AnyWindowHandle>>,
-    pub(crate) menu_command_state:
-        RefCell<Option<Box<dyn FnMut(&dyn crate::Action) -> Option<crate::MenuCommandState>>>>,
-    pub(crate) will_open_app_menu: RefCell<Option<Box<dyn FnMut()>>>,
-    pub(crate) app_menu_action: RefCell<Option<Box<dyn FnMut(&dyn crate::Action)>>>,
     displays: RefCell<Vec<TestDisplay>>,
-    displays_changed_callback: RefCell<Option<Box<dyn FnMut()>>>,
     active_cursor: Mutex<CursorStyle>,
     cursor_visible: Cell<bool>,
     clipboards: Mutex<FxHashMap<ClipboardKind, ClipboardItem>>,
@@ -64,10 +59,6 @@ pub struct TestPlatform {
     idle_sleep_prevention_fails: Cell<bool>,
     headless_renderer_factory: Option<Rc<HeadlessRendererFn>>,
     weak: Weak<Self>,
-    pub(crate) open_urls_callback: Cell<Option<Box<dyn FnMut(Vec<String>)>>>,
-    pub(crate) reopen_callback: Cell<Option<Box<dyn FnMut()>>>,
-    pub(crate) app_lifecycle_callback: RefCell<Option<Box<dyn FnMut(AppLifecyclePhase)>>>,
-    pub(crate) memory_warning_callback: RefCell<Option<Box<dyn FnMut()>>>,
 }
 
 #[derive(Default)]
@@ -119,18 +110,14 @@ impl TestPlatform {
                 },
             }),
             foreground_executor,
-            quit_callback: Default::default(),
+            callbacks: Rc::default(),
             #[cfg(any(test, feature = "test-support"))]
             prompts: Default::default(),
             active_cursor: Default::default(),
             cursor_visible: Cell::new(true),
             displays: RefCell::new(vec![TestDisplay::new()]),
-            displays_changed_callback: Default::default(),
             windows: Default::default(),
             active_window: Default::default(),
-            menu_command_state: Default::default(),
-            will_open_app_menu: Default::default(),
-            app_menu_action: Default::default(),
             expect_restart: Default::default(),
             quit_requests: Cell::new(0),
             clipboards: Default::default(),
@@ -145,10 +132,6 @@ impl TestPlatform {
             system_notifications: Default::default(),
             text_system,
             headless_renderer_factory,
-            open_urls_callback: Default::default(),
-            reopen_callback: Default::default(),
-            app_lifecycle_callback: Default::default(),
-            memory_warning_callback: Default::default(),
         })
     }
 
@@ -279,8 +262,6 @@ impl Platform for TestPlatform {
         Box::new(TestKeyboardLayout)
     }
 
-    fn on_keyboard_layout_change(&self, _: Box<dyn FnMut()>) {}
-
     fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
         ActivityGuard::noop()
     }
@@ -321,7 +302,7 @@ impl Platform for TestPlatform {
 
     fn quit(&self) {
         self.quit_requests.set(self.quit_requests.get() + 1);
-        self.quit_callback.request(&self.foreground_executor);
+        super::request_quit(&self.callbacks, &self.foreground_executor);
     }
 
     fn restart(&self, path: Option<PathBuf>, arguments: Vec<std::ffi::OsString>) {
@@ -373,25 +354,6 @@ impl Platform for TestPlatform {
             .map(|display| Rc::new(display.clone()) as Rc<dyn PlatformDisplay>)
     }
 
-    fn on_displays_changed(&self, callback: Box<dyn FnMut()>) {
-        *self.displays_changed_callback.borrow_mut() = Some(callback);
-    }
-
-    fn on_app_menu_action(&self, callback: Box<dyn FnMut(&dyn crate::Action)>) {
-        self.app_menu_action.replace(Some(callback));
-    }
-
-    fn on_will_open_app_menu(&self, callback: Box<dyn FnMut()>) {
-        self.will_open_app_menu.replace(Some(callback));
-    }
-
-    fn on_validate_app_menu_command(
-        &self,
-        callback: Box<dyn FnMut(&dyn crate::Action) -> Option<crate::MenuCommandState>>,
-    ) {
-        self.menu_command_state.replace(Some(callback));
-    }
-
     fn active_window(&self) -> Option<crate::AnyWindowHandle> {
         self.active_window.get()
     }
@@ -427,10 +389,6 @@ impl Platform for TestPlatform {
 
     fn open_url(&self, url: &str) {
         *self.opened_url.borrow_mut() = Some(url.to_string())
-    }
-
-    fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
-        self.open_urls_callback.set(Some(callback));
     }
 
     /// Queues the prompt so a test can later answer it through
@@ -494,20 +452,8 @@ impl Platform for TestPlatform {
         *self.revealed_path.borrow_mut() = Some(path.to_path_buf());
     }
 
-    fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
-        self.quit_callback.set(callback);
-    }
-
-    fn on_reopen(&self, callback: Box<dyn FnMut()>) {
-        self.reopen_callback.set(Some(callback));
-    }
-
-    fn on_app_lifecycle(&self, callback: Box<dyn FnMut(AppLifecyclePhase)>) {
-        *self.app_lifecycle_callback.borrow_mut() = Some(callback);
-    }
-
-    fn on_memory_warning(&self, callback: Box<dyn FnMut()>) {
-        *self.memory_warning_callback.borrow_mut() = Some(callback);
+    fn callbacks(&self) -> Rc<PlatformCallbacks> {
+        self.callbacks.clone()
     }
 
     fn set_app_identity(&self, identifier: &str, name: &str) {
