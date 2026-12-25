@@ -122,7 +122,7 @@ impl Texel for u32 {
     }
 
     fn mix_columns(row: &mut [Self], texels: &[Self], columns: &Columns) {
-        match columns.layout {
+        match &columns.layout {
             PairLayout::Overlapping if row.len() == columns.first.len() => {
                 let last = row.len() - 1;
                 for index in [0, last] {
@@ -138,12 +138,19 @@ impl Texel for u32 {
                 );
                 return;
             }
-            PairLayout::Disjoint { equal_weights } => {
+            PairLayout::Disjoint { exceptions } => {
                 let start = columns.first[0] as usize;
                 let pairs = texels[start..].as_chunks::<2>().0;
-                if equal_weights {
+                if let Some(exceptions) = exceptions {
                     for (pixel, [a, b]) in row.iter_mut().zip(pairs) {
                         *pixel = (a | b) - (((a ^ b) >> 1) & 0x7f7f_7f7f);
+                    }
+                    for (index, weight) in exceptions.iter().copied() {
+                        let index = index as usize;
+                        if let (Some(pixel), Some(&[a, b])) = (row.get_mut(index), pairs.get(index))
+                        {
+                            *pixel = a.mix(b, weight);
+                        }
                     }
                     return;
                 }
@@ -160,11 +167,24 @@ impl Texel for u32 {
         /// between.
         const BLOCK: usize = 64;
         let [mut first, mut second] = [[0; BLOCK]; 2];
-        let columns = columns
+        let cols = columns
             .first
             .chunks(BLOCK)
             .zip(columns.weights.chunks(BLOCK));
-        for (row, (columns, weights)) in row.chunks_mut(BLOCK).zip(columns) {
+        if texels.len() > 1 && (columns.max_first as usize) < texels.len() - 1 {
+            let t0 = &texels[..texels.len() - 1];
+            let t1 = &texels[1..];
+            for (row, (columns, weights)) in row.chunks_mut(BLOCK).zip(cols) {
+                for ((first, second), &column) in first.iter_mut().zip(&mut second).zip(columns) {
+                    let index = column as usize;
+                    *first = t0[index];
+                    *second = t1[index];
+                }
+                mix_pairs(row, &first, &second, weights);
+            }
+            return;
+        }
+        for (row, (columns, weights)) in row.chunks_mut(BLOCK).zip(cols) {
             for ((first, second), column) in first.iter_mut().zip(&mut second).zip(columns) {
                 [*first, *second] = pair(texels, *column);
             }
@@ -272,6 +292,7 @@ impl Position {
 /// once.
 pub(crate) struct Columns {
     first: Vec<u32>,
+    max_first: u32,
     layout: PairLayout,
     /// The weights of the second texels, once for each channel.
     weights: Vec<Channels>,
@@ -284,8 +305,8 @@ enum PairLayout {
     Overlapping,
     /// Each pair starts two texels after the last one, as in a picture at half its width.
     Disjoint {
-        /// Whether all weights are exactly a half.
-        equal_weights: bool,
+        /// Positions whose weight is not 128, when at most one eighth of the row differs.
+        exceptions: Option<Vec<(u32, u16)>>,
     },
     Scattered,
 }
@@ -293,6 +314,7 @@ enum PairLayout {
 impl Columns {
     /// `width` is that of the tile.
     pub(crate) fn new(positions: impl Iterator<Item = Position>, width: usize) -> Self {
+        let mut max_first = 0;
         let (first, weights): (Vec<u32>, Vec<Channels>) = positions
             .map(|position| {
                 let Position {
@@ -300,12 +322,14 @@ impl Columns {
                     second,
                     weight,
                 } = position;
-                if first == second && width > 1 {
+                let (first, weight) = if first == second && width > 1 {
                     // The last texel is the second one of the last pair.
                     (first - 1, [256; 4])
                 } else {
                     (first, [weight; 4])
-                }
+                };
+                max_first = max_first.max(first);
+                (first, weight)
             })
             .unzip();
         let layout = if first.len() >= BLOCK + 2
@@ -315,14 +339,26 @@ impl Columns {
         {
             PairLayout::Overlapping
         } else if !first.is_empty() && width > 1 && first.windows(2).all(|p| p[1] == p[0] + 2) {
+            let mut exceptions = Vec::new();
+            let mut sparse = true;
+            for (index, weight) in weights.iter().enumerate() {
+                if weight[0] != 128 {
+                    exceptions.push((index as u32, weight[0]));
+                    if exceptions.len() * 8 > first.len() {
+                        sparse = false;
+                        break;
+                    }
+                }
+            }
             PairLayout::Disjoint {
-                equal_weights: weights.iter().all(|w| w[0] == 128),
+                exceptions: sparse.then_some(exceptions),
             }
         } else {
             PairLayout::Scattered
         };
         Self {
             first,
+            max_first,
             weights,
             layout,
         }
@@ -529,8 +565,8 @@ mod tests {
         assert!(matches!(
             columns.layout,
             PairLayout::Disjoint {
-                equal_weights: true
-            }
+                exceptions: Some(ref exceptions)
+            } if exceptions.is_empty()
         ));
         for a in 0..=255u32 {
             let mut row = [0; 256];
@@ -628,5 +664,152 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn halving_real_widths_uses_sparse_disjoint_exceptions_and_matches_per_pixel_mix() {
+        for (src, dst) in [(1920, 960), (3840, 1920), (1440, 720), (720, 360)] {
+            let pixels = (0..src)
+                .map(|i| (i as u32).wrapping_mul(0x2916_fa83))
+                .collect::<Vec<_>>();
+            let positions =
+                Position::along(0..dst as i32, 0.0, dst as f32, src).collect::<Vec<_>>();
+            let columns = Columns::new(positions.iter().copied(), src);
+            assert!(
+                matches!(
+                    columns.layout,
+                    PairLayout::Disjoint {
+                        exceptions: Some(ref exceptions)
+                    } if !exceptions.is_empty()
+                ),
+                "{src}->{dst} should use sparse disjoint exceptions"
+            );
+            let mut row = vec![0u32; dst];
+            u32::mix_columns(&mut row, &pixels, &columns);
+            for (i, (&pixel, &pos)) in row.iter().zip(&positions).enumerate() {
+                let expected =
+                    pixels[pos.first as usize].mix(pixels[pos.second as usize], pos.weight);
+                assert_eq!(pixel, expected, "{src}->{dst} column {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn disjoint_density_cutoff_and_short_buffers_match_scalar_mix() {
+        let pixels = (0..16u32)
+            .map(|i| i.wrapping_mul(0x2916_fa83) ^ 0x1357_2468)
+            .collect::<Vec<_>>();
+        let make_positions = |non_half: usize| {
+            (0..8u32)
+                .map(|i| Position {
+                    first: i * 2,
+                    second: i * 2 + 1,
+                    weight: if (i as usize) < non_half { 64 } else { 128 },
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // 1 of 8 differs (exact 1/8 cutoff): stays sparse.
+        let sparse_pos = make_positions(1);
+        let sparse = Columns::new(sparse_pos.iter().copied(), pixels.len());
+        assert!(matches!(
+            sparse.layout,
+            PairLayout::Disjoint {
+                exceptions: Some(ref exceptions)
+            } if exceptions.len() == 1 && exceptions[0] == (0, 64)
+        ));
+        let mut row = vec![0u32; 8];
+        u32::mix_columns(&mut row, &pixels, &sparse);
+        for (i, &pos) in sparse_pos.iter().enumerate() {
+            assert_eq!(
+                row[i],
+                pixels[pos.first as usize].mix(pixels[pos.second as usize], pos.weight)
+            );
+        }
+
+        // 2 of 8 differ (> 1/8 cutoff): falls back to dense weights.
+        let dense_pos = make_positions(2);
+        let dense = Columns::new(dense_pos.iter().copied(), pixels.len());
+        assert!(matches!(
+            dense.layout,
+            PairLayout::Disjoint { exceptions: None }
+        ));
+        u32::mix_columns(&mut row, &pixels, &dense);
+        for (i, &pos) in dense_pos.iter().enumerate() {
+            assert_eq!(
+                row[i],
+                pixels[pos.first as usize].mix(pixels[pos.second as usize], pos.weight)
+            );
+        }
+
+        // Short row and short texel buffer on sparse Disjoint with an exception at the end.
+        let tail_pos = (0..8u32)
+            .map(|i| Position {
+                first: i * 2,
+                second: i * 2 + 1,
+                weight: if i == 7 { 200 } else { 128 },
+            })
+            .collect::<Vec<_>>();
+        let tail = Columns::new(tail_pos.iter().copied(), pixels.len());
+        let mut short_row = vec![0u32; 4];
+        u32::mix_columns(&mut short_row, &pixels, &tail);
+        for i in 0..4 {
+            assert_eq!(short_row[i], pixels[i * 2].mix(pixels[i * 2 + 1], 128));
+        }
+        let mut row_short_tex = vec![0u32; 8];
+        u32::mix_columns(&mut row_short_tex, &pixels[..10], &tail);
+        for i in 0..5 {
+            assert_eq!(row_short_tex[i], pixels[i * 2].mix(pixels[i * 2 + 1], 128));
+        }
+
+        // Scattered fallback for 1-texel rows, out-of-range texel slices, and exact last valid pair.
+        let scat_pos = [
+            Position {
+                first: 0,
+                second: 1,
+                weight: 90,
+            },
+            Position {
+                first: 14,
+                second: 15,
+                weight: 170,
+            },
+            Position {
+                first: 4,
+                second: 5,
+                weight: 33,
+            },
+        ];
+        let scat = Columns::new(scat_pos.iter().copied(), pixels.len());
+        assert!(matches!(scat.layout, PairLayout::Scattered));
+        assert_eq!(scat.max_first, 14);
+        let mut scat_row = [0u32; 3];
+        u32::mix_columns(&mut scat_row, &pixels, &scat);
+        for (i, &pos) in scat_pos.iter().enumerate() {
+            assert_eq!(
+                scat_row[i],
+                pixels[pos.first as usize].mix(pixels[pos.second as usize], pos.weight)
+            );
+        }
+        u32::mix_columns(&mut scat_row, &pixels[..6], &scat);
+        for (i, &pos) in scat_pos.iter().enumerate() {
+            let [a, b] = pair(&pixels[..6], pos.first);
+            assert_eq!(scat_row[i], a.mix(b, pos.weight));
+        }
+        // Boundary: max_first == texels.len() - 1 must fall back to pair().
+        u32::mix_columns(&mut scat_row, &pixels[..15], &scat);
+        for (i, &pos) in scat_pos.iter().enumerate() {
+            let [a, b] = pair(&pixels[..15], pos.first);
+            assert_eq!(scat_row[i], a.mix(b, pos.weight));
+        }
+        let single_pos = [Position {
+            first: 0,
+            second: 0,
+            weight: 0,
+        }; 3];
+        let single = Columns::new(single_pos.iter().copied(), 1);
+        let mut single_row = [0u32; 3];
+        u32::mix_columns(&mut single_row, &[0x1122_3344], &single);
+        assert_eq!(single_row, [0x1122_3344; 3]);
     }
 }
