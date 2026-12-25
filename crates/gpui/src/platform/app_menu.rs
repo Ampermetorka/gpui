@@ -322,7 +322,7 @@ pub(crate) fn init_app_menus(platform: &dyn Platform, app: &Rc<AppCell>) {
 
 #[cfg(test)]
 mod tests {
-    use crate::{App, Menu, MenuItem, NoAction};
+    use crate::{Action, App, Menu, MenuItem, NoAction, Platform};
 
     #[gpui::test]
     fn menu_shortcuts_follow_focus(cx: &mut gpui::TestAppContext) {
@@ -366,8 +366,11 @@ mod tests {
                 })
                 .unwrap();
             cx.run_until_parked();
-            let mut callback = cx.platform().menu_command_state.borrow_mut();
-            let validate = callback.as_mut().unwrap();
+            let callbacks = cx.platform().callbacks();
+            let validate = |action: &dyn Action| {
+                let slot = &callbacks.validate_app_menu_command;
+                slot.with(|validate| validate(action)).unwrap()
+            };
             let keymap = cx.read(App::key_bindings);
             let borrowed = keymap.borrow_mut();
             assert!(validate(&Run).is_none());
@@ -406,8 +409,11 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
 
-        let mut callback = cx.platform().menu_command_state.borrow_mut();
-        let validate = callback.as_mut().unwrap();
+        let callbacks = cx.platform().callbacks();
+        let validate = |action: &dyn Action| {
+            let slot = &callbacks.validate_app_menu_command;
+            slot.with(|validate| validate(action)).unwrap()
+        };
         cx.read(|_| assert!(validate(&Run).is_some()));
         cx.update(|_| assert!(validate(&Run).is_none()));
     }
@@ -442,11 +448,9 @@ mod tests {
                 .update(cx, |_, window, _| window.has_pending_keystrokes())
                 .unwrap()
         );
-        cx.platform()
-            .will_open_app_menu
-            .borrow_mut()
-            .as_mut()
-            .unwrap()();
+        let callbacks = cx.platform().callbacks();
+        let will_open = || callbacks.will_open_app_menu.with(|callback| callback());
+        assert!(will_open().is_some());
         assert!(
             !window
                 .update(cx, |_, window, _| window.has_pending_keystrokes())
@@ -459,10 +463,7 @@ mod tests {
                 .update(cx, |_, window, _| window.has_pending_keystrokes())
                 .unwrap()
         );
-        {
-            let platform = cx.platform();
-            cx.read(|_| platform.will_open_app_menu.borrow_mut().as_mut().unwrap()());
-        }
+        assert!(cx.read(|_| will_open()).is_some());
         assert!(
             window
                 .update(cx, |_, window, _| window.has_pending_keystrokes())
@@ -481,10 +482,7 @@ mod tests {
                 .update(cx, |_, window, _| window.has_pending_keystrokes())
                 .unwrap()
         );
-        {
-            let platform = cx.platform();
-            cx.update(|_| platform.will_open_app_menu.borrow_mut().as_mut().unwrap()());
-        }
+        assert!(cx.update(|_| will_open()).is_some());
         assert!(
             window
                 .update(cx, |_, window, _| window.has_pending_keystrokes())
@@ -532,21 +530,17 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
 
-        cx.platform().app_menu_action.borrow_mut().as_mut().unwrap()(&Run);
+        let callbacks = cx.platform().callbacks();
+        let run = || callbacks.app_menu_action.with(|callback| callback(&Run));
+        assert!(run().is_some());
         assert_eq!(runs.get(), 1);
 
-        {
-            let platform = cx.platform();
-            cx.read(|_| platform.app_menu_action.borrow_mut().as_mut().unwrap()(&Run));
-        }
+        assert!(cx.read(|_| run()).is_some());
         assert_eq!(runs.get(), 1);
         cx.run_until_parked();
         assert_eq!(runs.get(), 2);
 
-        {
-            let platform = cx.platform();
-            cx.update(|_| platform.app_menu_action.borrow_mut().as_mut().unwrap()(&Run));
-        }
+        assert!(cx.update(|_| run()).is_some());
         assert_eq!(runs.get(), 2);
         cx.run_until_parked();
         assert_eq!(runs.get(), 3);

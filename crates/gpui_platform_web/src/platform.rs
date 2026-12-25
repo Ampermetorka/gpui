@@ -13,9 +13,9 @@ use futures::channel::oneshot;
 use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardEntry, ClipboardImagePreferences, ClipboardItem,
     ClipboardKind, ClipboardReadError, ClipboardString, CursorStyle, ForegroundExecutor,
-    GestureTuning, PathPromptOptions, Platform, PlatformDisplay, PlatformGestures,
-    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, ScrollPhysics, Task,
-    WindowAppearance, WindowKind, WindowParams, popup::PopupNotSupportedError,
+    GestureTuning, PathPromptOptions, Platform, PlatformCallbacks, PlatformDisplay,
+    PlatformGestures, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, ScrollPhysics,
+    Task, WindowAppearance, WindowKind, WindowParams, popup::PopupNotSupportedError,
 };
 use gpui_renderer_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
 use std::{
@@ -37,7 +37,7 @@ pub struct WebPlatform {
     text_system: Arc<dyn PlatformTextSystem>,
     active_window: Rc<RefCell<Option<AnyWindowHandle>>>,
     active_display: Rc<dyn PlatformDisplay>,
-    callbacks: RefCell<WebPlatformCallbacks>,
+    callbacks: Rc<PlatformCallbacks>,
     backend_preference: WebBackendPreference,
     wgpu_context: Rc<RefCell<Option<WgpuContext>>>,
     prepared_window: Rc<RefCell<Option<PreparedWebWindow>>>,
@@ -132,14 +132,6 @@ impl std::fmt::Display for WebWindowError {
 
 impl std::error::Error for WebWindowError {}
 
-#[derive(Default)]
-struct WebPlatformCallbacks {
-    open_urls: Option<Box<dyn FnMut(Vec<String>)>>,
-    quit: Option<Box<dyn FnMut() -> bool>>,
-    reopen: Option<Box<dyn FnMut()>>,
-    keyboard_layout_change: Option<Box<dyn FnMut()>>,
-}
-
 impl WebPlatform {
     pub fn new(allow_multi_threading: bool) -> Self {
         Self::new_with_backend(allow_multi_threading, WebBackendPreference::Auto)
@@ -196,7 +188,7 @@ impl WebPlatform {
             text_system,
             active_window: Rc::new(RefCell::new(None)),
             active_display,
-            callbacks: RefCell::new(WebPlatformCallbacks::default()),
+            callbacks: Rc::default(),
             backend_preference,
             wgpu_context: Rc::new(RefCell::new(None)),
             prepared_window: Rc::new(RefCell::new(None)),
@@ -365,8 +357,6 @@ impl Platform for WebPlatform {
     }
 
     // The browser is the only display, and it never changes.
-    fn on_displays_changed(&self, _callback: Box<dyn FnMut()>) {}
-
     fn active_window(&self) -> Option<AnyWindowHandle> {
         *self.active_window.borrow()
     }
@@ -464,10 +454,6 @@ impl Platform for WebPlatform {
         }
     }
 
-    fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
-        self.callbacks.borrow_mut().open_urls = Some(callback);
-    }
-
     fn register_url_scheme(&self, _url: &str) -> Task<Result<()>> {
         Task::ready(Ok(()))
     }
@@ -502,12 +488,8 @@ impl Platform for WebPlatform {
 
     fn open_with_system(&self, _path: &Path) {}
 
-    fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
-        self.callbacks.borrow_mut().quit = Some(callback);
-    }
-
-    fn on_reopen(&self, callback: Box<dyn FnMut()>) {
-        self.callbacks.borrow_mut().reopen = Some(callback);
+    fn callbacks(&self) -> Rc<PlatformCallbacks> {
+        self.callbacks.clone()
     }
 
     fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
@@ -674,10 +656,6 @@ impl Platform for WebPlatform {
 
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
         Box::new(WebKeyboardLayout)
-    }
-
-    fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {
-        self.callbacks.borrow_mut().keyboard_layout_change = Some(callback);
     }
 }
 

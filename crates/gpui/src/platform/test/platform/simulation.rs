@@ -98,13 +98,7 @@ impl TestPlatform {
     }
 
     fn report_displays_changed(&self) {
-        let callback = self.displays_changed_callback.borrow_mut().take();
-        if let Some(mut callback) = callback {
-            callback();
-            self.displays_changed_callback
-                .borrow_mut()
-                .get_or_insert(callback);
-        }
+        self.callbacks.displays_changed.with(|callback| callback());
     }
 
     /// Receives the executable path and arguments from the next restart request.

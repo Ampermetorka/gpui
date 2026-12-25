@@ -1065,15 +1065,8 @@ impl WaylandClientStatePtr {
     fn report_displays_changed(&self) {
         self.get_client().borrow_mut().refresh_cursor_scale();
         let common = self.get_client().borrow().common.clone();
-        let callback = common.borrow_mut().callbacks.displays_changed.take();
-        if let Some(mut callback) = callback {
-            callback();
-            common
-                .borrow_mut()
-                .callbacks
-                .displays_changed
-                .get_or_insert(callback);
-        }
+        let callbacks = common.borrow().callbacks.clone();
+        callbacks.displays_changed.with(|callback| callback());
     }
 
     fn set_double_click_interval(&self, interval: Duration) {
@@ -1385,26 +1378,11 @@ impl WaylandClientStatePtr {
             Some(keymap_state) => LinuxKeyboardLayout::from_xkb(keymap_state),
             None => LinuxKeyboardLayout::new(UNKNOWN_KEYBOARD_LAYOUT_NAME),
         };
-        let changed = layout != state.keyboard_layout;
-        if changed {
+        if layout != state.keyboard_layout {
             state.keyboard_layout = layout;
-        }
-
-        let callback = changed
-            .then(|| {
-                state
-                    .common
-                    .borrow_mut()
-                    .callbacks
-                    .keyboard_layout_change
-                    .take()
-            })
-            .flatten();
-        if let Some(mut callback) = callback {
+            let callbacks = state.common.borrow().callbacks.clone();
             drop(state);
-            callback();
-            state = client.borrow_mut();
-            state.common.borrow_mut().callbacks.keyboard_layout_change = Some(callback);
+            callbacks.keyboard_layout_change.with(|callback| callback());
         }
     }
 
@@ -1957,21 +1935,12 @@ impl WaylandConnection {
                     XDPEvent::TextScaleFactor(scale) => {
                         if let Some(client) = client.0.upgrade() {
                             let common = client.borrow().common.clone();
-                            let callback = {
-                                let mut common = common.borrow_mut();
-                                if common.text_scale_factor == scale {
-                                    None
-                                } else {
-                                    common.text_scale_factor = scale;
-                                    common.callbacks.text_scale_factor_change.take()
-                                }
-                            };
-                            if let Some(mut callback) = callback {
-                                callback();
-                                let mut common = common.borrow_mut();
-                                if common.callbacks.text_scale_factor_change.is_none() {
-                                    common.callbacks.text_scale_factor_change = Some(callback);
-                                }
+                            let previous =
+                                mem::replace(&mut common.borrow_mut().text_scale_factor, scale);
+                            if previous != scale {
+                                let callbacks = common.borrow().callbacks.clone();
+                                let slot = &callbacks.text_scale_factor_change;
+                                slot.with(|callback| callback());
                             }
                         }
                     }
@@ -6144,12 +6113,8 @@ mod tests {
         assert_eq!(cancelled.0.primary_output_scale(), 2);
 
         let topology_changes = Rc::new(Cell::new(0));
-        client
-            .state()
-            .common
-            .borrow_mut()
-            .callbacks
-            .displays_changed = Some(Box::new({
+        let callbacks = client.state().common.borrow().callbacks.clone();
+        callbacks.displays_changed.set(Box::new({
             let topology_changes = topology_changes.clone();
             move || topology_changes.set(topology_changes.get() + 1)
         }));

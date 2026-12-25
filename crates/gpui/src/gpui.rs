@@ -307,7 +307,7 @@ pub use platform::{
     WindowVisibility, WindowingRequest, get_gamma_correction_ratios, popup,
     refresh_interval_from_hz, validate_url_scheme,
 };
-pub use platform::{CallbackSlot, WindowCallbacks};
+pub use platform::{CallbackSlot, PlatformCallbacks, WindowCallbacks};
 #[cfg(feature = "bench-support")]
 pub use platform::{GpuStats, GpuStatsUnsupported};
 #[expect(deprecated)]

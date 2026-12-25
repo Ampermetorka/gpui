@@ -39,9 +39,9 @@ use crate::linux::{
 use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind,
     CursorStyle, ForegroundExecutor, GraphicalEnvironment, HeadlessWindows, PathPromptOptions,
-    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow,
-    PowerMode, Result, RunnableVariant, Task, WindowAppearance, WindowButtonLayout, WindowParams,
-    WindowingModes, WindowingRequest,
+    Platform, PlatformCallbacks, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
+    PlatformWindow, PowerMode, Result, RunnableVariant, Task, WindowAppearance, WindowButtonLayout,
+    WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{
@@ -70,19 +70,6 @@ fn file_picker_response_was_cancelled(error: &ashpd::Error) -> bool {
         error,
         ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)
     )
-}
-
-#[derive(Default)]
-pub(crate) struct PlatformHandlers {
-    pub(crate) open_urls: Option<Box<dyn FnMut(Vec<String>)>>,
-    pub(crate) quit: Option<Box<dyn FnMut() -> bool>>,
-    pub(crate) reopen: Option<Box<dyn FnMut()>>,
-    pub(crate) keyboard_layout_change: Option<Box<dyn FnMut()>>,
-    pub(crate) text_scale_factor_change: Option<Box<dyn FnMut()>>,
-    pub(crate) system_sleep: Option<Box<dyn FnMut()>>,
-    pub(crate) system_wake: Option<Box<dyn FnMut()>>,
-    pub(crate) power_mode_change: Option<Box<dyn FnMut()>>,
-    pub(crate) displays_changed: Option<Box<dyn FnMut()>>,
 }
 
 /// A system power change, forwarded from D-Bus to the client's event loop.
@@ -139,7 +126,7 @@ pub(crate) struct LinuxCommon {
     #[cfg(any(feature = "wayland", feature = "x11"))]
     pub(crate) titlebar_double_click: TitlebarDoubleClick,
     pub(crate) text_scale_factor: f32,
-    pub(crate) callbacks: PlatformHandlers,
+    pub(crate) callbacks: Rc<PlatformCallbacks>,
     pub(crate) signal: LoopSignal,
     app_identity: Option<AppIdentity>,
     pub(crate) system_notifications: SystemNotificationState,
@@ -185,8 +172,6 @@ impl LinuxCommon {
             _ => LinuxTextSystem::new(),
         });
 
-        let callbacks = PlatformHandlers::default();
-
         let dispatcher = Arc::new(LinuxDispatcher::new(main_sender));
 
         let foreground_executor = ForegroundExecutor::new(dispatcher);
@@ -201,7 +186,7 @@ impl LinuxCommon {
             #[cfg(any(feature = "wayland", feature = "x11"))]
             titlebar_double_click: TitlebarDoubleClick::default(),
             text_scale_factor: 1.0,
-            callbacks,
+            callbacks: Rc::default(),
             signal,
             app_identity: None,
             system_notifications: SystemNotificationState::new(),
@@ -296,26 +281,13 @@ impl LinuxCommon {
                 after_wake();
             }
         }
-        fn slot(
-            callbacks: &mut PlatformHandlers,
-            event: SystemPowerEvent,
-        ) -> &mut Option<Box<dyn FnMut()>> {
-            match event {
-                SystemPowerEvent::Sleep => &mut callbacks.system_sleep,
-                SystemPowerEvent::Wake => &mut callbacks.system_wake,
-                SystemPowerEvent::ModeChanged(_) => &mut callbacks.power_mode_change,
-            }
-        }
-        let callback = slot(&mut common.borrow_mut().callbacks, event).take();
-        if let Some(mut callback) = callback {
-            callback();
-            let mut common = common.borrow_mut();
-            let slot = slot(&mut common.callbacks, event);
-            // The callback may have replaced itself.
-            if slot.is_none() {
-                *slot = Some(callback);
-            }
-        }
+        let callbacks = common.borrow().callbacks.clone();
+        let slot = match event {
+            SystemPowerEvent::Sleep => &callbacks.system_sleep,
+            SystemPowerEvent::Wake => &callbacks.system_wake,
+            SystemPowerEvent::ModeChanged(_) => &callbacks.power_mode_change,
+        };
+        slot.with(|callback| callback());
     }
 }
 
@@ -596,29 +568,9 @@ impl LinuxPlatform {
         drop(previous);
         // The app caches the keyboard layout and the displays, which belong to
         // the connection.
-        let callback = self
-            .common
-            .borrow_mut()
-            .callbacks
-            .keyboard_layout_change
-            .take();
-        if let Some(mut callback) = callback {
-            callback();
-            let mut common = self.common.borrow_mut();
-            // The callback may have replaced itself.
-            if common.callbacks.keyboard_layout_change.is_none() {
-                common.callbacks.keyboard_layout_change = Some(callback);
-            }
-        }
-        let callback = self.common.borrow_mut().callbacks.displays_changed.take();
-        if let Some(mut callback) = callback {
-            callback();
-            self.common
-                .borrow_mut()
-                .callbacks
-                .displays_changed
-                .get_or_insert(callback);
-        }
+        let callbacks = self.callbacks();
+        callbacks.keyboard_layout_change.with(|callback| callback());
+        callbacks.displays_changed.with(|callback| callback());
     }
 
     /// Applies a pending switch.
@@ -757,17 +709,13 @@ impl Platform for LinuxPlatform {
         self.connection.borrow().keyboard_layout()
     }
 
-    fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {
-        self.with_common(|common| common.callbacks.keyboard_layout_change = Some(callback));
-    }
-
     fn power_mode(&self) -> PowerMode {
         self.with_common(|common| common.power_mode)
     }
 
     fn on_power_mode_change(&self, callback: Box<dyn FnMut()>) {
         self.with_common(|common| {
-            common.callbacks.power_mode_change = Some(callback);
+            common.callbacks.power_mode_change.set(callback);
             #[cfg(any(feature = "wayland", feature = "x11"))]
             if common.power_mode_listener.is_none() {
                 let sender = common.power_sender.clone();
@@ -834,9 +782,8 @@ impl Platform for LinuxPlatform {
             .run(None, &mut (), |_| self.apply_pending_mode())
             .log_err();
 
-        let quit = self.with_common(|common| common.callbacks.quit.take());
-        if let Some(mut fun) = quit {
-            fun();
+        if let Some(mut quit) = self.callbacks().quit.take() {
+            quit();
         }
         #[cfg(feature = "x11")]
         crate::linux::wait_for_clipboard_handovers();
@@ -937,10 +884,6 @@ impl Platform for LinuxPlatform {
         self.connection.borrow().displays()
     }
 
-    fn on_displays_changed(&self, callback: Box<dyn FnMut()>) {
-        self.with_common(|common| common.callbacks.displays_changed = Some(callback));
-    }
-
     fn active_window(&self) -> Option<AnyWindowHandle> {
         self.connection.borrow().active_window()
     }
@@ -962,10 +905,6 @@ impl Platform for LinuxPlatform {
 
     fn open_url(&self, url: &str) {
         self.connection.borrow().open_uri(url);
-    }
-
-    fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
-        self.with_common(|common| common.callbacks.open_urls = Some(callback));
     }
 
     fn prompt_for_paths(
@@ -1135,28 +1074,20 @@ impl Platform for LinuxPlatform {
             .detach();
     }
 
-    fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
-        self.with_common(|common| {
-            common.callbacks.quit = Some(callback);
-        });
-    }
-
-    fn on_reopen(&self, callback: Box<dyn FnMut()>) {
-        self.with_common(|common| {
-            common.callbacks.reopen = Some(callback);
-        });
+    fn callbacks(&self) -> Rc<PlatformCallbacks> {
+        self.with_common(|common| common.callbacks.clone())
     }
 
     fn on_system_sleep(&self, callback: Box<dyn FnMut()>) {
         self.with_common(|common| {
-            common.callbacks.system_sleep = Some(callback);
+            common.callbacks.system_sleep.set(callback);
             common.start_power_listener();
         });
     }
 
     fn on_system_wake(&self, callback: Box<dyn FnMut()>) {
         self.with_common(|common| {
-            common.callbacks.system_wake = Some(callback);
+            common.callbacks.system_wake.set(callback);
             common.start_power_listener();
         });
     }
@@ -1283,10 +1214,6 @@ impl Platform for LinuxPlatform {
 
     fn text_scale_factor(&self) -> f32 {
         self.with_common(|common| common.text_scale_factor)
-    }
-
-    fn on_text_scale_factor_change(&self, callback: Box<dyn FnMut()>) {
-        self.with_common(|common| common.callbacks.text_scale_factor_change = Some(callback));
     }
 
     fn register_url_scheme(&self, scheme: &str) -> Task<anyhow::Result<()>> {
@@ -2632,13 +2559,15 @@ mod tests {
         let (common, _, _) = LinuxCommon::new(event_loop.get_signal());
         let common = Rc::new(RefCell::new(common));
         let calls = Rc::new(RefCell::new(Vec::new()));
-        common.borrow_mut().callbacks.power_mode_change = Some(Box::new({
+        let callbacks = common.borrow().callbacks.clone();
+        callbacks.power_mode_change.set(Box::new({
             let common = Rc::downgrade(&common);
             let calls = calls.clone();
             move || {
                 let common = common.upgrade().expect("common is alive");
                 calls.borrow_mut().push((common.borrow().power_mode, false));
-                common.borrow_mut().callbacks.power_mode_change = Some(Box::new({
+                let callbacks = common.borrow().callbacks.clone();
+                callbacks.power_mode_change.set(Box::new({
                     let common = Rc::downgrade(&common);
                     let calls = calls.clone();
                     move || {

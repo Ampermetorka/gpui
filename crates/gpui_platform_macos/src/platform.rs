@@ -17,9 +17,9 @@ use gpui::{
     Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, ClipboardImagePreferences,
     ClipboardItem, ClipboardKind, CursorStyle, ForegroundExecutor, GraphicalEnvironment,
     HeadlessWindows, KeyBinding, Keymap, Menu, MenuItem, OsMenu, PathPromptOptions, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result,
-    SystemMenuType, Task, ThermalState, WindowAppearance, WindowKind, WindowParams,
-    WindowingRequest, popup::PopupNotSupportedError,
+    PlatformCallbacks, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow,
+    PowerMode, Result, SystemMenuType, Task, ThermalState, WindowAppearance, WindowKind,
+    WindowParams, WindowingRequest, popup::PopupNotSupportedError,
 };
 use gpui_platform_apple::{
     keychain,
@@ -223,19 +223,10 @@ pub(crate) struct MacPlatformState {
     general_pasteboard: Option<Pasteboard>,
     clipboard_image_preferences: ClipboardImagePreferences,
     find_pasteboard: Option<Pasteboard>,
-    reopen: Option<Box<dyn FnMut()>>,
-    on_keyboard_layout_change: Option<Box<dyn FnMut()>>,
+    callbacks: Rc<PlatformCallbacks>,
     thermal_observer: Option<ProcessInfoObserver>,
     power_mode_observer: Option<ProcessInfoObserver>,
-    on_displays_changed: Option<Box<dyn FnMut()>>,
-    on_system_sleep: Option<Box<dyn FnMut()>>,
-    on_system_wake: Option<Box<dyn FnMut()>>,
     system_power_observers_registered: bool,
-    quit: Option<Box<dyn FnMut() -> bool>>,
-    menu_command: Option<Box<dyn FnMut(&dyn Action)>>,
-    validate_menu_command: Option<Box<dyn FnMut(&dyn Action) -> Option<gpui::MenuCommandState>>>,
-    will_open_menu: Option<Box<dyn FnMut()>>,
-    open_urls: Option<Box<dyn FnMut(Vec<String>)>>,
     finish_launching: Option<Box<dyn FnOnce()>>,
     dock_menu: Option<Retained<NSMenu>>,
     /// Mirrors `[NSCursor setHiddenUntilMouseMoves:]` state, which AppKit doesn't expose.
@@ -261,11 +252,7 @@ fn native_activation_policy(policy: ActivationPolicy) -> NSApplicationActivation
 
 impl MacPlatform {
     fn run_quit_callback(&self) {
-        let callback = self.0.lock().quit.take();
-        if let Some(mut callback) = callback {
-            callback();
-            self.0.lock().quit.get_or_insert(callback);
-        }
+        self.callbacks().quit.with(|callback| callback());
     }
 
     pub fn new(headless: bool) -> Self {
@@ -295,20 +282,11 @@ impl MacPlatform {
             general_pasteboard: Pasteboard::general(),
             clipboard_image_preferences: ClipboardImagePreferences::default(),
             find_pasteboard: Pasteboard::find(),
-            reopen: None,
-            quit: None,
-            menu_command: None,
-            validate_menu_command: None,
-            will_open_menu: None,
-            open_urls: None,
+            callbacks: Rc::default(),
             finish_launching: None,
             dock_menu: None,
-            on_keyboard_layout_change: None,
             thermal_observer: None,
             power_mode_observer: None,
-            on_displays_changed: None,
-            on_system_sleep: None,
-            on_system_wake: None,
             system_power_observers_registered: false,
             cursor_visible: Arc::new(AtomicBool::new(true)),
             system_notifications: crate::system_notifications::SystemNotificationState::new(),
@@ -692,10 +670,6 @@ impl Platform for MacPlatform {
             .collect()
     }
 
-    fn on_displays_changed(&self, callback: Box<dyn FnMut()>) {
-        self.0.lock().on_displays_changed = Some(callback);
-    }
-
     fn active_window(&self) -> Option<AnyWindowHandle> {
         if self.0.lock().headless_windows.is_some() {
             return None;
@@ -835,10 +809,6 @@ impl Platform for MacPlatform {
         self.foreground_executor()
             .background_executor()
             .spawn(async { done_rx.await? })
-    }
-
-    fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
-        self.0.lock().open_urls = Some(callback);
     }
 
     fn prompt_for_paths(
@@ -1003,31 +973,8 @@ impl Platform for MacPlatform {
             .detach();
     }
 
-    fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
-        self.0.lock().quit = Some(callback);
-    }
-
-    fn on_reopen(&self, callback: Box<dyn FnMut()>) {
-        self.0.lock().reopen = Some(callback);
-    }
-
-    fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {
-        self.0.lock().on_keyboard_layout_change = Some(callback);
-    }
-
-    fn on_app_menu_action(&self, callback: Box<dyn FnMut(&dyn Action)>) {
-        self.0.lock().menu_command = Some(callback);
-    }
-
-    fn on_will_open_app_menu(&self, callback: Box<dyn FnMut()>) {
-        self.0.lock().will_open_menu = Some(callback);
-    }
-
-    fn on_validate_app_menu_command(
-        &self,
-        callback: Box<dyn FnMut(&dyn Action) -> Option<gpui::MenuCommandState>>,
-    ) {
-        self.0.lock().validate_menu_command = Some(callback);
+    fn callbacks(&self) -> Rc<PlatformCallbacks> {
+        self.0.lock().callbacks.clone()
     }
 
     fn on_thermal_state_change(&self, callback: Box<dyn FnMut()>) {
@@ -1036,7 +983,7 @@ impl Platform for MacPlatform {
     }
 
     fn on_system_sleep(&self, callback: Box<dyn FnMut()>) {
-        self.0.lock().on_system_sleep = Some(callback);
+        self.callbacks().system_sleep.set(callback);
         self.ensure_system_power_observers();
     }
 
@@ -1046,7 +993,7 @@ impl Platform for MacPlatform {
     }
 
     fn on_system_wake(&self, callback: Box<dyn FnMut()>) {
-        self.0.lock().on_system_wake = Some(callback);
+        self.callbacks().system_wake.set(callback);
         self.ensure_system_power_observers();
     }
 
@@ -1439,7 +1386,7 @@ extern "C-unwind" fn did_finish_launching(this: &AnyObject, _: Sel, _: *mut AnyO
         let platform = get_mac_platform(this);
         let callback = {
             let mut state = platform.0.lock();
-            if (state.on_system_sleep.is_some() || state.on_system_wake.is_some())
+            if (state.callbacks.system_sleep.is_some() || state.callbacks.system_wake.is_some())
                 && !state.system_power_observers_registered
             {
                 register_system_power_observers(this);
@@ -1483,12 +1430,7 @@ extern "C-unwind" fn should_handle_reopen(
 ) -> Bool {
     if !has_open_windows.as_bool() {
         let platform = unsafe { get_mac_platform(this) };
-        let mut lock = platform.0.lock();
-        if let Some(mut callback) = lock.reopen.take() {
-            drop(lock);
-            callback();
-            platform.0.lock().reopen.get_or_insert(callback);
-        }
+        platform.callbacks().reopen.with(|callback| callback());
     }
     Bool::YES
 }
@@ -1500,16 +1442,8 @@ extern "C-unwind" fn will_terminate(this: &AnyObject, _: Sel, _: *mut AnyObject)
 
 extern "C-unwind" fn on_keyboard_layout_change(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let platform = unsafe { get_mac_platform(this) };
-    let mut lock = platform.0.lock();
-    if let Some(mut callback) = lock.on_keyboard_layout_change.take() {
-        drop(lock);
-        callback();
-        platform
-            .0
-            .lock()
-            .on_keyboard_layout_change
-            .get_or_insert(callback);
-    }
+    let callbacks = platform.callbacks();
+    callbacks.keyboard_layout_change.with(|callback| callback());
 }
 
 extern "C-unwind" fn on_screen_parameters_change(this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -1524,15 +1458,8 @@ extern "C-unwind" fn on_screen_parameters_change(this: &AnyObject, _: Sel, _: *m
 
     extern "C" fn on_screen_parameters_change(context: *mut c_void) {
         let platform = unsafe { &*(context as *const MacPlatform) };
-        let callback = platform.0.lock().on_displays_changed.take();
-        if let Some(mut callback) = callback {
-            callback();
-            platform
-                .0
-                .lock()
-                .on_displays_changed
-                .get_or_insert(callback);
-        }
+        let callbacks = platform.callbacks();
+        callbacks.displays_changed.with(|callback| callback());
     }
 }
 
@@ -1551,12 +1478,10 @@ extern "C-unwind" fn on_system_sleep(this: &AnyObject, _: Sel, _: *mut AnyObject
     extern "C" fn on_system_sleep(context: *mut c_void) {
         // SAFETY: context is the MacPlatform pointer queued above.
         let platform = unsafe { &*(context as *const MacPlatform) };
-        let mut lock = platform.0.lock();
-        if let Some(mut callback) = lock.on_system_sleep.take() {
-            drop(lock);
-            callback();
-            platform.0.lock().on_system_sleep.get_or_insert(callback);
-        }
+        platform
+            .callbacks()
+            .system_sleep
+            .with(|callback| callback());
     }
 }
 
@@ -1572,12 +1497,7 @@ extern "C-unwind" fn on_system_wake(this: &AnyObject, _: Sel, _: *mut AnyObject)
     extern "C" fn on_system_wake(context: *mut c_void) {
         // SAFETY: context is the MacPlatform pointer queued above.
         let platform = unsafe { &*(context as *const MacPlatform) };
-        let mut lock = platform.0.lock();
-        if let Some(mut callback) = lock.on_system_wake.take() {
-            drop(lock);
-            callback();
-            platform.0.lock().on_system_wake.get_or_insert(callback);
-        }
+        platform.callbacks().system_wake.with(|callback| callback());
     }
 }
 
@@ -1591,12 +1511,10 @@ extern "C-unwind" fn open_urls(this: &AnyObject, _: Sel, _: *mut AnyObject, urls
             .collect::<Vec<_>>()
     };
     let platform = unsafe { get_mac_platform(this) };
-    let mut lock = platform.0.lock();
-    if let Some(mut callback) = lock.open_urls.take() {
-        drop(lock);
-        callback(urls);
-        platform.0.lock().open_urls.get_or_insert(callback);
-    }
+    platform
+        .callbacks()
+        .open_urls
+        .with(|callback| callback(urls));
 }
 
 extern "C-unwind" fn handle_menu_item(this: &AnyObject, _: Sel, sender: *mut AnyObject) {
@@ -1609,11 +1527,9 @@ extern "C-unwind" fn handle_menu_item(this: &AnyObject, _: Sel, sender: *mut Any
     };
     // SAFETY: The delegate owns the platform ivar for its lifetime.
     let platform = unsafe { get_mac_platform(this) };
-    let callback = platform.0.lock().menu_command.take();
-    if let Some(mut callback) = callback {
-        callback(&*item_action.ivars().action);
-        platform.0.lock().menu_command.get_or_insert(callback);
-    }
+    let action = &*item_action.ivars().action;
+    let callbacks = platform.callbacks();
+    callbacks.app_menu_action.with(|callback| callback(action));
 }
 
 extern "C-unwind" fn validate_menu_item(this: &AnyObject, _: Sel, item: *mut NSMenuItem) -> Bool {
@@ -1627,16 +1543,12 @@ extern "C-unwind" fn validate_menu_item(this: &AnyObject, _: Sel, item: *mut NSM
     let MenuItemIvars { action, disabled } = item_action.ivars();
     // SAFETY: The delegate owns the platform ivar for its lifetime.
     let platform = unsafe { get_mac_platform(this) };
-    let Some(mut validate) = platform.0.lock().validate_menu_command.take() else {
-        return Bool::NO;
-    };
-    let state = validate(action.as_ref());
-    platform
-        .0
-        .lock()
-        .validate_menu_command
-        .get_or_insert(validate);
-    let Some(state) = state else {
+    let callbacks = platform.callbacks();
+    let validate = &callbacks.validate_app_menu_command;
+    let Some(state) = validate
+        .with(|callback| callback(action.as_ref()))
+        .flatten()
+    else {
         return Bool::NO;
     };
     set_menu_shortcut(item, state.binding.as_ref());
@@ -1681,15 +1593,10 @@ fn set_menu_shortcut(item: &NSMenuItem, binding: Option<&KeyBinding>) {
 }
 
 extern "C-unwind" fn menu_will_open(this: &AnyObject, _: Sel, _: *mut AnyObject) {
-    unsafe {
-        let platform = get_mac_platform(this);
-        let mut lock = platform.0.lock();
-        if let Some(mut callback) = lock.will_open_menu.take() {
-            drop(lock);
-            callback();
-            platform.0.lock().will_open_menu.get_or_insert(callback);
-        }
-    }
+    // SAFETY: The delegate owns the platform ivar for its lifetime.
+    let platform = unsafe { get_mac_platform(this) };
+    let callbacks = platform.callbacks();
+    callbacks.will_open_app_menu.with(|callback| callback());
 }
 
 extern "C-unwind" fn handle_dock_menu(

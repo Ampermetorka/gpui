@@ -16,8 +16,8 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    AnyWindowHandle, AppLifecyclePhase, CallbackSlot, ClipboardItem, ClipboardKind, CursorStyle,
-    ForegroundExecutor, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    AnyWindowHandle, ClipboardItem, ClipboardKind, CursorStyle, ForegroundExecutor,
+    PathPromptOptions, Platform, PlatformCallbacks, PlatformDisplay, PlatformKeyboardLayout,
     PlatformTextSystem, PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance,
     WindowParams,
 };
@@ -53,7 +53,6 @@ pub(crate) struct IosPlatformState {
     power_mode_observer: RefCell<Option<ProcessInfoObserver>>,
     display_observers: RefCell<Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
     display_task: RefCell<Option<Task<()>>>,
-    displays_changed_callback: CallbackSlot<Box<dyn FnMut()>>,
 }
 
 impl Default for IosPlatform {
@@ -77,7 +76,6 @@ impl IosPlatform {
             power_mode_observer: RefCell::new(None),
             display_observers: RefCell::new(Vec::new()),
             display_task: RefCell::new(None),
-            displays_changed_callback: CallbackSlot::default(),
         });
         let (sender, mut receiver) = mpsc::unbounded();
         let block = RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
@@ -103,7 +101,8 @@ impl IosPlatform {
         let task = state.foreground_executor.spawn(async move {
             while receiver.next().await.is_some() {
                 if let Some(state) = weak_state.upgrade() {
-                    state.displays_changed_callback.with(|callback| callback());
+                    let callbacks = &state.application.callbacks;
+                    callbacks.displays_changed.with(|callback| callback());
                 }
             }
         });
@@ -186,10 +185,6 @@ impl Platform for IosPlatform {
             os: gpui::OperatingSystem::Ios,
             target: gpui::PlatformTarget::Native,
         }
-    }
-
-    fn on_displays_changed(&self, callback: Box<dyn FnMut()>) {
-        self.0.displays_changed_callback.set(callback);
     }
 
     fn foreground_executor(&self) -> ForegroundExecutor {
@@ -294,10 +289,6 @@ impl Platform for IosPlatform {
         }
     }
 
-    fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
-        self.0.application.open_urls.set(callback);
-    }
-
     fn register_url_scheme(&self, _url: &str) -> Task<Result<()>> {
         // URL schemes on iOS are registered in Info.plist, not programmatically
         Task::ready(Ok(()))
@@ -340,15 +331,8 @@ impl Platform for IosPlatform {
         // Would use UIDocumentInteractionController or UIActivityViewController
     }
 
-    fn on_quit(&self, mut callback: Box<dyn FnMut() -> bool>) {
-        self.0.application.quit.set(Box::new(move || {
-            // UIKit's termination notification cannot be vetoed.
-            callback();
-        }));
-    }
-
-    fn on_reopen(&self, _callback: Box<dyn FnMut()>) {
-        // iOS handles app reopening through scene lifecycle
+    fn callbacks(&self) -> Rc<PlatformCallbacks> {
+        self.0.application.callbacks.clone()
     }
 
     fn prevent_app_nap(&self, reason: &str) -> gpui::ActivityGuard {
@@ -359,14 +343,6 @@ impl Platform for IosPlatform {
         Task::ready(Err(anyhow!(
             "Idle sleep prevention is not implemented for iOS"
         )))
-    }
-
-    fn on_app_lifecycle(&self, callback: Box<dyn FnMut(AppLifecyclePhase)>) {
-        self.0.application.app_lifecycle.set(callback);
-    }
-
-    fn on_memory_warning(&self, callback: Box<dyn FnMut()>) {
-        self.0.application.memory_warning.set(callback);
     }
 
     fn app_path(&self) -> Result<PathBuf> {
@@ -446,10 +422,6 @@ impl Platform for IosPlatform {
             .foreground_executor
             .background_executor()
             .spawn(async move { Ok(keychain::delete_credentials(&url)?) })
-    }
-
-    fn on_keyboard_layout_change(&self, _callback: Box<dyn FnMut()>) {
-        // iOS handles keyboard layout changes differently
     }
 
     fn thermal_state(&self) -> ThermalState {
