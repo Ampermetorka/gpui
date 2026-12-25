@@ -1373,6 +1373,8 @@ impl Drop for X11Window {
         state.buffer_release = None;
         // The window can be dropped during the frame that its window manager waits for.
         state.sync_counter_after_frame.take();
+        // A dialog that was opened from this window keeps the state alive.
+        state.accesskit_adapter.take();
 
         maybe!({
             check_reply(
@@ -3346,17 +3348,9 @@ impl PlatformWindow for X11Window {
     }
 
     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
-        let activation_handler = TrivialActivationHandler {
-            callback: callbacks.activation,
-        };
-        let action_handler = TrivialActionHandler(callbacks.action);
-        let deactivation_handler = TrivialDeactivationHandler {
-            callback: callbacks.deactivation,
-        };
-
+        let (activation_handler, action_handler, deactivation_handler) = callbacks.into_handlers();
         let adapter =
             accesskit_unix::Adapter::new(activation_handler, action_handler, deactivation_handler);
-
         self.0.state.borrow_mut().accesskit_adapter = Some(adapter);
     }
 
@@ -3389,34 +3383,6 @@ impl PlatformWindow for X11Window {
             // are already part of them and must not move the inner rect.
             adapter.set_root_window_bounds(window_rect, window_rect);
         }
-    }
-}
-
-struct TrivialActivationHandler {
-    callback: Box<dyn Fn() -> Option<accesskit::TreeUpdate> + Send + 'static>,
-}
-
-impl accesskit::ActivationHandler for TrivialActivationHandler {
-    fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
-        (self.callback)()
-    }
-}
-
-struct TrivialActionHandler(Box<dyn Fn(accesskit::ActionRequest) + Send + 'static>);
-
-impl accesskit::ActionHandler for TrivialActionHandler {
-    fn do_action(&mut self, request: accesskit::ActionRequest) {
-        (self.0)(request);
-    }
-}
-
-struct TrivialDeactivationHandler {
-    callback: Box<dyn Fn() + Send + 'static>,
-}
-
-impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
-    fn deactivate_accessibility(&mut self) {
-        (self.callback)();
     }
 }
 
@@ -4518,5 +4484,21 @@ mod tests {
         assert_eq!(returned_first, Some(first_bounds));
         assert_eq!(returned_second, Some(second_bounds));
         assert_eq!(*events.borrow(), ["first:bounds", "second:bounds"]);
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn isolated_display_a_closed_window_leaves_the_accessibility_tree_while_its_dialog_is_open() {
+        let (window, state) = x11_window();
+        window.a11y_init(gpui::A11yCallbacks {
+            activation: Box::new(|| None),
+            action: Box::new(|_| {}),
+            deactivation: Box::new(|| {}),
+        });
+        assert!(state.state.borrow().accesskit_adapter.is_some());
+
+        drop(window);
+        // The dialog holds its parent like this.
+        assert!(state.state.borrow().accesskit_adapter.is_none());
     }
 }

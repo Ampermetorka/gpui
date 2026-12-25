@@ -1837,7 +1837,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
-        let action_handler = A11yActionHandler(callbacks.action);
+        let (activation_handler, action_handler, _) = callbacks.into_handlers();
         let is_focused = unsafe { GetForegroundWindow() } == self.inner.hwnd;
 
         let adapter = accesskit_windows::Adapter::new(
@@ -1845,10 +1845,6 @@ impl PlatformWindow for WindowsWindow {
             is_focused,
             action_handler,
         );
-
-        let activation_handler = A11yActivationHandler {
-            callback: callbacks.activation,
-        };
 
         *self.state.a11y.adapter.borrow_mut() = Some(A11yAdapter {
             adapter,
@@ -1919,24 +1915,6 @@ impl A11yState {
 struct A11yAdapter {
     adapter: accesskit_windows::Adapter,
     activation_handler: A11yActivationHandler,
-}
-
-struct A11yActivationHandler {
-    callback: Box<dyn Fn() -> Option<accesskit::TreeUpdate> + Send + 'static>,
-}
-
-impl accesskit::ActivationHandler for A11yActivationHandler {
-    fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
-        (self.callback)()
-    }
-}
-
-struct A11yActionHandler(Box<dyn Fn(accesskit::ActionRequest) + Send + 'static>);
-
-impl accesskit::ActionHandler for A11yActionHandler {
-    fn do_action(&mut self, request: accesskit::ActionRequest) {
-        (self.0)(request);
-    }
 }
 
 #[implement(IDropTarget)]

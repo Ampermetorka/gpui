@@ -1149,6 +1149,50 @@ pub struct A11yCallbacks {
     pub deactivation: Box<dyn Fn() + Send + 'static>,
 }
 
+impl A11yCallbacks {
+    /// The callbacks as the handlers that the AccessKit adapter of each platform takes.
+    pub fn into_handlers(
+        self,
+    ) -> (
+        A11yActivationHandler,
+        A11yActionHandler,
+        A11yDeactivationHandler,
+    ) {
+        (
+            A11yActivationHandler(self.activation),
+            A11yActionHandler(self.action),
+            A11yDeactivationHandler(self.deactivation),
+        )
+    }
+}
+
+/// Calls [`A11yCallbacks::activation`].
+pub struct A11yActivationHandler(Box<dyn Fn() -> Option<accesskit::TreeUpdate> + Send + 'static>);
+
+impl accesskit::ActivationHandler for A11yActivationHandler {
+    fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
+        (self.0)()
+    }
+}
+
+/// Calls [`A11yCallbacks::action`].
+pub struct A11yActionHandler(Box<dyn Fn(accesskit::ActionRequest) + Send + 'static>);
+
+impl accesskit::ActionHandler for A11yActionHandler {
+    fn do_action(&mut self, request: accesskit::ActionRequest) {
+        (self.0)(request);
+    }
+}
+
+/// Calls [`A11yCallbacks::deactivation`].
+pub struct A11yDeactivationHandler(Box<dyn Fn() + Send + 'static>);
+
+impl accesskit::DeactivationHandler for A11yDeactivationHandler {
+    fn deactivate_accessibility(&mut self) {
+        (self.0)();
+    }
+}
+
 /// The source of a platform frame request's timestamp.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
 pub enum FrameRequestSource {
