@@ -18,6 +18,7 @@ use std::{
     ops::Range,
     path::PathBuf,
     rc::Rc,
+    time::Duration,
 };
 use windows::{
     Win32::{
@@ -35,7 +36,7 @@ use windows::{
             SystemServices::{MK_CONTROL, MK_LBUTTON, MK_RBUTTON, MK_SHIFT, MK_XBUTTON1},
         },
         UI::{
-            Input::KeyboardAndMouse::{GetCapture, VK_F8},
+            Input::KeyboardAndMouse::{GetCapture, VK_F8, VK_RETURN},
             Shell::SHCreateDataObject,
             WindowsAndMessaging::*,
         },
@@ -50,7 +51,7 @@ fn handled_keys_end_the_pending_dead_key() -> anyhow::Result<()> {
             ActivateKeyboardLayout, GetKeyboardLayoutList, GetKeyboardState, HKL, KLF_NOTELLSHELL,
             LoadKeyboardLayoutW, MAPVK_VK_TO_VSC, MapVirtualKeyW, SetKeyboardState,
             UnloadKeyboardLayout, VK_A, VK_BACK, VK_CONTROL, VK_E, VK_ESCAPE, VK_F9, VK_LEFT,
-            VK_OEM_7, VK_Q, VK_RETURN, VK_TAB,
+            VK_OEM_7, VK_Q, VK_TAB,
         },
         core::w,
     };
@@ -208,6 +209,67 @@ fn function_key_messages_reach_the_window_in_order() -> anyhow::Result<()> {
         matches!(down, Some(PlatformInput::KeyDown(event)) if event.keystroke.key == "f8" && !event.is_held)
     );
     assert!(matches!(up, Some(PlatformInput::KeyUp(event)) if event.keystroke.key == "f8"));
+    Ok(())
+}
+
+#[test]
+fn a_key_reaches_the_app_once_from_any_message_loop() -> anyhow::Result<()> {
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let results = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |_, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            [(true, true), (true, false), (false, true), (false, false)].map(
+                |(foreign, handled)| {
+                    let keys = Rc::new(RefCell::new(Vec::new()));
+                    inner.state.callbacks.input.set(Some(Box::new({
+                        let keys = keys.clone();
+                        move |event| {
+                            if let PlatformInput::KeyDown(event) = event {
+                                keys.borrow_mut().push(event.keystroke.key);
+                            }
+                            DispatchEventResult {
+                                propagate: !handled,
+                                default_prevented: false,
+                            }
+                        }
+                    })));
+                    let mut msg = MSG::default();
+                    let mut take = |message| {
+                        // SAFETY: This only takes messages of the live test HWND from this thread's queue.
+                        let found = unsafe {
+                            PeekMessageW(&mut msg, Some(hwnd), message, message, PM_REMOVE)
+                        };
+                        found.as_bool().then_some(msg)
+                    };
+                    // SAFETY: The message targets a live test HWND and carries only values.
+                    unsafe {
+                        let key = WPARAM(VK_RETURN.0.into());
+                        PostMessageW(Some(hwnd), WM_KEYDOWN, key, LPARAM(1 | (0x1c << 16)))
+                            .unwrap();
+                    }
+                    if foreign {
+                        let msg = take(WM_KEYDOWN).unwrap();
+                        // SAFETY: The message was retrieved on this thread.
+                        unsafe {
+                            _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    } else {
+                        while keys.borrow().is_empty() {
+                            platform.dispatch_next_message_for_test(Duration::MAX);
+                        }
+                    }
+                    let characters = std::iter::from_fn(|| take(WM_CHAR)).count();
+                    (keys.take(), characters)
+                },
+            )
+        },
+    )?;
+    let expected = [0, 1, 0, 1].map(|characters| (vec!["enter".into()], characters));
+    assert_eq!(results, expected);
     Ok(())
 }
 
@@ -1311,9 +1373,7 @@ fn ime_character_commits_to_the_window_input_handler() -> anyhow::Result<()> {
                 );
             }
             // DefWindowProcW can post WM_CHAR rather than dispatching it inline.
-            let timeout = cx
-                .background_executor()
-                .timer(std::time::Duration::from_secs(10));
+            let timeout = cx.background_executor().timer(Duration::from_secs(10));
             futures::select! {
                 text = commits.next().fuse() => text,
                 _ = timeout.fuse() => None,

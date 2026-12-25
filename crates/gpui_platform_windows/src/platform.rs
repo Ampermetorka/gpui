@@ -1386,7 +1386,7 @@ impl WindowsPlatformInner {
 
         self.windows
             .get(msg.hwnd)
-            .is_some_and(|window| window.handle_keydown_msg(msg.wParam, msg.lParam) == Some(0))
+            .is_some_and(|window| window.offer_key(msg.wParam, msg.lParam))
     }
 
     /// Restores the callback unless it registered a replacement during dispatch.

@@ -181,6 +181,8 @@ struct WindowsWindowState {
     ime_cancelling: Cell<bool>,
     ime_focus: Cell<Option<FocusId>>,
     pending_surrogate: Cell<Option<u16>>,
+    /// The message loop has already offered the key that it dispatches now.
+    key_was_offered: Cell<bool>,
     client_button_keys: Cell<Option<u16>>,
     blocked_file_drag: Cell<bool>,
     last_reported_modifiers: Cell<Option<Modifiers>>,
@@ -303,6 +305,7 @@ impl WindowsWindowState {
             ime_cancelling: Cell::new(false),
             ime_focus: Cell::new(None),
             pending_surrogate: Cell::new(pending_surrogate),
+            key_was_offered: Cell::new(false),
             client_button_keys: Cell::new(None),
             blocked_file_drag: Cell::new(false),
             last_reported_modifiers: Cell::new(last_reported_modifiers),

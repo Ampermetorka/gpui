@@ -226,6 +226,9 @@ impl WindowsWindowInner {
             WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
             WM_UNICHAR => Some(self.handle_unichar_msg(wparam, lparam)),
             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                self.handle_dispatched_keydown_msg(handle, wparam, lparam)
+            }
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
             WM_CHAR => self.handle_char_msg(wparam, lparam),
             WM_SYSCHAR => self.handle_syschar_msg(handle, wparam),
@@ -554,6 +557,40 @@ impl WindowsWindowInner {
         self.state.callbacks.input.set(Some(func));
 
         // Always return 0 to indicate that the message was handled, so we could properly handle `ModifiersChanged` event.
+        Some(0)
+    }
+
+    /// Offers a key to the app before the message loop translates and dispatches it.
+    pub(crate) fn offer_key(&self, wparam: WPARAM, lparam: LPARAM) -> bool {
+        let handled = self.handle_keydown_msg(wparam, lparam) == Some(0);
+        self.state.key_was_offered.set(!handled);
+        handled
+    }
+
+    /// Another message loop on this thread, such as the run loop of Foundation,
+    /// translates and dispatches a key without offering it first.
+    fn handle_dispatched_keydown_msg(
+        &self,
+        handle: HWND,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<isize> {
+        if self.state.key_was_offered.take() || self.handle_keydown_msg(wparam, lparam) != Some(0) {
+            return None;
+        }
+        // The app has used the key, so the characters that it was translated to must not be typed.
+        let mut msg = MSG::default();
+        for (first, last) in [(WM_CHAR, WM_DEADCHAR), (WM_SYSCHAR, WM_SYSDEADCHAR)] {
+            // SAFETY: PeekMessageW writes a message from this UI thread's queue.
+            while unsafe { PeekMessageW(&mut msg, Some(handle), first, last, PM_REMOVE) }.as_bool()
+            {
+                if msg.message == WM_QUIT {
+                    // SAFETY: This only sets the quit flag of the calling thread again.
+                    unsafe { PostQuitMessage(msg.wParam.0 as i32) };
+                    return Some(0);
+                }
+            }
+        }
         Some(0)
     }
 
