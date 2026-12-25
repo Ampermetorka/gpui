@@ -9,6 +9,10 @@ const IBM_PLEX: &[u8] =
 const TEST_EMOJI: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestEmoji.ttf");
 const NOTO_HEBREW: &[u8] =
     include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansHebrew-Regular.ttf");
+const NOTO_ARABIC: &[u8] =
+    include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansArabic-Regular.ttf");
+const NOTO_DEVANAGARI: &[u8] =
+    include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansDevanagari-Regular.ttf");
 
 // ~4 000 chars of typical ASCII code text, as a single display line.
 //
@@ -56,6 +60,8 @@ fn bench_layout_line(c: &mut Criterion) {
             Cow::Borrowed(LILEX),
             Cow::Borrowed(IBM_PLEX),
             Cow::Borrowed(TEST_EMOJI),
+            Cow::Borrowed(NOTO_ARABIC),
+            Cow::Borrowed(NOTO_DEVANAGARI),
         ])
         .unwrap();
 
@@ -89,6 +95,18 @@ fn bench_layout_line(c: &mut Criterion) {
         font_id: runs_cyrillic[0].font_id,
     }];
 
+    let text_arabic = "سلام! امروز هوا خیلی خوب است، بعد از ظهر به پارک برویم؟ OK";
+    let runs_arabic = vec![FontRun {
+        len: text_arabic.len(),
+        font_id: runs_cyrillic[0].font_id,
+    }];
+
+    let text_hindi = "नमस्ते, आज मौसम बहुत अच्छा है, तीन बजे मेट्रो पर मिलते हैं। OK?";
+    let runs_hindi = vec![FontRun {
+        len: text_hindi.len(),
+        font_id: runs_cyrillic[0].font_id,
+    }];
+
     let runs_no_fallback = vec![FontRun {
         len: text.len(),
         font_id: font_id_no_fallback,
@@ -118,6 +136,14 @@ fn bench_layout_line(c: &mut Criterion) {
 
     group.bench_function("message_with_emoji", |b| {
         b.iter(|| system.layout_line(text_emoji, px(14.0), &runs_emoji))
+    });
+
+    group.bench_function("arabic_message", |b| {
+        b.iter(|| system.layout_line(text_arabic, px(14.0), &runs_arabic))
+    });
+
+    group.bench_function("hindi_message", |b| {
+        b.iter(|| system.layout_line(text_hindi, px(14.0), &runs_hindi))
     });
 
     group.bench_function("mixed_direction_paragraphs", |b| {
