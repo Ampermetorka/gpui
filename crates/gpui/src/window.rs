@@ -22,7 +22,7 @@ mod tab_stop;
 mod waiting_text;
 
 pub use a11y::A11ySubtreeBuilder;
-pub(crate) use focus::FocusGeneration;
+pub(crate) use focus::{FocusGeneration, WindowFocusEvent};
 pub use focus::{FocusOutEvent, Focusable};
 pub use native_view::NativeView;
 pub use prompts::*;
