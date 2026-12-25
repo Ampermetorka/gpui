@@ -17,7 +17,7 @@ use windows::Win32::{
             RegisterClipboardFormatW, SetClipboardData,
         },
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
-        Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT},
+        Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, CLIPBOARD_FORMAT},
     },
     UI::Shell::{DROPFILES, DragQueryFileW, HDROP},
 };
@@ -60,7 +60,7 @@ fn image_format_id(format: &ImageFormat) -> Result<u32> {
 }
 
 fn image_format(id: u32) -> Option<ImageFormat> {
-    if id == CF_DIB.0 as u32 {
+    if id == CF_DIB.0 as u32 || id == CF_DIBV5.0 as u32 {
         return Some(ImageFormat::BMP);
     }
     if id < 0xc000 {
@@ -135,6 +135,8 @@ fn image_fallbacks(item: &ClipboardItem) -> Vec<(u32, Vec<u8>)> {
             Err(error) => log::debug!("No clipboard PNG fallback: {error:#}"),
         }
     }
+    // A `CF_DIBV5` would keep the transparency, but Windows would then make `CF_BITMAP` from it
+    // instead of from the bitmap on white.
     fallbacks.push((CF_DIB.0 as u32, crate::wic::encode_dib(&frame)));
     fallbacks
 }
@@ -296,12 +298,18 @@ fn order_images(
     images: &mut [(u32, ImageFormat)],
     preferences: Option<&ClipboardImagePreferences>,
 ) {
+    // Windows makes the other of the two bitmaps itself. Only `CF_DIBV5` can have transparency.
+    let bitmap = |id: u32| match u16::try_from(id).map(CLIPBOARD_FORMAT) {
+        Ok(CF_DIB) => 2,
+        Ok(CF_DIBV5) => 1,
+        _ => 0,
+    };
     if let Some(preferences) = preferences {
-        images.sort_by_key(|(_, format)| preferences.rank(format));
+        images.sort_by_key(|(id, format)| (preferences.rank(format), bitmap(*id)));
     } else {
         static BUILT_INS: LazyLock<ClipboardImagePreferences> =
             LazyLock::new(ClipboardImagePreferences::default);
-        images.sort_by_key(|(_, format)| !BUILT_INS.formats().contains(format));
+        images.sort_by_key(|(id, format)| (!BUILT_INS.formats().contains(format), bitmap(*id)));
     }
 }
 
@@ -443,7 +451,7 @@ fn read_image(id: u32, format: ImageFormat) -> Option<ClipboardEntry> {
     if locked.as_bytes().is_empty() {
         return None;
     }
-    let bytes = if id == CF_DIB.0 as u32 {
+    let bytes = if id == CF_DIB.0 as u32 || id == CF_DIBV5.0 as u32 {
         convert_dib_to_bmp(locked.as_bytes())?
     } else {
         locked.as_bytes().to_vec()
@@ -1252,7 +1260,151 @@ mod tests {
             assert_eq!(image_format(id), Some(format));
         }
         assert_eq!(image_format(CF_DIB.0 as u32), Some(ImageFormat::BMP));
+        assert_eq!(image_format(CF_DIBV5.0 as u32), Some(ImageFormat::BMP));
         assert_eq!(image_format(*CLIPBOARD_METADATA_FORMAT), None);
+    }
+
+    #[test]
+    fn order_images_prefers_dibv5_over_dib_without_overriding_png_or_preferences() {
+        let dib = CF_DIB.0 as u32;
+        let dibv5 = CF_DIBV5.0 as u32;
+        let png = *CLIPBOARD_PNG_FORMAT;
+        let jpeg = *CLIPBOARD_JPEG_FORMAT;
+        let jxl = ImageFormat::from_mime_type("image/jxl").unwrap();
+
+        // CF_DIBV5 beats CF_DIB even when CF_DIB appears earlier, and PNG still beats CF_DIBV5.
+        let mut images = [
+            (dib, ImageFormat::BMP),
+            (dibv5, ImageFormat::BMP),
+            (png, ImageFormat::PNG),
+        ];
+        order_images(&mut images, None);
+        assert_eq!(images.each_ref().map(|(id, _)| *id), [png, dibv5, dib]);
+
+        // Existing relative order of distinct non-BMP built-in formats is preserved when
+        // preferences is None, and custom formats stay last.
+        let mut images = [
+            (999, jxl.clone()),
+            (dib, ImageFormat::BMP),
+            (jpeg, ImageFormat::JPEG),
+            (png, ImageFormat::PNG),
+            (dibv5, ImageFormat::BMP),
+        ];
+        order_images(&mut images, None);
+        assert_eq!(
+            images.each_ref().map(|(id, _)| *id),
+            [jpeg, png, dibv5, dib, 999]
+        );
+
+        // Explicit preferences rank PNG above BMP, while still ordering CF_DIBV5 ahead of CF_DIB.
+        let default_prefs = ClipboardImagePreferences::default();
+        let mut images = [
+            (dib, ImageFormat::BMP),
+            (png, ImageFormat::PNG),
+            (dibv5, ImageFormat::BMP),
+        ];
+        order_images(&mut images, Some(&default_prefs));
+        assert_eq!(images.each_ref().map(|(id, _)| *id), [png, dibv5, dib]);
+
+        // Explicit preference for BMP puts CF_DIBV5 before CF_DIB and both before PNG.
+        let bmp_prefs = ClipboardImagePreferences::new(&[ImageFormat::BMP]);
+        let mut images = [
+            (png, ImageFormat::PNG),
+            (dib, ImageFormat::BMP),
+            (dibv5, ImageFormat::BMP),
+        ];
+        order_images(&mut images, Some(&bmp_prefs));
+        assert_eq!(images.each_ref().map(|(id, _)| *id), [dibv5, dib, png]);
+
+        // Custom preference still wins over CF_DIBV5 and CF_DIB.
+        let jxl_prefs = ClipboardImagePreferences::new(std::slice::from_ref(&jxl));
+        let mut images = [
+            (dib, ImageFormat::BMP),
+            (dibv5, ImageFormat::BMP),
+            (999, jxl),
+        ];
+        order_images(&mut images, Some(&jxl_prefs));
+        assert_eq!(images.each_ref().map(|(id, _)| *id), [999, dibv5, dib]);
+    }
+
+    #[test]
+    fn convert_dib_to_bmp_preserves_dibv5_alpha_variants_and_icc_profile() {
+        let pixels: [[u8; 4]; 2] = [
+            [12, 34, 56, 78],  // RGBA
+            [200, 100, 50, 0], // fully transparent RGBA
+        ];
+        let opaque_pixels: [[u8; 4]; 2] = [[12, 34, 56, 255], [200, 100, 50, 255]];
+        let bgra_bytes = |row: [[u8; 4]; 2]| row.into_iter().flat_map(|[r, g, b, a]| [b, g, r, a]);
+        let icc_profile = b"FAKE_ICC_PROFILE_DATA_FOR_TEST";
+
+        const ALPHA: u32 = 0xFF00_0000;
+        for (compression, alpha_mask, height, repeat_masks, with_icc) in [
+            (3u32, ALPHA, 1i32, false, false),
+            (3, ALPHA, -1, false, false),
+            (3, ALPHA, 1, true, false),
+            (3, ALPHA, 1, false, true),
+            (3, ALPHA, -1, true, true),
+            // Windows makes these from a `CF_BITMAP`, such as a screenshot, and from a `CF_DIB`.
+            // The fourth byte is usually zero there, which must not hide the image.
+            (3, 0, 1, true, false),
+            (0, 0, 1, false, false),
+            (0, 0, -1, false, true),
+        ] {
+            let mut dib = vec![0u8; 124];
+            dib[0..4].copy_from_slice(&124u32.to_le_bytes()); // bV5Size
+            dib[4..8].copy_from_slice(&2u32.to_le_bytes()); // bV5Width
+            dib[8..12].copy_from_slice(&height.to_le_bytes()); // bV5Height
+            dib[12..14].copy_from_slice(&1u16.to_le_bytes()); // bV5Planes
+            dib[14..16].copy_from_slice(&32u16.to_le_bytes()); // bV5BitCount
+            dib[16..20].copy_from_slice(&compression.to_le_bytes());
+            dib[20..24].copy_from_slice(&8u32.to_le_bytes()); // bV5SizeImage
+            if compression == 3 {
+                let masks = [0x00FF_0000u32, 0x0000_FF00, 0x0000_00FF, alpha_mask];
+                dib[40..56]
+                    .copy_from_slice(&masks.into_iter().flat_map(u32::to_le_bytes).collect_vec());
+            }
+            if with_icc {
+                const PROFILE_EMBEDDED: u32 = 0x4D42_4544;
+                let profile_offset = 124u32 + if repeat_masks { 12 } else { 0 } + 8;
+                dib[56..60].copy_from_slice(&PROFILE_EMBEDDED.to_le_bytes());
+                dib[112..116].copy_from_slice(&profile_offset.to_le_bytes());
+                dib[116..120].copy_from_slice(&(icc_profile.len() as u32).to_le_bytes());
+            } else {
+                dib[56..60].copy_from_slice(&0x7352_4742u32.to_le_bytes()); // LCS_sRGB
+            }
+            if repeat_masks {
+                let repeated = [0x00FF_0000u32, 0x0000_FF00, 0x0000_00FF];
+                dib.extend(repeated.into_iter().flat_map(u32::to_le_bytes));
+            }
+            dib.extend(bgra_bytes(pixels));
+            if with_icc {
+                dib.extend_from_slice(icc_profile);
+            }
+
+            let bmp = convert_dib_to_bmp(&dib).unwrap_or_else(|| {
+                panic!("failed to convert compression={compression} alpha_mask={alpha_mask} height={height} repeat_masks={repeat_masks} with_icc={with_icc}")
+            });
+            let decoded = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)
+                .unwrap()
+                .into_rgba8();
+            assert_eq!(decoded.dimensions(), (2, 1));
+            let expected = if alpha_mask == 0 {
+                opaque_pixels
+            } else {
+                pixels
+            };
+            assert_eq!(
+                decoded.into_raw(),
+                expected.concat(),
+                "compression={compression} alpha_mask={alpha_mask} height={height} repeat_masks={repeat_masks} with_icc={with_icc}"
+            );
+
+            // Truncated header or pixel payload is rejected so read_from_clipboard falls back to CF_DIB.
+            if !repeat_masks && !with_icc {
+                assert!(convert_dib_to_bmp(&dib[..123]).is_none());
+                assert!(convert_dib_to_bmp(&dib[..dib.len() - 1]).is_none());
+            }
+        }
     }
 
     #[test]
