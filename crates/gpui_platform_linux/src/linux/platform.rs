@@ -44,10 +44,7 @@ use gpui::{
     WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use gpui::{
-    BackgroundExecutor, ClickCounter, FileDropEvent, Modifiers, MouseButton, Pixels, PlatformInput,
-    Point, TouchPhase, WindowId, px,
-};
+use gpui::{BackgroundExecutor, ClickCounter, MouseButton, Pixels, Point, WindowId, px};
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const SCROLL_LINES: f32 = 3.0;
@@ -1523,59 +1520,6 @@ impl ClickState {
     }
 }
 
-/// The mouse buttons that went down in a window.
-///
-/// A dialog can open before they are up again. The window needs the release then, as with a finger:
-/// it ends a selection or the drag of a scrollbar, which would go on once the dialog has closed.
-#[cfg(any(feature = "wayland", feature = "x11"))]
-#[derive(Default)]
-pub(super) struct PressedButtons(SmallVec<[MouseButton; 2]>);
-
-#[cfg(any(feature = "wayland", feature = "x11"))]
-impl PressedButtons {
-    /// Follows an input that the window gets unless a dialog blocks it. Returns whether it is the
-    /// release of a button that went down in the window.
-    pub(super) fn follow(&mut self, input: &PlatformInput, is_blocked: bool) -> bool {
-        match input {
-            PlatformInput::MouseDown(event) if !is_blocked => {
-                if !self.0.contains(&event.button) {
-                    self.0.push(event.button);
-                }
-                false
-            }
-            PlatformInput::MouseUp(event) => {
-                let pressed = self.0.len();
-                self.0.retain(|button| *button != event.button);
-                self.0.len() < pressed
-            }
-            // The release of a button that drags files out of the window doesn't reach it.
-            PlatformInput::FileDrop(FileDropEvent::Ended) => {
-                self.0.retain(|button| *button != MouseButton::Left);
-                false
-            }
-            _ => false,
-        }
-    }
-}
-
-/// Whether a window gets this input while a dialog blocks it. The pointer and the keyboard can still
-/// leave the window, which ends its hover and releases its modifiers.
-#[cfg(any(feature = "wayland", feature = "x11"))]
-pub(super) fn reaches_blocked_window(input: &PlatformInput, is_active: bool) -> bool {
-    match input {
-        PlatformInput::MouseExited(_) => true,
-        // A finger that landed before the dialog opened still has to lift.
-        PlatformInput::Touch(event) => {
-            matches!(event.phase, TouchPhase::Ended | TouchPhase::Cancelled)
-        }
-        // While the window has the keyboard, the release of a modifier can run a key binding.
-        PlatformInput::ModifiersChanged(event) => {
-            !is_active && event.modifiers == Modifiers::default()
-        }
-        _ => false,
-    }
-}
-
 #[cfg(all(test, any(feature = "wayland", feature = "x11")))]
 pub(super) fn is_within_click_distance(a: Point<Pixels>, b: Point<Pixels>) -> bool {
     is_within_distance(a, b, DOUBLE_CLICK_DISTANCE)
@@ -2530,31 +2474,6 @@ mod tests {
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
     use gpui::{Point, px};
-
-    #[cfg(any(feature = "wayland", feature = "x11"))]
-    #[test]
-    fn a_drag_of_files_takes_the_release_of_its_button() {
-        let [left, right] = [MouseButton::Left, MouseButton::Right];
-        let mut pressed = PressedButtons::default();
-        for button in [left, right] {
-            let down = gpui::MouseDownEvent {
-                button,
-                ..Default::default()
-            };
-            pressed.follow(&PlatformInput::MouseDown(down), false);
-        }
-        pressed.follow(&PlatformInput::FileDrop(FileDropEvent::Ended), false);
-        // A dialog blocks the window now, and only the right button went down in it.
-        let mut is_released = |button| {
-            let up = gpui::MouseUpEvent {
-                button,
-                ..Default::default()
-            };
-            pressed.follow(&PlatformInput::MouseUp(up), true)
-        };
-        assert!(!is_released(left));
-        assert!(is_released(right));
-    }
 
     #[test]
     fn an_appimage_restarts_as_the_image() {

@@ -84,7 +84,6 @@ impl WaylandWindow {
             handle: WindowHandle::<Empty>::new(WindowId::from(id)).into(),
             active: false,
             hovered: false,
-            pressed_buttons: PressedButtons::default(),
             redraw_requested: false,
             presentation: PresentationState::Unpresented,
             pending_frame_callback: None,
@@ -98,9 +97,11 @@ impl WaylandWindow {
             client_corner_radii: Corners::default(),
             a11y: LinuxA11yAdapter::default(),
         };
+        let callbacks: Rc<WindowCallbacks> = Rc::default();
         Self(WaylandWindowStatePtr {
             state: Rc::new(RefCell::new(state)),
-            callbacks: Rc::default(),
+            input: WindowInput::new(callbacks.clone()),
+            callbacks,
             frame_loop: Rc::new(Cell::new(FrameLoop::Unconfigured)),
             frame_ping,
             accepted_content: Rc::default(),
@@ -1162,10 +1163,10 @@ fn ime_queries_respect_reentrant_focus_changes(cx: &mut gpui::TestAppContext) {
             let _ = s.surrounding_text();
         }),
         ("is_marked", FieldHook::Marked, |s| {
-            let _ = s.is_marked();
+            let _ = s.input.is_marked();
         }),
         ("get_ime_area", FieldHook::Bounds, |s| {
-            let _ = s.get_ime_area();
+            let _ = s.input.ime_area();
         }),
     ] {
         for (focus, expected) in [(Focus::Moves, &["message b"][..]), (Focus::Leaves, &[])] {

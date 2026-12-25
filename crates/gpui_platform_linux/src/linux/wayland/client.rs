@@ -1344,7 +1344,7 @@ impl WaylandClientStatePtr {
         if let Some(window) = state.keyboard_focused_window.clone() {
             drop(state);
             content_hint = window.content_hint();
-            if let Some(area) = window.get_ime_area() {
+            if let Some(area) = window.input.ime_area() {
                 let area = ImeCursorRectangle::from(area);
                 set_ime_cursor_rectangle(&text_input, area);
                 cursor_rectangle = Some(area);
@@ -3372,7 +3372,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         {
                             if let Some(field) = state.compose_field.take() {
                                 drop(state);
-                                let continues = field.continues_in(focused_window.compose_field());
+                                let continues =
+                                    field.continues_in(focused_window.input.compose_field());
                                 state = client.borrow_mut();
                                 if !continues {
                                     compose.reset();
@@ -3417,7 +3418,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                             }
                             if compose.status() == xkb::Status::Composing {
                                 drop(state);
-                                let field = focused_window.compose_field();
+                                let field = focused_window.input.compose_field();
                                 state = client.borrow_mut();
                                 state.compose_field = Some(field);
                             }
@@ -3713,7 +3714,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                 }
                 let should_commit = state.ime_commits == serial;
                 drop(state);
-                if let Some(area) = window.get_ime_area() {
+                if let Some(area) = window.input.ime_area() {
                     state = client.borrow_mut();
                     if set_ime_cursor_rectangle_after_done(
                         text_input,

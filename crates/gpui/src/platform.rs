@@ -1658,13 +1658,16 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
         self.callbacks().input_handler.take()
     }
+    /// Shows a dialog of the system. GPUI draws the prompt itself where this returns `None`.
     fn prompt(
         &self,
-        level: PromptLevel,
-        msg: &str,
-        detail: Option<&str>,
-        answers: &[PromptButton],
-    ) -> Option<oneshot::Receiver<usize>>;
+        _level: PromptLevel,
+        _msg: &str,
+        _detail: Option<&str>,
+        _answers: &[PromptButton],
+    ) -> Option<oneshot::Receiver<usize>> {
+        None
+    }
     fn activate(&self);
     /// Requests that the operating system draw attention to this window.
     fn request_attention(&self) {}

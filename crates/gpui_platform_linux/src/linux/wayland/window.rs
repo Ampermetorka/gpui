@@ -8,7 +8,6 @@ use std::{
 };
 
 use calloop::ping::Ping;
-use futures::channel::oneshot::Receiver;
 use gpui_util::collections::FxHashMap;
 
 use raw_window_handle as rwh;
@@ -36,16 +35,15 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 use super::cpu_surface::WaylandCpuSurface;
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{
-    ComposeField, Globals, ImeInput, LinuxA11yAdapter, Output, PendingActivation, Renderer,
-    RendererContext, TitlebarDoubleClick, WaylandClientStatePtr, get_window,
-    platform::PressedButtons, reaches_blocked_window,
+    Globals, ImeInput, LinuxA11yAdapter, Output, PendingActivation, Renderer, RendererContext,
+    TitlebarDoubleClick, WaylandClientStatePtr, WindowInput, get_window,
 };
 use gpui::{
     AnyWindowHandle, BackdropEffect, Bounds, Capslock, Corners, Decorations, DevicePixels,
-    EffectBuild, EffectState, ExternalContentKinds, ExternalDragPayload, FileDropEvent, FocusId,
+    EffectBuild, EffectState, ExternalContentKinds, ExternalDragPayload, FocusId,
     FrameRequestSource, GpuSpecs, InputRegion, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Task, Tiling, WindowAppearance,
+    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    RequestFrameOptions, ResizeEdge, Scene, Size, Task, Tiling, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowCallbacks, WindowControls, WindowDecorations,
     WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
@@ -189,7 +187,6 @@ pub(super) struct WaylandWindowState {
     handle: AnyWindowHandle,
     active: bool,
     hovered: bool,
-    pressed_buttons: PressedButtons,
     redraw_requested: bool,
     presentation: PresentationState,
     pending_frame_callback: Option<wl_callback::WlCallback>,
@@ -759,6 +756,7 @@ impl WaylandSurfaceState {
 pub(crate) struct WaylandWindowStatePtr {
     state: Rc<RefCell<WaylandWindowState>>,
     callbacks: Rc<WindowCallbacks>,
+    pub(super) input: Rc<WindowInput>,
     frame_loop: Rc<Cell<FrameLoop>>,
     frame_ping: Ping,
     accepted_content: Rc<Cell<ExternalContentKinds>>,
@@ -893,7 +891,6 @@ impl WaylandWindowState {
             handle,
             active: false,
             hovered: false,
-            pressed_buttons: PressedButtons::default(),
             redraw_requested: false,
             presentation: PresentationState::Unpresented,
             pending_frame_callback: None,
@@ -1318,6 +1315,7 @@ impl WaylandWindow {
         let frame_ping = globals.frame_ping.clone();
         let is_dialog = params.kind == WindowKind::Dialog;
         let window_bounds = params.window_bounds;
+        let callbacks: Rc<WindowCallbacks> = Rc::default();
         let this = Self(WaylandWindowStatePtr {
             state: Rc::new(RefCell::new(WaylandWindowState::new(
                 handle,
@@ -1333,7 +1331,8 @@ impl WaylandWindow {
                 params,
                 parent,
             )?)),
-            callbacks: Rc::default(),
+            input: WindowInput::new(callbacks.clone()),
+            callbacks,
             frame_loop: Rc::new(Cell::new(frame_loop)),
             frame_ping,
             accepted_content: Rc::default(),
@@ -1514,6 +1513,11 @@ impl WaylandWindowStatePtr {
     pub(crate) fn is_blocked(&self) -> bool {
         let state = self.state.borrow();
         state.children.values().any(|&blocking| blocking)
+    }
+
+    pub(crate) fn handle_input(&self, input: PlatformInput) {
+        let has_keyboard = self.state.borrow().active;
+        self.input.handle(input, self.is_blocked(), has_keyboard);
     }
 
     pub(crate) fn frame(&self, signal_at: Option<Instant>, signal_source: FrameRequestSource) {
@@ -1780,11 +1784,11 @@ impl WaylandWindowStatePtr {
         };
         if Some(ime_enabled) == client.ime_enabled() {
             if ime_enabled {
-                if refocused || (client.is_composing() && !self.is_marked()) {
+                if refocused || (client.is_composing() && !self.input.is_marked()) {
                     client.restart_ime();
                 }
                 client.update_surrounding_text(self.surrounding_text());
-                if let Some(area) = self.get_ime_area() {
+                if let Some(area) = self.input.ime_area() {
                     client.update_ime_position(area);
                 }
             }
@@ -2219,9 +2223,7 @@ impl WaylandWindowStatePtr {
         if self.is_blocked() {
             return;
         }
-        self.callbacks
-            .input_handler
-            .with(|input_handler| ime.dispatch(input_handler));
+        self.input.handle_ime(ime);
     }
 
     /// Whether the focused field accepts composition. Password fields do not.
@@ -2239,29 +2241,8 @@ impl WaylandWindowStatePtr {
             .flatten()
     }
 
-    fn is_marked(&self) -> bool {
-        self.callbacks
-            .input_handler
-            .query(|input_handler| input_handler.marked_text_range().is_some())
-            .unwrap_or(false)
-    }
-
     pub(super) fn content_hint(&self) -> ContentHint {
         self.state.borrow().content_hint
-    }
-
-    pub(crate) fn compose_field(&self) -> ComposeField {
-        self.callbacks
-            .input_handler
-            .query(ComposeField::new)
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn get_ime_area(&self) -> Option<Bounds<Pixels>> {
-        self.callbacks
-            .input_handler
-            .query(PlatformInputHandler::ime_candidate_bounds)
-            .flatten()
     }
 
     pub(crate) fn set_size_and_scale(&self, size: Option<Size<Pixels>>, scale: Option<f32>) {
@@ -2378,36 +2359,6 @@ impl WaylandWindowStatePtr {
         }
         if let Some(callback) = self.callbacks.close.take() {
             callback();
-        }
-    }
-
-    pub(crate) fn handle_input(&self, input: PlatformInput) {
-        let is_blocked = self.is_blocked();
-        let ends_press = {
-            let mut state = self.state.borrow_mut();
-            state.pressed_buttons.follow(&input, is_blocked)
-        };
-        let input = match input {
-            input if !is_blocked || ends_press => input,
-            input if reaches_blocked_window(&input, self.state.borrow().active) => input,
-            // A file drag can still leave a blocked window, which has to end the drag.
-            PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended) => input,
-            // A dialog opened during the drag. The window takes no files, but the drag is over.
-            PlatformInput::FileDrop(
-                FileDropEvent::Submit { .. } | FileDropEvent::ContentSubmit { .. },
-            ) => PlatformInput::FileDrop(FileDropEvent::Exited),
-            _ => return,
-        };
-        if self.callbacks.dispatch_input(input.clone()) {
-            return;
-        }
-        if let PlatformInput::KeyDown(event) = input
-            && event.keystroke.modifiers.is_subset_of(&Modifiers::shift())
-            && let Some(key_char) = &event.keystroke.key_char
-        {
-            self.callbacks
-                .input_handler
-                .with(|input_handler| input_handler.replace_text_in_range(None, key_char));
         }
     }
 
@@ -2728,16 +2679,6 @@ impl PlatformWindow for WaylandWindow {
             | gpui::TextInputStateChange::SelectionChanged
             | gpui::TextInputStateChange::ContentChanged => {}
         }
-    }
-
-    fn prompt(
-        &self,
-        _level: PromptLevel,
-        _msg: &str,
-        _detail: Option<&str>,
-        _answers: &[PromptButton],
-    ) -> Option<Receiver<usize>> {
-        None
     }
 
     fn activate(&self) {

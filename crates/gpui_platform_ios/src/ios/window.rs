@@ -15,9 +15,9 @@ use super::{IosDisplay, platform::IosPlatformState};
 use gpui::{
     AnyWindowHandle, BackGestureEvent, BackGesturePhase, Bounds, Capslock, Corners, DevicePixels,
     DisplayId, Edges, GpuSpecs, Modifiers, ModifiersChangedEvent, Pixels, PlatformAtlas,
-    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration, TextInputStateChange,
-    TouchEvent, TouchId, TouchPhase, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    RequestFrameOptions, Scene, Size, TextInputConfiguration, TextInputStateChange, TouchEvent,
+    TouchId, TouchPhase, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
     WindowCallbacks, WindowInsets, WindowParams, WindowVisibility, px, size,
 };
 use gpui_platform_apple::main_thread_marker;
@@ -942,16 +942,6 @@ impl PlatformWindow for IosWindow {
             self.text_input_view.refresh_keyboard();
         }
         handler
-    }
-
-    fn prompt(
-        &self,
-        _level: PromptLevel,
-        _msg: &str,
-        _detail: Option<&str>,
-        _answers: &[PromptButton],
-    ) -> Option<futures::channel::oneshot::Receiver<usize>> {
-        None
     }
 
     fn activate(&self) {

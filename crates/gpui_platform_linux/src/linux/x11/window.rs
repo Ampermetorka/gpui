@@ -6,19 +6,16 @@ use calloop::{
 use x11rb::connection::RequestConnection;
 
 use crate::linux::{
-    ComposeField, ImeInput, LinuxA11yAdapter, Renderer, RendererContext, TitlebarDoubleClick,
-    X11ClientStatePtr,
-    platform::{PressedButtons, file_uri_list},
-    reaches_blocked_window,
+    ImeInput, LinuxA11yAdapter, Renderer, RendererContext, TitlebarDoubleClick, WindowInput,
+    X11ClientStatePtr, platform::file_uri_list,
 };
 use gpui::{
     AnyWindowHandle, BackdropEffect, Bounds, Decorations, DevicePixels, DisplayId, EffectBuild,
-    EffectState, ExternalContentKinds, ExternalDragPayload, FileDropEvent, ForegroundExecutor,
-    GpuSpecs, InputRegion, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
-    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
-    ResizeEdge, ScaledPixels, Scene, Size, Task, Tiling, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowCallbacks, WindowDecorations, WindowKind,
-    WindowParams, WindowVisibility, popup::PopupNotSupportedError, px,
+    EffectState, ExternalContentKinds, ExternalDragPayload, ForegroundExecutor, GpuSpecs,
+    InputRegion, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformWindow,
+    Point, RequestFrameOptions, ResizeEdge, ScaledPixels, Scene, Size, Task, Tiling,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowCallbacks, WindowDecorations,
+    WindowKind, WindowParams, WindowVisibility, popup::PopupNotSupportedError, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuSurfaceConfig};
 
@@ -546,7 +543,6 @@ pub(crate) struct X11WindowState {
     /// The window was opened with `show: false` and is mapped when it is activated.
     hidden_until_activated: bool,
     hovered: bool,
-    pressed_buttons: PressedButtons,
     /// Window managers don't manage pop-ups, so these get the focus only from the app.
     override_redirect: bool,
     redraw_requested: bool,
@@ -611,6 +607,7 @@ enum NextFrame {
 pub(crate) struct X11WindowStatePtr {
     pub(super) state: Rc<RefCell<X11WindowState>>,
     pub(crate) callbacks: Rc<WindowCallbacks>,
+    pub(crate) input: Rc<WindowInput>,
     next_frame: Rc<Cell<NextFrame>>,
     client: X11ClientStatePtr,
     loop_handle: LoopHandle<'static, ()>,
@@ -1239,7 +1236,6 @@ impl X11WindowState {
                 focused: false,
                 hidden_until_activated: !params.show,
                 hovered: false,
-                pressed_buttons: PressedButtons::default(),
                 override_redirect: params.kind == WindowKind::PopUp,
                 redraw_requested: false,
                 appearance,
@@ -1431,6 +1427,7 @@ impl X11Window {
         supports_xinput_touch: bool,
         is_bgr: bool,
     ) -> anyhow::Result<Self> {
+        let callbacks: Rc<WindowCallbacks> = Rc::default();
         let ptr = X11WindowStatePtr {
             state: Rc::new(RefCell::new(X11WindowState::new(
                 handle,
@@ -1453,7 +1450,8 @@ impl X11Window {
                 supports_xinput_touch,
                 is_bgr,
             )?)),
-            callbacks: Rc::default(),
+            input: WindowInput::new(callbacks.clone()),
+            callbacks,
             next_frame: Rc::new(Cell::new(NextFrame::Unscheduled)),
             client,
             loop_handle,
@@ -1865,8 +1863,12 @@ impl X11WindowStatePtr {
     }
 
     pub(crate) fn is_blocked(&self) -> bool {
-        let state = self.state.borrow();
-        !state.children.is_empty()
+        !self.state.borrow().children.is_empty()
+    }
+
+    pub(crate) fn handle_input(&self, input: PlatformInput) {
+        let has_keyboard = self.state.borrow().focused;
+        self.input.handle(input, self.is_blocked(), has_keyboard);
     }
 
     /// What other applications can drop on the window besides files.
@@ -2073,38 +2075,6 @@ impl X11WindowStatePtr {
         }
     }
 
-    pub(crate) fn handle_input(&self, input: PlatformInput) {
-        let is_blocked = self.is_blocked();
-        let ends_press = {
-            let mut state = self.state.borrow_mut();
-            state.pressed_buttons.follow(&input, is_blocked)
-        };
-        let input = match input {
-            input if !is_blocked || ends_press => input,
-            input if reaches_blocked_window(&input, self.state.borrow().focused) => input,
-            // A file drag can still leave a blocked window, which has to end the drag.
-            PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended) => input,
-            // A dialog opened during the drag. The window takes no files, but the drag is over.
-            PlatformInput::FileDrop(
-                FileDropEvent::Submit { .. } | FileDropEvent::ContentSubmit { .. },
-            ) => PlatformInput::FileDrop(FileDropEvent::Exited),
-            _ => return,
-        };
-        if self.callbacks.dispatch_input(input.clone()) {
-            return;
-        }
-        if let PlatformInput::KeyDown(event) = input {
-            // only allow shift modifier when inserting text
-            if event.keystroke.modifiers.is_subset_of(&Modifiers::shift())
-                && let Some(key_char) = &event.keystroke.key_char
-            {
-                self.callbacks
-                    .input_handler
-                    .with(|input_handler| input_handler.replace_text_in_range(None, key_char));
-            }
-        }
-    }
-
     /// The focused element if it takes composed text. A list or a password field does not.
     pub(crate) fn ime_focus(&self) -> Option<gpui::FocusId> {
         self.callbacks
@@ -2114,21 +2084,6 @@ impl X11WindowStatePtr {
                 input_handler.focus_id().filter(|_| accepts_text_input)
             })
             .flatten()
-    }
-
-    /// Whether the focused element still shows a composition.
-    pub(crate) fn is_marked(&self) -> bool {
-        self.callbacks
-            .input_handler
-            .query(|input_handler| input_handler.marked_text_range().is_some())
-            .unwrap_or(false)
-    }
-
-    pub(crate) fn compose_field(&self) -> ComposeField {
-        self.callbacks
-            .input_handler
-            .query(ComposeField::new)
-            .unwrap_or_default()
     }
 
     fn schedule_ime_content_check(&self) {
@@ -2156,7 +2111,7 @@ impl X11WindowStatePtr {
                     return;
                 };
                 window.state.borrow_mut().ime_content_check_scheduled = false;
-                if client.is_composing_for_window(x_window) && !window.is_marked() {
+                if client.is_composing_for_window(x_window) && !window.input.is_marked() {
                     client.end_ime_on_content_changed(&window);
                 }
             })
@@ -2172,15 +2127,13 @@ impl X11WindowStatePtr {
     /// Ends a composition in a window that loses the keyboard. The cursor goes behind its text,
     /// which can have it in front, as in the Pinyin of fcitx 5.
     pub(crate) fn commit_composed_text(&self) {
-        let is_marked = self.is_marked();
+        let is_marked = self.input.is_marked();
         let text = self.state.borrow_mut().composed_text.commit();
         let ime = match text {
             Some(text) if is_marked => ImeInput::InsertText(text),
             _ => ImeInput::UnmarkText,
         };
-        self.callbacks
-            .input_handler
-            .with(|input_handler| ime.dispatch(input_handler));
+        self.input.handle_ime(ime);
     }
 
     /// Call this when the input method is gone. Then no copy of a composition can follow.
@@ -2197,9 +2150,7 @@ impl X11WindowStatePtr {
         if self.is_blocked() && !ends_composition {
             return;
         }
-        self.callbacks
-            .input_handler
-            .with(|input_handler| ime.dispatch(input_handler));
+        self.input.handle_ime(ime);
     }
 
     /// The window's area in device pixels of the root window.
@@ -2232,10 +2183,8 @@ impl X11WindowStatePtr {
 
     pub(crate) fn get_ime_area(&self) -> Option<Bounds<ScaledPixels>> {
         let scale_factor = self.state.borrow().scale_factor;
-        self.callbacks
-            .input_handler
-            .query(PlatformInputHandler::ime_candidate_bounds)
-            .flatten()
+        self.input
+            .ime_area()
             .map(|bounds| bounds.scale(scale_factor))
     }
 
@@ -2762,16 +2711,6 @@ impl PlatformWindow for X11Window {
             gpui::TextInputStateChange::FocusGained
             | gpui::TextInputStateChange::SelectionChanged => {}
         }
-    }
-
-    fn prompt(
-        &self,
-        _level: PromptLevel,
-        _msg: &str,
-        _detail: Option<&str>,
-        _answers: &[PromptButton],
-    ) -> Option<futures::channel::oneshot::Receiver<usize>> {
-        None
     }
 
     fn activate(&self) {

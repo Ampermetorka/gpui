@@ -9,10 +9,9 @@ use std::{cell::Cell, cell::RefCell, rc::Rc};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Decorations, DevicePixels, FrameRequestSource, GpuSpecs,
     Modifiers, MouseButton, Pixels, PlatformAtlas, PlatformDisplay, PlatformInputHandler,
-    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size,
-    TextInputConfiguration, TextInputStateChange, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowCallbacks, WindowControls, WindowInsets, WindowParams, WindowVisibility,
-    px,
+    PlatformWindow, Point, RequestFrameOptions, ResizeEdge, Scene, Size, TextInputConfiguration,
+    TextInputStateChange, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowCallbacks, WindowControls, WindowInsets, WindowParams, WindowVisibility, px,
 };
 use gpui_renderer_wgpu::{WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 use wasm_bindgen::prelude::*;
@@ -845,16 +844,6 @@ impl PlatformWindow for WebWindow {
             }
             TextInputStateChange::SelectionChanged | TextInputStateChange::ContentChanged => {}
         }
-    }
-
-    fn prompt(
-        &self,
-        _level: PromptLevel,
-        _msg: &str,
-        _detail: Option<&str>,
-        _answers: &[PromptButton],
-    ) -> Option<futures::channel::oneshot::Receiver<usize>> {
-        None
     }
 
     fn activate(&self) {

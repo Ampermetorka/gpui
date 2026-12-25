@@ -28,6 +28,8 @@ mod url_scheme;
 mod wayland;
 #[cfg(all(test, feature = "x11"))]
 mod window_bounds_tests;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+mod window_input;
 #[cfg(feature = "x11")]
 mod x11;
 
@@ -48,6 +50,8 @@ pub(crate) use shared_memory::*;
 pub(crate) use text_system::*;
 #[cfg(feature = "wayland")]
 pub(crate) use wayland::*;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(crate) use window_input::*;
 #[cfg(feature = "x11")]
 pub(crate) use x11::*;
 

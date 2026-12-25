@@ -7,10 +7,9 @@
 use crate::{
     Bounds, Capslock, DisplayId, DrawOutcome, ForegroundExecutor, FrameRequestSource, GpuSpecs,
     HeadlessAtlas, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformWindow, Point,
-    PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowCallbacks, WindowParams, WindowVisibility,
+    RequestFrameOptions, Scene, Size, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowCallbacks, WindowParams, WindowVisibility,
 };
-use futures::channel::oneshot;
 use gpui_scheduler::Instant;
 use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle};
 use std::{
@@ -259,17 +258,6 @@ impl PlatformWindow for HeadlessWindow {
 
     fn capslock(&self) -> Capslock {
         Capslock::default()
-    }
-
-    fn prompt(
-        &self,
-        _level: PromptLevel,
-        _msg: &str,
-        _detail: Option<&str>,
-        _answers: &[PromptButton],
-    ) -> Option<oneshot::Receiver<usize>> {
-        // Fall back to GPUI's rendered prompts.
-        None
     }
 
     fn activate(&self) {}

@@ -2229,7 +2229,7 @@ impl X11Client {
                     {
                         if let Some(field) = state.compose_field.take() {
                             drop(state);
-                            let continues = field.continues_in(window.compose_field());
+                            let continues = field.continues_in(window.input.compose_field());
                             state = self.0.borrow_mut();
                             if !continues {
                                 compose_state.reset();
@@ -2248,7 +2248,7 @@ impl X11Client {
                         for input in ime_inputs {
                             window.handle_ime(input);
                         }
-                        let field = is_waiting.then(|| window.compose_field());
+                        let field = is_waiting.then(|| window.input.compose_field());
                         state = self.0.borrow_mut();
                         state.compose_field = field;
                     }
@@ -2819,7 +2819,7 @@ impl X11Client {
             let composing = self.0.borrow().composing;
             // A composition belongs to the field that it started in, and ends when the app replaces
             // its text. The input method may show it in a window of its own without telling us.
-            if focus != last_focus || (composing && !window.is_marked()) {
+            if focus != last_focus || (composing && !window.input.is_marked()) {
                 window.keep_composed_text();
                 self.reset_ime();
             }
@@ -2935,7 +2935,7 @@ impl X11Client {
         drop(state);
         window.handle_ime(ImeInput::SetMarkedText(text, caret));
         // An element can take the finished text only.
-        let is_marked = window.is_marked();
+        let is_marked = window.input.is_marked();
 
         if let Some(scaled_area) = window.get_ime_area() {
             self.set_ime_position(window.x_window, scaled_area);
