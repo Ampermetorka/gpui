@@ -83,11 +83,7 @@ fn run_timers(timers: &Mutex<TimerQueue>, source: calloop::ping::PingSource) {
         if timeout == Some(Duration::ZERO) {
             let runnable = queue.pending.pop().unwrap().runnable;
             drop(queue);
-            let location = runnable.metadata().location;
-            let spawned = runnable.metadata().spawned;
-            profiler::update_running_task(spawned, location);
-            runnable.run();
-            profiler::save_task_timing();
+            run_background_task(runnable);
             continue;
         }
         drop(queue);
@@ -96,6 +92,18 @@ fn run_timers(timers: &Mutex<TimerQueue>, source: calloop::ping::PingSource) {
             break;
         }
     }
+}
+
+/// Ends the process if the task panics, as on macOS and Windows, instead of the thread that
+/// ran it.
+fn run_background_task(runnable: RunnableVariant) {
+    let location = runnable.metadata().location;
+    let spawned = runnable.metadata().spawned;
+    profiler::update_running_task(spawned, location);
+    let abort_on_unwind = gpui_util::defer(|| std::process::abort());
+    runnable.run();
+    abort_on_unwind.abort();
+    profiler::save_task_timing();
 }
 
 pub(crate) struct LinuxDispatcher {
@@ -122,11 +130,7 @@ impl LinuxDispatcher {
                     .name(format!("Worker-{i}"))
                     .spawn(move || {
                         for runnable in receiver.iter() {
-                            let location = runnable.metadata().location;
-                            let spawned = runnable.metadata().spawned;
-                            profiler::update_running_task(spawned, location);
-                            runnable.run();
-                            profiler::save_task_timing();
+                            run_background_task(runnable);
                         }
                     })
                     .unwrap()
@@ -417,33 +421,34 @@ mod tests {
     use super::*;
     use std::sync::{atomic::AtomicUsize, mpsc};
 
+    /// Hands the runnables of spawned tasks to the test.
+    struct Capture(mpsc::Sender<RunnableVariant>);
+
+    impl PlatformDispatcher for Capture {
+        fn is_main_thread(&self) -> bool {
+            true
+        }
+        fn dispatch(&self, runnable: RunnableVariant, _: Priority) {
+            self.0.send(runnable).unwrap();
+        }
+        fn dispatch_on_main_thread(&self, _: RunnableVariant, _: Priority) {
+            unreachable!()
+        }
+        fn dispatch_after(&self, _: Duration, _: RunnableVariant) {
+            unreachable!()
+        }
+        fn spawn_dedicated_thread(
+            &self,
+            _: String,
+            _: ThreadPriority,
+            _: Box<dyn FnOnce() + Send>,
+        ) -> anyhow::Result<()> {
+            unreachable!()
+        }
+    }
+
     #[test]
     fn timers_wake_in_deadline_order_and_stop_on_drop() {
-        struct Capture(mpsc::Sender<RunnableVariant>);
-
-        impl PlatformDispatcher for Capture {
-            fn is_main_thread(&self) -> bool {
-                true
-            }
-            fn dispatch(&self, runnable: RunnableVariant, _: Priority) {
-                self.0.send(runnable).unwrap();
-            }
-            fn dispatch_on_main_thread(&self, _: RunnableVariant, _: Priority) {
-                unreachable!()
-            }
-            fn dispatch_after(&self, _: Duration, _: RunnableVariant) {
-                unreachable!()
-            }
-            fn spawn_dedicated_thread(
-                &self,
-                _: String,
-                _: ThreadPriority,
-                _: Box<dyn FnOnce() + Send>,
-            ) -> anyhow::Result<()> {
-                unreachable!()
-            }
-        }
-
         let (capture, tasks) = mpsc::channel();
         let executor =
             gpui::ForegroundExecutor::new(Arc::new(Capture(capture))).background_executor();
@@ -478,6 +483,48 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
         timer.join().unwrap();
+    }
+
+    #[test]
+    fn a_panic_in_a_background_task_ends_the_process() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        const PLACE: &str = "GPUI_TEST_PANICKING_THREAD";
+        const NAME: &str =
+            "linux::dispatcher::tests::a_panic_in_a_background_task_ends_the_process";
+
+        if let Ok(place) = std::env::var(PLACE) {
+            run_panicking_task(&place);
+            return;
+        }
+        for place in ["worker", "timer"] {
+            #[allow(clippy::disallowed_methods, reason = "a test that waits for its child")]
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(PLACE, place)
+                .status()
+                .unwrap();
+            assert_eq!(status.signal(), Some(libc::SIGABRT), "{place}: {status}");
+        }
+    }
+
+    fn run_panicking_task(place: &str) {
+        let (sender, _receiver) = PriorityQueueCalloopReceiver::new();
+        let dispatcher = LinuxDispatcher::new(sender);
+        let (capture, tasks) = mpsc::channel();
+        gpui::ForegroundExecutor::new(Arc::new(Capture(capture)))
+            .background_executor()
+            .spawn(async { panic!("expected") })
+            .detach();
+        let runnable = tasks.recv().unwrap();
+        match place {
+            "worker" => dispatcher.dispatch(runnable, Priority::Medium),
+            "timer" => dispatcher.dispatch_after(Duration::ZERO, runnable),
+            place => unreachable!("{place}"),
+        }
+        // The panic ends the process during this wait. Without that, the child exits normally.
+        let (_open, never) = mpsc::channel::<()>();
+        never.recv_timeout(Duration::from_secs(10)).unwrap_err();
     }
 
     struct CountingSource<S> {
