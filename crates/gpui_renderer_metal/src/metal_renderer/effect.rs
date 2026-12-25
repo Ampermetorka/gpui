@@ -5,6 +5,7 @@ use super::*;
 use gpui::{
     BackdropEffect, EffectBinding, EffectBlend, EffectContents, EffectFormat, EffectImage,
     EffectShader, EffectStep, EffectTarget, EffectTexture, PlacedEffect, effect_scissor,
+    effect_texture_aliases,
 };
 use naga::back::msl;
 use objc2_metal::{
@@ -93,12 +94,7 @@ enum PoolKey {
 impl PoolKey {
     fn bytes(&self) -> u64 {
         match *self {
-            Self::Intermediate(texture) => (0..texture.mip_levels)
-                .map(|mip| {
-                    let [width, height] = texture.size.map(|side| u64::from((side >> mip).max(1)));
-                    width * height * u64::from(texture.format.bytes_per_texel())
-                })
-                .sum(),
+            Self::Intermediate(texture) => texture.byte_size(),
             Self::Snapshot([width, height], format) => {
                 let texel = if format == MTLPixelFormat::RGBA16Float {
                     8
@@ -170,40 +166,6 @@ impl Run<'_> {
     fn step(&self) -> Option<&EffectStep> {
         self.job.effect.steps.get(self.next)
     }
-}
-
-#[derive(Clone, Copy, Default)]
-struct TextureLifetime {
-    clear: Option<usize>,
-    last: usize,
-}
-
-fn texture_lifetimes(textures: &[EffectTexture], steps: &[EffectStep]) -> Vec<TextureLifetime> {
-    if textures.len() < 2 || steps.len() < 2 {
-        return Vec::new();
-    }
-    let mut lives = vec![TextureLifetime::default(); textures.len()];
-    for (step_index, step) in steps.iter().enumerate().rev() {
-        if let EffectTarget::Texture { index, mip: 0 } = step.target()
-            && textures[index].mip_levels == 1
-        {
-            let life = &mut lives[index];
-            life.last = life.last.max(step_index);
-            life.clear = matches!(
-                step,
-                EffectStep::Draw { area: None, .. } | EffectStep::Program { area: None, .. }
-            )
-            .then_some(step_index);
-        }
-        for binding in step.bindings() {
-            if let EffectBinding::Texture(index) | EffectBinding::TextureMip(index, _) = *binding {
-                let life = &mut lives[index];
-                life.last = life.last.max(step_index);
-                life.clear = None;
-            }
-        }
-    }
-    lives
 }
 
 /// Splits items that follow each other into groups in which none reads what an earlier one draws.
@@ -609,16 +571,10 @@ impl Effects {
         descriptions: &[EffectTexture],
         steps: &[EffectStep],
     ) -> Result<Vec<Texture>> {
-        let mut lifetimes = texture_lifetimes(descriptions, steps);
+        let aliases = effect_texture_aliases(descriptions, steps);
         let mut textures: Vec<Texture> = Vec::with_capacity(descriptions.len());
-        for (slot, description) in descriptions.iter().enumerate() {
-            if let Some(first) = lifetimes.get(slot).and_then(|life| life.clear)
-                && let Some(previous) =
-                    lifetimes[..slot].iter().enumerate().position(|(i, life)| {
-                        life.clear.is_some() && life.last < first && descriptions[i] == *description
-                    })
-            {
-                lifetimes[previous].clear = None;
+        for (description, alias) in descriptions.iter().zip(aliases) {
+            if let Some(previous) = alias {
                 textures.push(textures[previous].clone());
                 continue;
             }
@@ -718,7 +674,7 @@ impl Effects {
             return Ok(());
         }
         let description = &image.texture;
-        validate_texture(description)?;
+        description.validate(MAX_SIZE)?;
         let written_by =
             matches!(image.contents, EffectContents::Steps { .. }).then(|| command_buffer.retain());
         let texture = match &image.contents {
@@ -1451,21 +1407,6 @@ fn copy_stale_areas(
     Ok(())
 }
 
-fn validate_texture(texture: &EffectTexture) -> Result<()> {
-    let [width, height] = texture.size;
-    anyhow::ensure!(
-        (1..=MAX_SIZE).contains(&width) && (1..=MAX_SIZE).contains(&height),
-        "invalid effect texture size {width}x{height}"
-    );
-    let max_mips = u32::BITS - width.max(height).leading_zeros();
-    anyhow::ensure!(
-        (1..=max_mips).contains(&texture.mip_levels),
-        "a {width}x{height} texture can't have {} mip levels",
-        texture.mip_levels
-    );
-    Ok(())
-}
-
 /// Rejects what Metal would abort the process for, such as a missing mip level.
 fn validate(
     textures: &[EffectTexture],
@@ -1473,7 +1414,7 @@ fn validate(
     image_format: Option<EffectFormat>,
 ) -> Result<()> {
     for texture in textures {
-        validate_texture(texture)?;
+        texture.validate(MAX_SIZE)?;
     }
     let level = |index: usize, mip: u32| {
         let texture = textures.get(index).context("no such effect texture")?;
@@ -2347,11 +2288,8 @@ mod tests {
             bindings[1] = EffectBinding::Texture(index);
         }
         effect.steps.push(draw);
-        let lives = texture_lifetimes(&effect.textures, &effect.steps);
-        assert_eq!(lives[0].clear, Some(0));
-        assert_eq!(lives[0].last, 1);
-        assert_eq!(lives[2].clear, Some(2));
-        assert_eq!(lives[3].clear, Some(3));
+        let aliases = effect_texture_aliases(&effect.textures, &effect.steps);
+        assert_eq!(aliases.as_slice(), &[None, None, Some(0), Some(1)]);
         let renderer = MetalRenderer::new_headless(Default::default())?;
         let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
         let mut encoder = EffectRenderer::new(&renderer.device);

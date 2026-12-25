@@ -192,7 +192,7 @@ pub use effect::test_effects;
 pub use effect::{
     BackdropEffect, EffectBinding, EffectBlend, EffectBuild, EffectContents, EffectEntryPoints,
     EffectFormat, EffectImage, EffectProgram, EffectShader, EffectState, EffectStep, EffectTarget,
-    EffectTexture, PlacedEffect, effect_scissor,
+    EffectTexture, PlacedEffect, effect_scissor, effect_texture_aliases,
 };
 pub use element::{
     AnyElement, Drawable, Element, Empty, GlobalElementId, IntoElement, ParentElement, Render,

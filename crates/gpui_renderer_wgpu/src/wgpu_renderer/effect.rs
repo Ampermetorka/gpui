@@ -4,7 +4,7 @@ use super::*;
 use gpui::{
     BackdropEffect, EffectBinding, EffectBlend, EffectContents, EffectFormat, EffectImage,
     EffectProgram, EffectShader, EffectStep, EffectTarget, EffectTexture, PlacedEffect,
-    effect_scissor,
+    effect_scissor, effect_texture_aliases,
 };
 use std::{rc::Weak, sync};
 
@@ -459,17 +459,9 @@ impl Effects {
         let mut needed_bytes = 0u64;
         for placed in group {
             let effect = &placed.effect;
-            let mut lifetimes = texture_lifetimes(&effect.textures, &effect.steps);
-            for (slot, description) in effect.textures.iter().enumerate() {
-                if let Some(first) = lifetimes.get(slot).and_then(|life| life.clear)
-                    && let Some(previous) =
-                        lifetimes[..slot].iter().enumerate().position(|(i, life)| {
-                            life.clear.is_some()
-                                && life.last < first
-                                && effect.textures[i] == *description
-                        })
-                {
-                    lifetimes[previous].clear = None;
+            let aliases = effect_texture_aliases(&effect.textures, &effect.steps);
+            for (description, alias) in effect.textures.iter().zip(aliases) {
+                if alias.is_some() {
                     continue;
                 }
                 if !self
@@ -477,7 +469,7 @@ impl Effects {
                     .iter()
                     .any(|pooled| !pooled.in_use && pooled.description == *description)
                 {
-                    needed_bytes = needed_bytes.saturating_add(texture_bytes(*description));
+                    needed_bytes = needed_bytes.saturating_add(description.byte_size());
                 }
             }
         }
@@ -557,7 +549,7 @@ impl Effects {
         let mut bytes: u64 = self
             .pool
             .iter()
-            .map(|pooled| texture_bytes(pooled.description))
+            .map(|pooled| pooled.description.byte_size())
             .sum();
         while bytes.saturating_add(incoming_bytes) > self.pool_bytes_limit {
             let oldest = self
@@ -574,7 +566,7 @@ impl Effects {
                 break;
             };
             self.clear_views();
-            bytes -= texture_bytes(self.pool.swap_remove(index).description);
+            bytes -= self.pool.swap_remove(index).description.byte_size();
         }
     }
 
@@ -614,20 +606,15 @@ impl Effects {
         descriptions: &[EffectTexture],
         steps: &[EffectStep],
     ) -> Result<(Vec<wgpu::Texture>, Vec<usize>)> {
+        let limit = device.limits().max_texture_dimension_2d;
         for description in descriptions {
-            check_texture(device, description)?;
+            description.validate(limit)?;
         }
-        let mut lifetimes = texture_lifetimes(descriptions, steps);
+        let aliases = effect_texture_aliases(descriptions, steps);
         let mut textures: Vec<wgpu::Texture> = Vec::with_capacity(descriptions.len());
         let mut indices = Vec::with_capacity(descriptions.len());
-        for (slot, description) in descriptions.iter().enumerate() {
-            if let Some(first) = lifetimes.get(slot).and_then(|life| life.clear)
-                && let Some(previous) =
-                    lifetimes[..slot].iter().enumerate().position(|(i, life)| {
-                        life.clear.is_some() && life.last < first && descriptions[i] == *description
-                    })
-            {
-                lifetimes[previous].clear = None;
+        for (description, alias) in descriptions.iter().zip(aliases) {
+            if let Some(previous) = alias {
                 textures.push(textures[previous].clone());
                 indices.push(indices[previous]);
                 continue;
@@ -784,15 +771,16 @@ impl Effects {
         steps: &[EffectStep],
         wanted: &mut Vec<WantedPipeline>,
     ) -> Result<()> {
+        let limit = device.limits().max_texture_dimension_2d;
         for texture in textures {
-            check_texture(device, texture)?;
+            texture.validate(limit)?;
         }
         for step in steps {
             for binding in step.bindings() {
                 let EffectBinding::Image(image) = binding else {
                     continue;
                 };
-                check_texture(device, &image.texture)?;
+                image.texture.validate(limit)?;
                 if let EffectContents::Steps { textures, steps } = &image.contents {
                     let image = Some(image.texture);
                     self.collect_wanted(device, frame_format, textures, image, steps, wanted)?;
@@ -868,7 +856,7 @@ impl Effects {
             return Ok(());
         }
         let description = image.texture;
-        check_texture(device, &description)?;
+        description.validate(device.limits().max_texture_dimension_2d)?;
         let texture = match &image.contents {
             EffectContents::Pixels(pixels) => {
                 let [width, height] = description.size;
@@ -1692,43 +1680,6 @@ fn effect_render_pass<'a>(
     })
 }
 
-#[derive(Clone, Default)]
-struct TextureLifetime {
-    clear: Option<usize>,
-    last: usize,
-}
-
-fn texture_lifetimes(
-    textures: &[EffectTexture],
-    steps: &[EffectStep],
-) -> SmallVec<[TextureLifetime; 8]> {
-    if textures.len() < 2 || steps.len() < 2 {
-        return SmallVec::new();
-    }
-    let mut lives: SmallVec<[_; 8]> = smallvec![TextureLifetime::default(); textures.len()];
-    for (step_index, step) in steps.iter().enumerate().rev() {
-        if let EffectTarget::Texture { index, mip: 0 } = step.target()
-            && textures[index].mip_levels == 1
-        {
-            let life = &mut lives[index];
-            life.last = life.last.max(step_index);
-            life.clear = matches!(
-                step,
-                EffectStep::Draw { area: None, .. } | EffectStep::Program { area: None, .. }
-            )
-            .then_some(step_index);
-        }
-        for binding in step.bindings() {
-            if let EffectBinding::Texture(index) | EffectBinding::TextureMip(index, _) = *binding {
-                let life = &mut lives[index];
-                life.last = life.last.max(step_index);
-                life.clear = None;
-            }
-        }
-    }
-    lives
-}
-
 fn effect_texture_usage(format: EffectFormat) -> wgpu::TextureUsages {
     let mut usage = wgpu::TextureUsages::TEXTURE_BINDING;
     if matches!(format, EffectFormat::Rgba8Unorm | EffectFormat::Rgba16Float) {
@@ -1740,15 +1691,6 @@ fn effect_texture_usage(format: EffectFormat) -> wgpu::TextureUsages {
     usage
 }
 
-fn texture_bytes(texture: EffectTexture) -> u64 {
-    (0..texture.mip_levels)
-        .map(|mip| {
-            let [width, height] = texture.size.map(|side| u64::from((side >> mip).max(1)));
-            width * height * u64::from(texture.format.bytes_per_texel())
-        })
-        .sum()
-}
-
 fn texture_format(format: EffectFormat) -> wgpu::TextureFormat {
     match format {
         EffectFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
@@ -1756,19 +1698,6 @@ fn texture_format(format: EffectFormat) -> wgpu::TextureFormat {
         EffectFormat::R32Float => wgpu::TextureFormat::R32Float,
         EffectFormat::R8Unorm => wgpu::TextureFormat::R8Unorm,
     }
-}
-
-fn check_texture(device: &wgpu::Device, description: &EffectTexture) -> Result<()> {
-    let limit = device.limits().max_texture_dimension_2d;
-    let [width, height] = description.size;
-    anyhow::ensure!(
-        (1..=limit).contains(&width)
-            && (1..=limit).contains(&height)
-            && (1..=width.max(height).ilog2() + 1).contains(&description.mip_levels),
-        "invalid effect texture size {width}x{height} with {} mip levels",
-        description.mip_levels
-    );
-    Ok(())
 }
 
 fn new_texture(
@@ -2371,42 +2300,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn texture_bytes_accounts_for_format_and_mips() {
-        assert_eq!(
-            texture_bytes(EffectTexture {
-                size: [64, 64],
-                format: EffectFormat::Rgba8Unorm,
-                mip_levels: 3,
-            }),
-            (64 * 64 + 32 * 32 + 16 * 16) * 4
-        );
-        assert_eq!(
-            texture_bytes(EffectTexture {
-                size: [16, 8],
-                format: EffectFormat::Rgba16Float,
-                mip_levels: 1,
-            }),
-            16 * 8 * 8
-        );
-        assert_eq!(
-            texture_bytes(EffectTexture {
-                size: [4, 2],
-                format: EffectFormat::R32Float,
-                mip_levels: 4,
-            }),
-            (4 * 2 + 2 + 1 + 1) * 4
-        );
-        assert_eq!(
-            texture_bytes(EffectTexture {
-                size: [16, 16],
-                format: EffectFormat::R8Unorm,
-                mip_levels: 1,
-            }),
-            16 * 16
-        );
-    }
-
     fn inversion_chain(count: usize) -> BackdropEffect {
         let mut effect = test_effects::inversion([0., 0., 64., 64.], SIZE);
         let mut draw = effect.steps.pop().unwrap();
@@ -2831,12 +2724,8 @@ mod tests {
         };
         *target = EffectTarget::Texture { index: 4, mip: 0 };
         effect.steps[4] = compute;
-        let lives = texture_lifetimes(&effect.textures, &effect.steps);
-        assert_eq!(lives[0].clear, Some(0));
-        assert_eq!(lives[0].last, 1);
-        assert_eq!(lives[2].clear, None);
-        assert_eq!(lives[3].clear, None);
-        assert_eq!(lives[4].clear, None);
+        let aliases = effect_texture_aliases(&effect.textures, &effect.steps);
+        assert_eq!(aliases.as_slice(), &[None, None, None, None, None]);
     }
 
     fn rotation_scene(effect_size: [u32; 2]) -> Scene {
@@ -2881,7 +2770,7 @@ mod tests {
             .effects
             .pool
             .iter()
-            .map(|pooled| texture_bytes(pooled.description))
+            .map(|pooled| pooled.description.byte_size())
             .sum();
         assert!(pooled_bytes <= budget);
         assert_eq!(sizes.len(), 2);

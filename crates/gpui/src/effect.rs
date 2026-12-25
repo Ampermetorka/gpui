@@ -6,6 +6,7 @@ use std::{
 };
 
 use crate::{Bounds, ContentMask, ScaledPixels, Scene, SharedString};
+use smallvec::{SmallVec, smallvec};
 
 /// A GPU program that reads the pixels already drawn below it and draws over them, such as frosted or refracting glass.
 ///
@@ -116,6 +117,31 @@ pub struct EffectTexture {
     pub format: EffectFormat,
     /// The number of mip levels.
     pub mip_levels: u32,
+}
+
+impl EffectTexture {
+    /// The number of bytes needed for all mip levels of this texture.
+    pub fn byte_size(self) -> u64 {
+        (0..self.mip_levels)
+            .map(|mip| {
+                let [width, height] = self.size.map(|side| u64::from((side >> mip).max(1)));
+                width * height * u64::from(self.format.bytes_per_texel())
+            })
+            .sum()
+    }
+
+    /// Checks that the texture's size and mip count fit within `max_dimension`.
+    pub fn validate(self, max_dimension: u32) -> anyhow::Result<()> {
+        let [width, height] = self.size;
+        anyhow::ensure!(
+            (1..=max_dimension).contains(&width)
+                && (1..=max_dimension).contains(&height)
+                && (1..=width.max(height).ilog2() + 1).contains(&self.mip_levels),
+            "invalid effect texture size {width}x{height} with {} mip levels",
+            self.mip_levels
+        );
+        Ok(())
+    }
 }
 
 /// A texture that stays on the GPU for as long as the caller keeps it, for contents that don't change every frame.
@@ -476,6 +502,58 @@ pub fn effect_scissor(
     (left < right && top < bottom).then(|| [left, top, right - left, bottom - top])
 }
 
+/// Returns, for each slot in `textures`, an earlier slot whose storage it can reuse because that
+/// slot's last use precedes a full-texture overwrite of this slot.
+pub fn effect_texture_aliases(
+    textures: &[EffectTexture],
+    steps: &[EffectStep],
+) -> SmallVec<[Option<usize>; 8]> {
+    let mut aliases = smallvec![None; textures.len()];
+    if textures.len() < 2 || steps.len() < 2 {
+        return aliases;
+    }
+    #[derive(Clone, Copy, Default)]
+    struct Lifetime {
+        clear: Option<usize>,
+        last: usize,
+    }
+    let mut lifetimes: SmallVec<[Lifetime; 8]> = smallvec![Lifetime::default(); textures.len()];
+    for (step_index, step) in steps.iter().enumerate().rev() {
+        if let EffectTarget::Texture { index, mip: 0 } = step.target()
+            && textures
+                .get(index)
+                .is_some_and(|texture| texture.mip_levels == 1)
+        {
+            let life = &mut lifetimes[index];
+            life.last = life.last.max(step_index);
+            life.clear = matches!(
+                step,
+                EffectStep::Draw { area: None, .. } | EffectStep::Program { area: None, .. }
+            )
+            .then_some(step_index);
+        }
+        for binding in step.bindings() {
+            if let EffectBinding::Texture(index) | EffectBinding::TextureMip(index, _) = *binding
+                && let Some(life) = lifetimes.get_mut(index)
+            {
+                life.last = life.last.max(step_index);
+                life.clear = None;
+            }
+        }
+    }
+    for (slot, description) in textures.iter().enumerate() {
+        if let Some(first) = lifetimes[slot].clear
+            && let Some(previous) = lifetimes[..slot].iter().enumerate().position(|(i, life)| {
+                life.clear.is_some() && life.last < first && textures[i] == *description
+            })
+        {
+            lifetimes[previous].clear = None;
+            aliases[slot] = Some(previous);
+        }
+    }
+    aliases
+}
+
 /// Effects for the tests of renderers.
 #[cfg(any(
     test,
@@ -741,5 +819,127 @@ pub mod test_effects {
                 EffectBinding::Image(image),
             )],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{point, size};
+
+    const TEXTURE: EffectTexture = EffectTexture {
+        size: [16, 8],
+        format: EffectFormat::Rgba8Unorm,
+        mip_levels: 1,
+    };
+
+    fn draw(source: usize, target: usize) -> EffectStep {
+        EffectStep::Draw {
+            shader: EffectShader {
+                label: "test",
+                source: "",
+                half_source: None,
+            },
+            vertex: "vertex",
+            fragment: "fragment",
+            bindings: vec![EffectBinding::Texture(source)],
+            target: EffectTarget::Texture {
+                index: target,
+                mip: 0,
+            },
+            blend: EffectBlend::Replace,
+            vertices: 0..4,
+            area: None,
+        }
+    }
+
+    #[test]
+    fn byte_size_accounts_for_format_and_mips() {
+        assert_eq!(
+            EffectTexture {
+                size: [64, 64],
+                format: EffectFormat::Rgba8Unorm,
+                mip_levels: 3,
+            }
+            .byte_size(),
+            (64 * 64 + 32 * 32 + 16 * 16) * 4
+        );
+        assert_eq!(
+            EffectTexture {
+                size: [16, 8],
+                format: EffectFormat::Rgba16Float,
+                mip_levels: 1,
+            }
+            .byte_size(),
+            16 * 8 * 8
+        );
+        assert_eq!(
+            EffectTexture {
+                size: [4, 2],
+                format: EffectFormat::R32Float,
+                mip_levels: 4,
+            }
+            .byte_size(),
+            (4 * 2 + 2 + 1 + 1) * 4
+        );
+        assert_eq!(
+            EffectTexture {
+                size: [16, 16],
+                format: EffectFormat::R8Unorm,
+                mip_levels: 1,
+            }
+            .byte_size(),
+            16 * 16
+        );
+    }
+
+    #[test]
+    fn sizes_and_mip_levels_have_limits() {
+        let valid = |size, mip_levels| {
+            EffectTexture {
+                size,
+                mip_levels,
+                ..TEXTURE
+            }
+            .validate(16)
+            .is_ok()
+        };
+        assert!(valid([16, 8], 5));
+        assert!(!valid([16, 8], 6));
+        assert!(!valid([16, 8], 0));
+        assert!(!valid([17, 8], 1));
+        assert!(!valid([16, 0], 1));
+    }
+
+    #[test]
+    fn a_texture_reuses_one_that_no_later_step_reads() {
+        let chain = || vec![draw(4, 0), draw(0, 1), draw(1, 2), draw(2, 3)];
+        let aliases = |textures: &[EffectTexture], steps: &[EffectStep]| {
+            effect_texture_aliases(textures, steps).into_vec()
+        };
+        let textures = [TEXTURE; 5];
+        assert_eq!(
+            aliases(&textures, &chain()),
+            [None, None, Some(0), Some(1), None]
+        );
+
+        let mut other_format = textures;
+        other_format[2].format = EffectFormat::R8Unorm;
+        assert_eq!(
+            aliases(&other_format, &chain()),
+            [None, None, None, Some(0), None]
+        );
+
+        let mut keeps_pixels = chain();
+        if let EffectStep::Draw { area, .. } = &mut keeps_pixels[2] {
+            *area = Some(Bounds::new(
+                point(ScaledPixels(0.), ScaledPixels(0.)),
+                size(ScaledPixels(1.), ScaledPixels(1.)),
+            ));
+        }
+        assert_eq!(
+            aliases(&textures, &keeps_pixels),
+            [None, None, None, Some(0), None]
+        );
     }
 }

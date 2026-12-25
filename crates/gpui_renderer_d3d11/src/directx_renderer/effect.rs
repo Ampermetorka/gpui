@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use gpui::{
     Bounds, DamageRegion, EffectBinding, EffectBlend, EffectContents, EffectEntryPoints,
     EffectFormat, EffectImage, EffectShader, EffectStep, EffectTarget, EffectTexture, PaintCustom,
-    PlacedEffect, ScaledPixels, Scene, effect_scissor,
+    PlacedEffect, ScaledPixels, Scene, effect_scissor, effect_texture_aliases,
 };
 use windows::Win32::{
     Foundation::RECT,
@@ -419,7 +419,7 @@ impl Effects {
         let mut bytes: u64 = self
             .pool
             .iter()
-            .map(|pooled| texture_bytes(pooled.texture.description))
+            .map(|pooled| pooled.texture.description.byte_size())
             .sum();
         while bytes.saturating_add(incoming_bytes) > self.pool_bytes_limit {
             let oldest = self
@@ -435,7 +435,7 @@ impl Effects {
             let Some((index, _)) = oldest else {
                 break;
             };
-            bytes -= texture_bytes(self.pool.swap_remove(index).texture.description);
+            bytes -= self.pool.swap_remove(index).texture.description.byte_size();
         }
     }
 
@@ -448,7 +448,7 @@ impl Effects {
         image: Option<EffectTexture>,
     ) -> Result<bool> {
         for texture in textures {
-            check_texture(texture)?;
+            texture.validate(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)?;
         }
         let mut ready = true;
         for step in steps {
@@ -462,7 +462,9 @@ impl Effects {
                 if self.images.contains_key(&Rc::as_ptr(image)) {
                     continue;
                 }
-                check_texture(&image.texture)?;
+                image
+                    .texture
+                    .validate(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)?;
                 if let EffectContents::Steps { textures, steps } = &image.contents {
                     anyhow::ensure!(
                         steps.iter().all(|step| !step.reads_frame()
@@ -643,16 +645,10 @@ impl Effects {
         descriptions: &[EffectTexture],
         steps: &[EffectStep],
     ) -> Result<Vec<Rc<Texture>>> {
-        let mut lifetimes = texture_lifetimes(descriptions, steps);
+        let aliases = effect_texture_aliases(descriptions, steps);
         let mut textures: Vec<Rc<Texture>> = Vec::with_capacity(descriptions.len());
-        for (slot, description) in descriptions.iter().enumerate() {
-            if let Some(first) = lifetimes.get(slot).and_then(|life| life.clear)
-                && let Some(previous) =
-                    lifetimes[..slot].iter().enumerate().position(|(i, life)| {
-                        life.clear.is_some() && life.last < first && descriptions[i] == *description
-                    })
-            {
-                lifetimes[previous].clear = None;
+        for (description, alias) in descriptions.iter().zip(aliases) {
+            if let Some(previous) = alias {
                 textures.push(textures[previous].clone());
                 continue;
             }
@@ -663,7 +659,7 @@ impl Effects {
             let index = match free {
                 Some(index) => index,
                 None => {
-                    self.trim_for(texture_bytes(*description), Some(self.run));
+                    self.trim_for(description.byte_size(), Some(self.run));
                     self.pool.push(PooledTexture {
                         texture: Rc::new(Texture::for_effect(device, *description)?),
                         in_use: false,
@@ -675,7 +671,7 @@ impl Effects {
                         let bytes: u64 = self
                             .pool
                             .iter()
-                            .map(|pooled| texture_bytes(pooled.texture.description))
+                            .map(|pooled| pooled.texture.description.byte_size())
                             .sum();
                         self.peak_pool_bytes = self.peak_pool_bytes.max(bytes);
                     }
@@ -1415,19 +1411,6 @@ fn check_step(
     Ok(())
 }
 
-fn check_texture(texture: &EffectTexture) -> Result<()> {
-    let [width, height] = texture.size;
-    let sides = 1..=D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
-    anyhow::ensure!(
-        sides.contains(&width)
-            && sides.contains(&height)
-            && (1..=width.max(height).ilog2() + 1).contains(&texture.mip_levels),
-        "invalid effect texture size {width}x{height} with {} mip levels",
-        texture.mip_levels
-    );
-    Ok(())
-}
-
 fn copy_area(
     context: &ID3D11DeviceContext,
     frame: &Frame<'_>,
@@ -1469,49 +1452,6 @@ fn texture_format(format: EffectFormat) -> DXGI_FORMAT {
         EffectFormat::R32Float => DXGI_FORMAT_R32_FLOAT,
         EffectFormat::R8Unorm => DXGI_FORMAT_R8_UNORM,
     }
-}
-
-#[derive(Clone, Copy, Default)]
-struct TextureLifetime {
-    clear: Option<usize>,
-    last: usize,
-}
-
-fn texture_lifetimes(textures: &[EffectTexture], steps: &[EffectStep]) -> Vec<TextureLifetime> {
-    if textures.len() < 2 || steps.len() < 2 {
-        return Vec::new();
-    }
-    let mut lives = vec![TextureLifetime::default(); textures.len()];
-    for (step_index, step) in steps.iter().enumerate().rev() {
-        if let EffectTarget::Texture { index, mip: 0 } = step.target()
-            && textures[index].mip_levels == 1
-        {
-            let life = &mut lives[index];
-            life.last = life.last.max(step_index);
-            life.clear = matches!(
-                step,
-                EffectStep::Draw { area: None, .. } | EffectStep::Program { area: None, .. }
-            )
-            .then_some(step_index);
-        }
-        for binding in step.bindings() {
-            if let EffectBinding::Texture(index) | EffectBinding::TextureMip(index, _) = *binding {
-                let life = &mut lives[index];
-                life.last = life.last.max(step_index);
-                life.clear = None;
-            }
-        }
-    }
-    lives
-}
-
-fn texture_bytes(texture: EffectTexture) -> u64 {
-    (0..texture.mip_levels)
-        .map(|mip| {
-            let [width, height] = texture.size.map(|side| u64::from((side >> mip).max(1)));
-            width * height * u64::from(texture.format.bytes_per_texel())
-        })
-        .sum()
 }
 
 #[cfg(test)]
