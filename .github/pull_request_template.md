@@ -1,3 +1,4 @@
+<!-- From 25 December 2026, 14:00 UTC, until the full Telegram app runs on Linux and Windows, we take only work that brings that closer, refactoring that gives all platforms one implementation, and the removal of code we no longer need. Everything else becomes a draft until after the launch: https://github.com/TelegramMessenger/Loom/issues/3576 -->
 <!-- One open pull request per contributor, with one commit. It must apply cleanly to main of zed-industries/gpui as well as to our telegram branch, and matter for Telegram. Put all your fixes into that commit and list each one here, every separate fix earns 3 points: a bug or crash an app can hit, or a measured gain in whole-frame time or memory. Send general improvements to zed-industries/gpui. -->
 <!-- Title: see "Pull request titles" in CONTRIBUTING.md, e.g. `gpui_platform_macos: End IME composition on mouse down`. -->
 
