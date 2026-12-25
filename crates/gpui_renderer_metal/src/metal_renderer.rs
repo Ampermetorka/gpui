@@ -1320,15 +1320,23 @@ impl MetalRenderer {
             }
 
             match batch {
-                PrimitiveBatch::Shadows(range) => self.draw_shadows(
+                PrimitiveBatch::Shadows(range) => self.draw_instances(
+                    self.pipelines.shadows_pipeline_state.state(),
+                    &instance_bindings.shadows,
+                    ShadowInputIndex::Shadows as usize,
                     prepared.shadows.compact_range(range),
-                    &instance_bindings,
                     &command_encoder,
                 ),
                 PrimitiveBatch::Quads(range) => {
                     let range = prepared.quads.compact_range(range);
                     quad_cursor += range.len() as u32;
-                    self.draw_quads(range, &instance_bindings, &command_encoder)
+                    self.draw_instances(
+                        self.pipelines.quads_pipeline_state.state(),
+                        &instance_bindings.quads,
+                        QuadInputIndex::Quads as usize,
+                        range,
+                        &command_encoder,
+                    )
                 }
                 PrimitiveBatch::Paths(range) => {
                     let tiles_start = path_tile_cursor;
@@ -1341,25 +1349,27 @@ impl MetalRenderer {
                         &command_encoder,
                     )
                 }
-                PrimitiveBatch::Underlines(range) => self.draw_underlines(
+                PrimitiveBatch::Underlines(range) => self.draw_instances(
+                    self.pipelines.underlines_pipeline_state.state(),
+                    &instance_bindings.underlines,
+                    UnderlineInputIndex::Underlines as usize,
                     prepared.underlines.compact_range(range),
-                    &instance_bindings,
                     &command_encoder,
                 ),
-                PrimitiveBatch::MonochromeSprites { texture_id, range } => self
-                    .draw_monochrome_sprites(
-                        texture_id,
-                        prepared.monochrome_sprites.compact_range(range),
-                        &instance_bindings,
-                        &command_encoder,
-                    ),
-                PrimitiveBatch::PolychromeSprites { texture_id, range } => self
-                    .draw_polychrome_sprites(
-                        texture_id,
-                        prepared.polychrome_sprites.compact_range(range),
-                        &instance_bindings,
-                        &command_encoder,
-                    ),
+                PrimitiveBatch::MonochromeSprites { texture_id, range } => self.draw_sprites(
+                    self.pipelines.monochrome_sprites_pipeline_state.state(),
+                    &instance_bindings.monochrome_sprites,
+                    texture_id,
+                    prepared.monochrome_sprites.compact_range(range),
+                    &command_encoder,
+                ),
+                PrimitiveBatch::PolychromeSprites { texture_id, range } => self.draw_sprites(
+                    self.pipelines.polychrome_sprites_pipeline_state.state(),
+                    &instance_bindings.polychrome_sprites,
+                    texture_id,
+                    prepared.polychrome_sprites.compact_range(range),
+                    &command_encoder,
+                ),
                 PrimitiveBatch::Customs(range) => {
                     let runs = scene.customs[range].chunk_by(|a, b| {
                         a.reads_target == b.reads_target
@@ -1624,32 +1634,31 @@ impl MetalRenderer {
         }
     }
 
-    fn draw_shadows(
+    fn draw_instances(
         &self,
+        pipeline: &ProtocolObject<dyn MTLRenderPipelineState>,
+        binding: &InstanceBinding,
+        input_index: usize,
         run: Range<usize>,
-        instance_bindings: &InstanceBindings,
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) {
         if run.is_empty() {
             return;
         }
-        command_encoder.setRenderPipelineState(self.pipelines.shadows_pipeline_state.state());
-        // SAFETY: The scene's shadow range matches the uploaded shader layouts and slots.
-        // Metal retains the buffers, and writer.finish publishes their writes.
+        command_encoder.setRenderPipelineState(pipeline);
+        // SAFETY: The scene's instance range matches the uploaded shader layouts and slots.
+        // Metal retains the buffer, and writer.finish publishes its writes.
         unsafe {
             command_encoder.setVertexBuffer_offset_atIndex(
-                Some(&instance_bindings.shadows.buffer),
-                instance_bindings.shadows.offset,
-                ShadowInputIndex::Shadows as usize,
+                Some(&binding.buffer),
+                binding.offset,
+                input_index,
             );
             command_encoder.setFragmentBuffer_offset_atIndex(
-                Some(&instance_bindings.shadows.buffer),
-                instance_bindings.shadows.offset,
-                ShadowInputIndex::Shadows as usize,
+                Some(&binding.buffer),
+                binding.offset,
+                input_index,
             );
-        }
-        // SAFETY: `run` lies within the uploaded shadows buffer.
-        unsafe {
             command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                 MTLPrimitiveType::TriangleStrip,
                 0,
@@ -1660,83 +1669,12 @@ impl MetalRenderer {
         }
     }
 
-    fn draw_quads(
+    fn draw_sprites(
         &self,
-        run: Range<usize>,
-        instance_bindings: &InstanceBindings,
-        command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
-    ) {
-        if run.is_empty() {
-            return;
-        }
-        command_encoder.setRenderPipelineState(self.pipelines.quads_pipeline_state.state());
-        // SAFETY: The scene's quad range matches the uploaded shader layouts and slots.
-        // Metal retains the buffers, and writer.finish publishes their writes.
-        unsafe {
-            command_encoder.setVertexBuffer_offset_atIndex(
-                Some(&instance_bindings.quads.buffer),
-                instance_bindings.quads.offset,
-                QuadInputIndex::Quads as usize,
-            );
-            command_encoder.setFragmentBuffer_offset_atIndex(
-                Some(&instance_bindings.quads.buffer),
-                instance_bindings.quads.offset,
-                QuadInputIndex::Quads as usize,
-            );
-        }
-        // SAFETY: `run` lies within the uploaded quads buffer.
-        unsafe {
-            command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
-                MTLPrimitiveType::TriangleStrip,
-                0,
-                4,
-                run.len(),
-                run.start,
-            );
-        }
-    }
-
-    fn draw_underlines(
-        &self,
-        run: Range<usize>,
-        instance_bindings: &InstanceBindings,
-        command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
-    ) {
-        if run.is_empty() {
-            return;
-        }
-        command_encoder.setRenderPipelineState(self.pipelines.underlines_pipeline_state.state());
-        // SAFETY: The scene's underline range matches the uploaded shader layouts and slots.
-        // Metal retains the buffers, and writer.finish publishes their writes.
-        unsafe {
-            command_encoder.setVertexBuffer_offset_atIndex(
-                Some(&instance_bindings.underlines.buffer),
-                instance_bindings.underlines.offset,
-                UnderlineInputIndex::Underlines as usize,
-            );
-            command_encoder.setFragmentBuffer_offset_atIndex(
-                Some(&instance_bindings.underlines.buffer),
-                instance_bindings.underlines.offset,
-                UnderlineInputIndex::Underlines as usize,
-            );
-        }
-        // SAFETY: `run` lies within the uploaded underlines buffer.
-        unsafe {
-            command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
-                MTLPrimitiveType::TriangleStrip,
-                0,
-                4,
-                run.len(),
-                run.start,
-            );
-        }
-    }
-
-    fn draw_monochrome_sprites(
-        &self,
+        pipeline: &ProtocolObject<dyn MTLRenderPipelineState>,
+        binding: &InstanceBinding,
         texture_id: AtlasTextureId,
         run: Range<usize>,
-        instance_bindings: &InstanceBindings,
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) {
         if run.is_empty() {
@@ -1749,14 +1687,13 @@ impl MetalRenderer {
             DevicePixels(texture.width() as i32),
             DevicePixels(texture.height() as i32),
         );
-        command_encoder
-            .setRenderPipelineState(self.pipelines.monochrome_sprites_pipeline_state.state());
-        // SAFETY: The scene's sprite range and copied sizes match the shader layouts and slots.
-        // Metal retains the buffers and texture, and writer.finish publishes the instance writes.
+        command_encoder.setRenderPipelineState(pipeline);
+        // SAFETY: The scene's sprite range and copied size match the shader layouts and slots.
+        // Metal retains the buffer and texture, and writer.finish publishes the instance writes.
         unsafe {
             command_encoder.setVertexBuffer_offset_atIndex(
-                Some(&instance_bindings.monochrome_sprites.buffer),
-                instance_bindings.monochrome_sprites.offset,
+                Some(&binding.buffer),
+                binding.offset,
                 SpriteInputIndex::Sprites as usize,
             );
             command_encoder.setVertexBytes_length_atIndex(
@@ -1765,67 +1702,14 @@ impl MetalRenderer {
                 SpriteInputIndex::AtlasTextureSize as usize,
             );
             command_encoder.setFragmentBuffer_offset_atIndex(
-                Some(&instance_bindings.monochrome_sprites.buffer),
-                instance_bindings.monochrome_sprites.offset,
+                Some(&binding.buffer),
+                binding.offset,
                 SpriteInputIndex::Sprites as usize,
             );
             command_encoder.setFragmentTexture_atIndex(
                 Some(&texture),
                 SpriteInputIndex::AtlasTexture as usize,
             );
-            // SAFETY: `run` lies within the uploaded monochrome sprites buffer.
-            command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
-                MTLPrimitiveType::TriangleStrip,
-                0,
-                4,
-                run.len(),
-                run.start,
-            );
-        }
-    }
-
-    fn draw_polychrome_sprites(
-        &self,
-        texture_id: AtlasTextureId,
-        run: Range<usize>,
-        instance_bindings: &InstanceBindings,
-        command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
-    ) {
-        if run.is_empty() {
-            return;
-        }
-        let Some(texture) = self.sprite_atlas.metal_texture(texture_id) else {
-            return;
-        };
-        let texture_size = size(
-            DevicePixels(texture.width() as i32),
-            DevicePixels(texture.height() as i32),
-        );
-        command_encoder
-            .setRenderPipelineState(self.pipelines.polychrome_sprites_pipeline_state.state());
-        // SAFETY: The scene's sprite range and copied sizes match the shader layouts and slots.
-        // Metal retains the buffers and texture, and writer.finish publishes the instance writes.
-        unsafe {
-            command_encoder.setVertexBuffer_offset_atIndex(
-                Some(&instance_bindings.polychrome_sprites.buffer),
-                instance_bindings.polychrome_sprites.offset,
-                SpriteInputIndex::Sprites as usize,
-            );
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&texture_size).cast(),
-                mem::size_of_val(&texture_size),
-                SpriteInputIndex::AtlasTextureSize as usize,
-            );
-            command_encoder.setFragmentBuffer_offset_atIndex(
-                Some(&instance_bindings.polychrome_sprites.buffer),
-                instance_bindings.polychrome_sprites.offset,
-                SpriteInputIndex::Sprites as usize,
-            );
-            command_encoder.setFragmentTexture_atIndex(
-                Some(&texture),
-                SpriteInputIndex::AtlasTexture as usize,
-            );
-            // SAFETY: `run` lies within the uploaded polychrome sprites buffer.
             command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
                 MTLPrimitiveType::TriangleStrip,
                 0,
