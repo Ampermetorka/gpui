@@ -1781,6 +1781,671 @@ impl InputHandler for TextInput {
     }
 }
 
+struct DocumentInput {
+    text: Vec<u16>,
+    selected: Range<usize>,
+    marked: Option<Range<usize>>,
+    secure: bool,
+}
+
+impl DocumentInput {
+    fn new(text: &str, selected: Range<usize>, marked: Option<Range<usize>>) -> Self {
+        Self {
+            text: text.encode_utf16().collect(),
+            selected,
+            marked,
+            secure: false,
+        }
+    }
+
+    fn secure(text: &str, selected: Range<usize>) -> Self {
+        Self {
+            text: text.encode_utf16().collect(),
+            selected,
+            marked: None,
+            secure: true,
+        }
+    }
+}
+
+impl InputHandler for DocumentInput {
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        _: &mut App,
+    ) {
+        let range = range
+            .or(self.marked.take())
+            .unwrap_or(self.selected.clone());
+        let end = range.start + text.encode_utf16().count();
+        self.text.splice(range, text.encode_utf16());
+        self.selected = end..end;
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.selected.clone(),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
+        self.marked.clone()
+    }
+
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<String> {
+        if self.secure {
+            return None;
+        }
+        let mut start = range.start.min(self.text.len());
+        let mut end = range.end.min(self.text.len());
+        // Mirror Loom's `field.rs`: snap boundaries away from the middle of a surrogate pair.
+        if start > 0 && (0xDC00..=0xDFFF).contains(&self.text[start]) {
+            start -= 1;
+        }
+        if end < self.text.len() && (0xDC00..=0xDFFF).contains(&self.text[end]) {
+            end += 1;
+        }
+        end = end.max(start);
+        *adjusted = Some(start..end);
+        String::from_utf16(&self.text[start..end]).ok()
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selected: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.replace_text_in_range(range, text, window, cx);
+        let end = self.selected.end;
+        let start = end - text.encode_utf16().count();
+        self.marked = (!text.is_empty()).then_some(start..end);
+        if let Some(selected) = selected {
+            self.selected = start + selected.start..start + selected.end;
+        }
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut App) {
+        self.marked = None;
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range: Range<usize>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<Bounds<Pixels>> {
+        let width = if range.end > range.start { 12. } else { 1. };
+        Some(Bounds::new(
+            point(px(10. * range.start as f32), px(5.)),
+            size(px(width), px(20.)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<usize> {
+        None
+    }
+
+    fn set_selected_text_range(&mut self, range: Range<usize>, _: &mut Window, _: &mut App) {
+        // A field doesn't select half of a surrogate pair.
+        let snap = |ix: usize| match self.text.get(ix) {
+            Some(0xDC00..=0xDFFF) => ix - 1,
+            _ => ix,
+        };
+        self.selected = snap(range.start)..snap(range.end);
+    }
+
+    fn text_length_utf16(&mut self, _: &mut Window, _: &mut App) -> Option<usize> {
+        (!self.secure).then_some(self.text.len())
+    }
+
+    fn accepts_text_input(&mut self, _: &mut Window, _: &mut App) -> bool {
+        !self.secure
+    }
+}
+
+fn read_reconvert_buffer(
+    buffer: &[u8],
+) -> (windows::Win32::UI::Input::Ime::RECONVERTSTRING, String) {
+    use windows::Win32::UI::Input::Ime::RECONVERTSTRING;
+    // SAFETY: Caller passes a buffer populated by `WM_IME_REQUEST`.
+    let header = unsafe { buffer.as_ptr().cast::<RECONVERTSTRING>().read_unaligned() };
+    let str_start = header.dwStrOffset as usize;
+    let str_end = str_start + (header.dwStrLen as usize) * 2;
+    let units: Vec<u16> = buffer[str_start..str_end]
+        .chunks_exact(2)
+        .map(|chunk| u16::from_ne_bytes([chunk[0], chunk[1]]))
+        .collect();
+    let terminator = u16::from_ne_bytes([buffer[str_end], buffer[str_end + 1]]);
+    assert_eq!(terminator, 0);
+    (header, String::from_utf16(&units).unwrap())
+}
+
+#[test]
+fn ime_request_query_char_position_returns_screen_coordinates() -> anyhow::Result<()> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::Input::Ime::{IMECHARPOSITION, IMR_QUERYCHARPOSITION};
+
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let scale = inner.state.scale_factor.get();
+            let field = DocumentInput::new("ab你好世界", 4..4, Some(2..6));
+            inner
+                .state
+                .input_handler
+                .set(Some(PlatformInputHandler::new(cx.clone(), Box::new(field))));
+
+            let mut origin = POINT::default();
+            let mut client = RECT::default();
+            // SAFETY: `hwnd` is this live test window.
+            unsafe {
+                assert!(ClientToScreen(hwnd, &mut origin).as_bool());
+                GetClientRect(hwnd, &mut client).unwrap();
+            }
+
+            let mut pos = IMECHARPOSITION {
+                dwSize: std::mem::size_of::<IMECHARPOSITION>() as u32,
+                dwCharPos: 2,
+                ..Default::default()
+            };
+            // SAFETY: `pos` is a valid writable `IMECHARPOSITION` for the synchronous send.
+            let ok = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_IME_REQUEST,
+                    Some(WPARAM(IMR_QUERYCHARPOSITION as usize)),
+                    Some(LPARAM((&raw mut pos) as isize)),
+                )
+            };
+            assert_eq!(ok.0, 1);
+            assert_eq!(pos.pt.x, origin.x + (40.0 * scale).round() as i32);
+            assert_eq!(pos.pt.y, origin.y + (5.0 * scale).round() as i32);
+            assert_eq!(
+                pos.cLineHeight,
+                (25.0 * scale).round() as u32 - (5.0 * scale).round() as u32
+            );
+            assert_eq!(
+                pos.rcDocument,
+                RECT {
+                    left: origin.x + client.left,
+                    top: origin.y + client.top,
+                    right: origin.x + client.right,
+                    bottom: origin.y + client.bottom,
+                }
+            );
+
+            // Clamps `dwCharPos` past the end of the composition to `marked.end`.
+            pos.dwCharPos = 99;
+            // SAFETY: As above.
+            let ok = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_IME_REQUEST,
+                    Some(WPARAM(IMR_QUERYCHARPOSITION as usize)),
+                    Some(LPARAM((&raw mut pos) as isize)),
+                )
+            };
+            assert_eq!(ok.0, 1);
+            assert_eq!(pos.pt.x, origin.x + (60.0 * scale).round() as i32);
+
+            // Null pointer and wrong `dwSize` are rejected cleanly.
+            // SAFETY: Testing null lParam rejection.
+            let null_res = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_IME_REQUEST,
+                    Some(WPARAM(IMR_QUERYCHARPOSITION as usize)),
+                    Some(LPARAM(0)),
+                )
+            };
+            assert_eq!(null_res.0, 0);
+
+            pos.dwSize = 4;
+            // SAFETY: Testing undersized `dwSize` rejection without reading past `dwSize`.
+            let bad_size = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_IME_REQUEST,
+                    Some(WPARAM(IMR_QUERYCHARPOSITION as usize)),
+                    Some(LPARAM((&raw mut pos) as isize)),
+                )
+            };
+            assert_eq!(bad_size.0, 0);
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn ime_request_document_feed_and_reconvert_string() -> anyhow::Result<()> {
+    use windows::Win32::UI::Input::Ime::{
+        IMR_CONFIRMRECONVERTSTRING, IMR_DOCUMENTFEED, IMR_RECONVERTSTRING, RECONVERTSTRING,
+    };
+
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let header_size = std::mem::size_of::<RECONVERTSTRING>();
+
+            // 1. IMR_DOCUMENTFEED with active composition and clause selection.
+            let field = DocumentInput::new("hi你好世界!", 3..5, Some(2..6));
+            inner
+                .state
+                .input_handler
+                .set(Some(PlatformInputHandler::new(cx.clone(), Box::new(field))));
+            // SAFETY: Size probe passes null lParam.
+            let required = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_IME_REQUEST,
+                    Some(WPARAM(IMR_DOCUMENTFEED as usize)),
+                    Some(LPARAM(0)),
+                )
+            }
+            .0 as usize;
+            let expected_text = "hi你好世界!";
+            assert_eq!(
+                required,
+                header_size + (expected_text.encode_utf16().count() + 1) * 2
+            );
+
+            // Undersized buffer is rejected without touching sentinel bytes.
+            let mut small = vec![0xAAu8; required - 2];
+            let small_len = small.len() as u32;
+            small[..4].copy_from_slice(&small_len.to_ne_bytes());
+            // SAFETY: `small` holds at least `RECONVERTSTRING` header.
+            let rejected = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_IME_REQUEST,
+                    Some(WPARAM(IMR_DOCUMENTFEED as usize)),
+                    Some(LPARAM(small.as_mut_ptr() as isize)),
+                )
+            };
+            assert_eq!(rejected.0, 0);
+            assert!(small[header_size..].iter().all(|&b| b == 0xAA));
+
+            // Exact-sized buffer succeeds with UTF-16 lengths and byte offsets.
+            let mut buffer = vec![0u8; required];
+            buffer[..4].copy_from_slice(&(required as u32).to_ne_bytes());
+            // SAFETY: `buffer` holds `required` writable bytes.
+            let written = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_IME_REQUEST,
+                    Some(WPARAM(IMR_DOCUMENTFEED as usize)),
+                    Some(LPARAM(buffer.as_mut_ptr() as isize)),
+                )
+            };
+            assert_eq!(written.0 as usize, required);
+            let (header, text) = read_reconvert_buffer(&buffer);
+            assert_eq!(text, expected_text);
+            assert_eq!(header.dwCompStrOffset, 2 * 2);
+            assert_eq!(header.dwCompStrLen, 4);
+            assert_eq!(header.dwTargetStrOffset, 3 * 2);
+            assert_eq!(header.dwTargetStrLen, 2);
+
+            // IMR_CONFIRMRECONVERTSTRING accepts valid header and rejects corrupted offsets.
+            // SAFETY: `buffer` contains a valid `RECONVERTSTRING`.
+            let confirmed = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_IME_REQUEST,
+                    Some(WPARAM(IMR_CONFIRMRECONVERTSTRING as usize)),
+                    Some(LPARAM(buffer.as_mut_ptr() as isize)),
+                )
+            };
+            assert_eq!(confirmed.0, 1);
+
+            let mut bad_header = header;
+            bad_header.dwCompStrLen = 99;
+            // SAFETY: `bad_header` is a valid readable struct on the stack.
+            let denied = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_IME_REQUEST,
+                    Some(WPARAM(IMR_CONFIRMRECONVERTSTRING as usize)),
+                    Some(LPARAM((&raw mut bad_header) as isize)),
+                )
+            };
+            assert_eq!(denied.0, 0);
+
+            // 2. IMR_RECONVERTSTRING with selection and with empty selection.
+            let field = DocumentInput::new("hello 世界", 6..8, None);
+            inner
+                .state
+                .input_handler
+                .set(Some(PlatformInputHandler::new(cx.clone(), Box::new(field))));
+            // SAFETY: Size probe passes null lParam.
+            let reconv_size = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_IME_REQUEST,
+                    Some(WPARAM(IMR_RECONVERTSTRING as usize)),
+                    Some(LPARAM(0)),
+                )
+            }
+            .0 as usize;
+            let mut reconv_buf = vec![0u8; reconv_size];
+            reconv_buf[..4].copy_from_slice(&(reconv_size as u32).to_ne_bytes());
+            // SAFETY: `reconv_buf` holds `reconv_size` writable bytes.
+            let reconv_written = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_IME_REQUEST,
+                    Some(WPARAM(IMR_RECONVERTSTRING as usize)),
+                    Some(LPARAM(reconv_buf.as_mut_ptr() as isize)),
+                )
+            };
+            assert_eq!(reconv_written.0 as usize, reconv_size);
+            let (reconv_header, reconv_text) = read_reconvert_buffer(&reconv_buf);
+            assert_eq!(reconv_text, "hello 世界");
+            assert_eq!(reconv_header.dwCompStrOffset, 6 * 2);
+            assert_eq!(reconv_header.dwCompStrLen, 2);
+            assert_eq!(reconv_header.dwTargetStrOffset, 6 * 2);
+            assert_eq!(reconv_header.dwTargetStrLen, 2);
+
+            let empty_sel = DocumentInput::new("hello", 2..2, None);
+            inner
+                .state
+                .input_handler
+                .set(Some(PlatformInputHandler::new(
+                    cx.clone(),
+                    Box::new(empty_sel),
+                )));
+            // SAFETY: Size probe passes null lParam.
+            let empty_reconv = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_IME_REQUEST,
+                    Some(WPARAM(IMR_RECONVERTSTRING as usize)),
+                    Some(LPARAM(0)),
+                )
+            };
+            assert_eq!(empty_reconv.0, 0);
+
+            // 3. Surrogate pair at the 64-unit window boundary keeps offsets exact.
+            let mut long_text = "a".repeat(63);
+            long_text.push('😀');
+            long_text.push_str("漢字");
+            long_text.push_str(&"b".repeat(80));
+            let target_start = 63 + 2; // after 63 ASCII + 2 UTF-16 units of '😀'
+            let field = DocumentInput::new(&long_text, target_start..target_start + 2, None);
+            inner
+                .state
+                .input_handler
+                .set(Some(PlatformInputHandler::new(cx.clone(), Box::new(field))));
+            // SAFETY: Size probe passes null lParam.
+            let long_size = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_IME_REQUEST,
+                    Some(WPARAM(IMR_DOCUMENTFEED as usize)),
+                    Some(LPARAM(0)),
+                )
+            }
+            .0 as usize;
+            let mut long_buf = vec![0u8; long_size];
+            long_buf[..4].copy_from_slice(&(long_size as u32).to_ne_bytes());
+            // SAFETY: `long_buf` holds `long_size` writable bytes.
+            let long_written = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_IME_REQUEST,
+                    Some(WPARAM(IMR_DOCUMENTFEED as usize)),
+                    Some(LPARAM(long_buf.as_mut_ptr() as isize)),
+                )
+            };
+            assert_eq!(long_written.0 as usize, long_size);
+            let (long_header, slice_text) = read_reconvert_buffer(&long_buf);
+            let comp_start = (long_header.dwCompStrOffset / 2) as usize;
+            let comp_end = comp_start + long_header.dwCompStrLen as usize;
+            let slice_units: Vec<u16> = slice_text.encode_utf16().collect();
+            assert_eq!(
+                String::from_utf16(&slice_units[comp_start..comp_end]).unwrap(),
+                "漢字"
+            );
+
+            // 4. Secure/password fields disclose nothing and refuse reconversion.
+            let secure = DocumentInput::secure("secret123", 1..5);
+            inner
+                .state
+                .input_handler
+                .set(Some(PlatformInputHandler::new(
+                    cx.clone(),
+                    Box::new(secure),
+                )));
+            for request in [IMR_DOCUMENTFEED, IMR_RECONVERTSTRING] {
+                // SAFETY: Size probe passes null lParam.
+                let res = unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_IME_REQUEST,
+                        Some(WPARAM(request as usize)),
+                        Some(LPARAM(0)),
+                    )
+                };
+                assert_eq!(res.0, 0);
+            }
+            // SAFETY: Testing secure field rejection for `IMR_CONFIRMRECONVERTSTRING`.
+            let secure_confirm = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_IME_REQUEST,
+                    Some(WPARAM(IMR_CONFIRMRECONVERTSTRING as usize)),
+                    Some(LPARAM(buffer.as_mut_ptr() as isize)),
+                )
+            };
+            assert_eq!(secure_confirm.0, 0);
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn a_reconversion_replaces_the_range_that_the_input_method_chose() -> anyhow::Result<()> {
+    use windows::Win32::UI::Input::Ime::{
+        GCS_COMPSTR, IMR_CONFIRMRECONVERTSTRING, IMR_RECONVERTSTRING, RECONVERTSTRING,
+    };
+
+    // The text, its selection, the range the input method chooses and the text after it converts.
+    let cases = [
+        ("a漢字b", 1..3, 1..3, Some("aかb")),
+        ("a漢字b", 2..3, 1..3, Some("aかb")),
+        ("a漢字b", 1..3, 2..3, Some("a漢かb")),
+        // Not the start of a character.
+        ("a😀字b", 3..4, 2..4, None),
+    ];
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let request = |request: u32, buffer: *mut u32| {
+                // SAFETY: `buffer` is null or holds a `RECONVERTSTRING` of the size it states.
+                unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_IME_REQUEST,
+                        Some(WPARAM(request as usize)),
+                        Some(LPARAM(buffer as isize)),
+                    )
+                }
+                .0
+            };
+            for (text, selected, chosen, expected) in cases {
+                let field = DocumentInput::new(text, selected.clone(), None);
+                inner
+                    .state
+                    .input_handler
+                    .set(Some(PlatformInputHandler::new(cx.clone(), Box::new(field))));
+                let size = request(IMR_RECONVERTSTRING, std::ptr::null_mut()) as usize;
+                let mut buffer = vec![0u32; size.div_ceil(4)];
+                buffer[0] = size as u32;
+                assert_eq!(
+                    request(IMR_RECONVERTSTRING, buffer.as_mut_ptr()),
+                    size as isize
+                );
+
+                let header = buffer.as_mut_ptr().cast::<RECONVERTSTRING>();
+                // SAFETY: `buffer` is aligned and starts with the header that GPUI wrote.
+                unsafe {
+                    (*header).dwCompStrOffset = chosen.start as u32 * 2;
+                    (*header).dwCompStrLen = chosen.len() as u32;
+                    (*header).dwTargetStrOffset = chosen.start as u32 * 2;
+                    (*header).dwTargetStrLen = chosen.len() as u32;
+                }
+                let busy = cx
+                    .update(|_, _| request(IMR_CONFIRMRECONVERTSTRING, buffer.as_mut_ptr()))
+                    .unwrap();
+                assert_eq!(busy, 0, "the application is in an update");
+                let accepted = request(IMR_CONFIRMRECONVERTSTRING, buffer.as_mut_ptr());
+                assert_eq!(accepted == 1, expected.is_some(), "{text} {chosen:?}");
+
+                let read = |inner: &WindowsWindowInner| {
+                    inner
+                        .with_input_handler(|field| {
+                            let selection = field.selected_text_range(true).unwrap().range;
+                            let text = field.text_for_range(0..usize::MAX, &mut None).unwrap();
+                            (text, selection)
+                        })
+                        .unwrap()
+                };
+                if let Some(expected) = expected {
+                    inner.handle_ime_composition_inner(
+                        LPARAM(GCS_COMPSTR.0 as isize),
+                        |_| Some("か".encode_utf16().collect()),
+                        || (Vec::new(), 0),
+                    );
+                    assert_eq!(read(&inner).0, expected);
+                } else {
+                    assert_eq!(read(&inner), (text.to_owned(), selected));
+                }
+            }
+        },
+    )?;
+    Ok(())
+}
+
+#[test]
+fn dpi_change_and_focus_lost_update_ime_state() -> anyhow::Result<()> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::Input::Ime::{
+        COMPOSITIONFORM, GCS_COMPSTR, IMECHARPOSITION, IMR_QUERYCHARPOSITION,
+        ImmGetCompositionWindow, ImmGetContext, ImmReleaseContext,
+    };
+
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let window = ManuallyDrop::new(WindowsWindow {
+                inner: inner.clone(),
+            });
+            // `DocumentInput` is 10 pixels wide per letter.
+            let native_x = || {
+                let mut form = COMPOSITIONFORM::default();
+                // SAFETY: `hwnd` is this live test window and `form` is writable.
+                unsafe {
+                    let context = ImmGetContext(hwnd);
+                    let read = ImmGetCompositionWindow(context, &mut form).as_bool();
+                    assert!(ImmReleaseContext(hwnd, context).as_bool());
+                    assert!(read);
+                }
+                form.ptCurrentPos.x as f32
+            };
+            let scale = inner.state.scale_factor.get();
+            let field = DocumentInput::new("ab", 2..2, None);
+            inner
+                .state
+                .input_handler
+                .set(Some(PlatformInputHandler::new(cx.clone(), Box::new(field))));
+
+            // Typing a composition sets `ime_composing`.
+            inner.handle_ime_composition_inner(
+                LPARAM(GCS_COMPSTR.0 as isize),
+                |_| Some("你好".encode_utf16().collect()),
+                || (Vec::new(), 0),
+            );
+            assert!(inner.state.ime_composing.get());
+            assert_eq!(native_x(), (40. * scale).round());
+
+            // Simulate DPI change to 200% (192 DPI) and verify caret/line height scale.
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 800,
+                bottom: 600,
+            };
+            inner.handle_msg(
+                hwnd,
+                WM_DPICHANGED,
+                WPARAM((192 << 16) | 192),
+                LPARAM((&raw mut rect) as isize),
+            );
+            assert_eq!(inner.state.scale_factor.get(), 2.0);
+            assert_eq!(native_x(), 80.);
+            let mut pos = IMECHARPOSITION {
+                dwSize: std::mem::size_of::<IMECHARPOSITION>() as u32,
+                dwCharPos: 1,
+                ..Default::default()
+            };
+            // SAFETY: `pos` is a valid writable `IMECHARPOSITION`.
+            let ok = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_IME_REQUEST,
+                    Some(WPARAM(IMR_QUERYCHARPOSITION as usize)),
+                    Some(LPARAM((&raw mut pos) as isize)),
+                )
+            };
+            assert_eq!(ok.0, 1);
+            // At 2.0x scale, height 20px -> 40 physical px.
+            assert_eq!(pos.cLineHeight, 40);
+
+            // FocusLost clears active composition state immediately.
+            window.text_input_state_changed(gpui::TextInputStateChange::FocusLost);
+            assert!(!inner.state.ime_composing.get());
+        },
+    )?;
+    Ok(())
+}
+
 /// Drags `global` over the window, then drops it there or leaves, depending on `drop`.
 /// Returns the effect that each step answered and the input events that the window got.
 fn drag_over_window(

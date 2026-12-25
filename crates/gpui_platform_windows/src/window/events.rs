@@ -269,6 +269,7 @@ impl WindowsWindowInner {
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
             WM_IME_ENDCOMPOSITION => self.handle_ime_end_composition(),
+            WM_IME_REQUEST => self.handle_ime_request(handle, wparam, lparam),
             WM_SETCURSOR => self.handle_set_cursor(lparam),
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
@@ -1125,6 +1126,149 @@ impl WindowsWindowInner {
         )
     }
 
+    fn handle_ime_request(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        match wparam.0 as u32 {
+            IMR_QUERYCHARPOSITION => Some(self.handle_imr_query_char_position(handle, lparam)),
+            IMR_DOCUMENTFEED => {
+                Some(self.handle_imr_reconvert(lparam, ImeTextRequest::DocumentFeed))
+            }
+            IMR_RECONVERTSTRING => {
+                Some(self.handle_imr_reconvert(lparam, ImeTextRequest::Reconvert))
+            }
+            IMR_CONFIRMRECONVERTSTRING => Some(self.handle_imr_confirm_reconvert(lparam)),
+            _ => None,
+        }
+    }
+
+    fn handle_imr_query_char_position(&self, handle: HWND, lparam: LPARAM) -> isize {
+        if lparam.0 == 0 {
+            return 0;
+        }
+        let dest = lparam.0 as *mut IMECHARPOSITION;
+        // SAFETY: For `IMR_QUERYCHARPOSITION`, Win32 guarantees `lparam` points to a writable
+        // `IMECHARPOSITION` whose `dwSize` describes the caller's struct size. We use an unaligned
+        // read in case a caller passes an arbitrarily aligned buffer.
+        let mut char_pos = unsafe { dest.read_unaligned() };
+        if (char_pos.dwSize as usize) < std::mem::size_of::<IMECHARPOSITION>() {
+            return 0;
+        }
+        let requested_offset = char_pos.dwCharPos as usize;
+        let Some(caret) =
+            self.with_input_handler_and_scale_factor(|input_handler, scale_factor| {
+                let bounds = if let Some(marked) = input_handler.marked_text_range() {
+                    let pos = marked
+                        .start
+                        .saturating_add(requested_offset)
+                        .min(marked.end);
+                    if pos < marked.end {
+                        input_handler
+                            .bounds_for_range(pos..pos.saturating_add(1))
+                            .or_else(|| input_handler.bounds_for_range(pos..pos))
+                    } else {
+                        input_handler.bounds_for_range(pos..pos)
+                    }
+                    .or_else(|| input_handler.ime_candidate_bounds())
+                } else {
+                    input_handler.ime_candidate_bounds()
+                }?;
+                Some(ime_caret_rect(bounds, scale_factor))
+            })
+        else {
+            return 0;
+        };
+
+        let mut client_rect = RECT::default();
+        // SAFETY: `handle` is this live HWND receiving `WM_IME_REQUEST`.
+        if unsafe { GetClientRect(handle, &mut client_rect) }.is_err() {
+            return 0;
+        }
+        let mut client_origin = POINT::default();
+        // SAFETY: `handle` is this live HWND and `client_origin` is valid writable memory.
+        if !unsafe { ClientToScreen(handle, &mut client_origin) }.as_bool() {
+            return 0;
+        }
+        let Some((pt, line_height, document_rect)) =
+            ime_char_position_from_rects(caret, client_rect, client_origin)
+        else {
+            return 0;
+        };
+        char_pos.pt = pt;
+        char_pos.cLineHeight = line_height;
+        char_pos.rcDocument = document_rect;
+        // SAFETY: We verified `dwSize >= size_of::<IMECHARPOSITION>()` above.
+        unsafe { dest.write_unaligned(char_pos) };
+        1
+    }
+
+    fn handle_imr_reconvert(&self, lparam: LPARAM, request: ImeTextRequest) -> isize {
+        let Some(ImeText { header, utf16, .. }) = self
+            .with_input_handler(|input_handler| ImeText::read(input_handler, request))
+            .flatten()
+        else {
+            return 0;
+        };
+
+        let required_bytes = header.dwSize as usize;
+        if lparam.0 == 0 {
+            return required_bytes as isize;
+        }
+        let dest = lparam.0 as *mut u8;
+        // SAFETY: For non-null `lparam`, Win32 specifies it points to a `RECONVERTSTRING` buffer
+        // whose `dwSize` holds the buffer capacity in bytes.
+        let caller_size =
+            unsafe { dest.cast::<RECONVERTSTRING>().read_unaligned() }.dwSize as usize;
+        if caller_size < required_bytes {
+            return 0;
+        }
+        // SAFETY: `caller_size >= required_bytes`, and `required_bytes` equals
+        // `size_of::<RECONVERTSTRING>() + (utf16.len() + 1) * size_of::<u16>()`.
+        unsafe {
+            dest.cast::<RECONVERTSTRING>().write_unaligned(header);
+            let str_dest = dest.add(header.dwStrOffset as usize);
+            std::ptr::copy_nonoverlapping(
+                utf16.as_ptr().cast::<u8>(),
+                str_dest,
+                utf16.len() * std::mem::size_of::<u16>(),
+            );
+            str_dest
+                .add(utf16.len() * std::mem::size_of::<u16>())
+                .cast::<u16>()
+                .write_unaligned(0);
+        }
+        required_bytes as isize
+    }
+
+    fn handle_imr_confirm_reconvert(&self, lparam: LPARAM) -> isize {
+        if lparam.0 == 0 {
+            return 0;
+        }
+        // SAFETY: For `IMR_CONFIRMRECONVERTSTRING`, Win32 supplies a readable `RECONVERTSTRING`.
+        let header = unsafe { (lparam.0 as *const RECONVERTSTRING).read_unaligned() };
+        let accepted = self.with_input_handler(|input_handler| {
+            if !input_handler.query_accepts_text_input() {
+                return None;
+            }
+            let text = ImeText::read(input_handler, ImeTextRequest::Reconvert)?;
+            let confirmed = confirmed_reconvert_range(&header, text.utf16.len())?;
+            let range = text.start + confirmed.start..text.start + confirmed.end;
+            if range == text.composition {
+                return Some(());
+            }
+            // The composition that follows replaces the marked text or the selection, so the
+            // field has to select what the input method chose.
+            if input_handler.marked_text_range().is_some() {
+                return None;
+            }
+            input_handler.set_selected_text_range(range.clone());
+            if input_handler.selected_text_range(true)?.range == range {
+                return Some(());
+            }
+            input_handler.set_selected_text_range(text.composition);
+            None
+        });
+        isize::from(accepted.flatten().is_some())
+    }
+
     /// A composition that is cancelled with `CPS_CANCEL` only reports its end,
     /// so the text it leaves marked is removed here.
     fn handle_ime_end_composition(&self) -> Option<isize> {
@@ -1181,6 +1325,9 @@ impl WindowsWindowInner {
                         );
                     }
                 })?;
+                if self.state.ime_composing.get() {
+                    self.handle_ime_position(self.hwnd);
+                }
             }
             if lparam & (GCS_RESULTSTR.0 | GCS_COMPSTR.0) > 0 {
                 return Some(0);
@@ -1424,6 +1571,9 @@ impl WindowsWindowInner {
         // either way.
         self.handle_size_change();
         self.reconcile_display(handle);
+        if self.state.ime_composing.get() || self.state.ime_enabled.get() {
+            self.handle_ime_position(handle);
+        }
 
         Some(0)
     }
@@ -2416,6 +2566,159 @@ pub(super) fn ime_caret_rect(bounds: Bounds<Pixels>, scale_factor: f32) -> RECT 
     }
 }
 
+/// Why an input method asks for the text of the field.
+#[derive(Clone, Copy)]
+enum ImeTextRequest {
+    /// `IMR_DOCUMENTFEED`: for context.
+    DocumentFeed,
+    /// `IMR_RECONVERTSTRING`: to convert the composition or the selection again.
+    Reconvert,
+}
+
+/// The text around the composition, or around the selection without one.
+struct ImeText {
+    header: RECONVERTSTRING,
+    utf16: Vec<u16>,
+    /// Where `utf16` starts in the document.
+    start: usize,
+    composition: Range<usize>,
+}
+
+impl ImeText {
+    fn read(input_handler: &mut PlatformInputHandler, request: ImeTextRequest) -> Option<Self> {
+        const SURROUNDING_UTF16_LIMIT: usize = 64;
+        let selection = input_handler.selected_text_range(true)?.range;
+        let marked = input_handler.marked_text_range();
+        let composition = marked.clone().unwrap_or_else(|| selection.clone());
+        match request {
+            ImeTextRequest::DocumentFeed => {}
+            ImeTextRequest::Reconvert if composition.is_empty() => return None,
+            ImeTextRequest::Reconvert => {}
+        }
+        let target = if marked.is_some() {
+            let start = selection.start.clamp(composition.start, composition.end);
+            start..selection.end.clamp(start, composition.end)
+        } else {
+            composition.clone()
+        };
+        let mut requested = composition.start.saturating_sub(SURROUNDING_UTF16_LIMIT)
+            ..composition.end.saturating_add(SURROUNDING_UTF16_LIMIT);
+        if let Some(len) = input_handler.text_length_utf16() {
+            if composition.end > len {
+                return None;
+            }
+            requested.end = requested.end.min(len);
+        }
+        let mut adjusted = None;
+        let text = input_handler.text_for_range(requested.clone(), &mut adjusted)?;
+        let actual = adjusted.unwrap_or(requested);
+        let start = actual.start;
+        let utf16: Vec<u16> = text
+            .encode_utf16()
+            .map(|unit| if unit == 0 { u16::from(b' ') } else { unit })
+            .collect();
+        let header = encode_reconvert_string(&utf16, actual, composition.clone(), target)?;
+        Some(Self {
+            header,
+            utf16,
+            start,
+            composition,
+        })
+    }
+}
+
+/// Converts a client-space caret rectangle and client rectangle into the screen-space fields
+/// expected by `IMECHARPOSITION`.
+fn ime_char_position_from_rects(
+    caret: RECT,
+    client_rect: RECT,
+    client_origin: POINT,
+) -> Option<(POINT, u32, RECT)> {
+    let pt = POINT {
+        x: client_origin.x.checked_add(caret.left)?,
+        y: client_origin.y.checked_add(caret.top)?,
+    };
+    let line_height = u32::try_from(caret.bottom.checked_sub(caret.top)?).ok()?;
+    let document_rect = RECT {
+        left: client_origin.x.checked_add(client_rect.left)?,
+        top: client_origin.y.checked_add(client_rect.top)?,
+        right: client_origin.x.checked_add(client_rect.right)?,
+        bottom: client_origin.y.checked_add(client_rect.bottom)?,
+    };
+    Some((pt, line_height, document_rect))
+}
+
+/// Builds a `RECONVERTSTRING` header for a UTF-16 surrounding-text slice covering `actual`.
+///
+/// Per Win32 contract on Unicode windows, length fields (`dwStrLen`, `dwCompStrLen`,
+/// `dwTargetStrLen`) are UTF-16 code units excluding the trailing NUL, while offset fields
+/// (`dwStrOffset`, `dwCompStrOffset`, `dwTargetStrOffset`) are byte offsets. `dwCompStrOffset` and
+/// `dwTargetStrOffset` are relative to the start of the string at `dwStrOffset`.
+fn encode_reconvert_string(
+    utf16: &[u16],
+    actual: Range<usize>,
+    comp: Range<usize>,
+    target: Range<usize>,
+) -> Option<RECONVERTSTRING> {
+    if actual.end.checked_sub(actual.start)? != utf16.len() {
+        return None;
+    }
+    if comp.start < actual.start || comp.end > actual.end || comp.start > comp.end {
+        return None;
+    }
+    if target.start < comp.start || target.end > comp.end || target.start > target.end {
+        return None;
+    }
+
+    let unit_bytes = std::mem::size_of::<u16>();
+    let header_bytes = std::mem::size_of::<RECONVERTSTRING>();
+    let str_bytes = utf16.len().checked_add(1)?.checked_mul(unit_bytes)?;
+    let total_bytes = header_bytes.checked_add(str_bytes)?;
+    let dw_size = u32::try_from(total_bytes).ok()?;
+    let _ = isize::try_from(total_bytes).ok()?;
+
+    let comp_offset_bytes = (comp.start - actual.start).checked_mul(unit_bytes)?;
+    let target_offset_bytes = (target.start - actual.start).checked_mul(unit_bytes)?;
+
+    Some(RECONVERTSTRING {
+        dwSize: dw_size,
+        dwVersion: 0,
+        dwStrLen: u32::try_from(utf16.len()).ok()?,
+        dwStrOffset: u32::try_from(header_bytes).ok()?,
+        dwCompStrLen: u32::try_from(comp.end - comp.start).ok()?,
+        dwCompStrOffset: u32::try_from(comp_offset_bytes).ok()?,
+        dwTargetStrLen: u32::try_from(target.end - target.start).ok()?,
+        dwTargetStrOffset: u32::try_from(target_offset_bytes).ok()?,
+    })
+}
+
+/// Reads the range that an input method chose for `IMR_CONFIRMRECONVERTSTRING`, in UTF-16 units of
+/// the string of `fed_len` units that it was given. `None` for a header that doesn't fit it.
+fn confirmed_reconvert_range(header: &RECONVERTSTRING, fed_len: usize) -> Option<Range<usize>> {
+    let unit_bytes = std::mem::size_of::<u16>();
+    let string_start = header.dwStrOffset as usize;
+    let string_len = header.dwStrLen as usize;
+    let string_end = string_start.checked_add(string_len.checked_mul(unit_bytes)?)?;
+    if string_len != fed_len
+        || string_start < std::mem::size_of::<RECONVERTSTRING>()
+        || string_end > header.dwSize as usize
+    {
+        return None;
+    }
+    let range = |offset: u32, len: u32| {
+        let offset = offset as usize;
+        let start = offset / unit_bytes;
+        let end = start.checked_add(len as usize)?;
+        offset.is_multiple_of(unit_bytes).then_some(start..end)
+    };
+    let composition = range(header.dwCompStrOffset, header.dwCompStrLen)?;
+    let target = range(header.dwTargetStrOffset, header.dwTargetStrLen)?;
+    (composition.end <= string_len
+        && composition.start <= target.start
+        && target.end <= composition.end)
+        .then_some(composition)
+}
+
 fn finish_ime_composition(handle: HWND, action: NOTIFY_IME_INDEX) {
     if let Some(ctx) = ImeContext::get(handle) {
         unsafe { ImmNotifyIME(*ctx, NI_COMPOSITIONSTR, action, 0) }
@@ -2523,7 +2826,11 @@ pub(super) fn notify_frame_changed(handle: HWND) {
 
 #[cfg(test)]
 mod tests {
-    use super::{hidden_titlebar_getobject_result, ime_caret_rect, read_sized, utf16_from_bytes};
+    use super::{
+        POINT, RECONVERTSTRING, RECT, confirmed_reconvert_range, encode_reconvert_string,
+        hidden_titlebar_getobject_result, ime_caret_rect, ime_char_position_from_rects, read_sized,
+        utf16_from_bytes,
+    };
     use gpui::{Bounds, point, px, size};
     use windows::Win32::{
         Foundation::{E_NOINTERFACE, LPARAM},
@@ -2532,6 +2839,106 @@ mod tests {
             WindowsAndMessaging::{OBJID_CLIENT, OBJID_TITLEBAR},
         },
     };
+
+    #[test]
+    fn ime_char_position_converts_rects_to_screen_coordinates() {
+        let caret = RECT {
+            left: 30,
+            top: 40,
+            right: 45,
+            bottom: 64,
+        };
+        let client = RECT {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+        let origin = POINT { x: 100, y: 200 };
+        let (pt, line_height, doc) = ime_char_position_from_rects(caret, client, origin).unwrap();
+        assert_eq!(pt, POINT { x: 130, y: 240 });
+        assert_eq!(line_height, 24);
+        assert_eq!(
+            doc,
+            RECT {
+                left: 100,
+                top: 200,
+                right: 900,
+                bottom: 800,
+            }
+        );
+
+        let inverted = RECT {
+            left: 10,
+            top: 50,
+            right: 20,
+            bottom: 40,
+        };
+        assert!(ime_char_position_from_rects(inverted, client, origin).is_none());
+        assert!(ime_char_position_from_rects(caret, client, POINT { x: i32::MAX, y: 0 }).is_none());
+    }
+
+    #[test]
+    fn reconvert_string_encoding_uses_utf16_lengths_and_byte_offsets() {
+        // "ab😀cd" -> UTF-16 length 6 (emoji occupies units 2..4).
+        let text: Vec<u16> = "ab😀cd".encode_utf16().collect();
+        assert_eq!(text.len(), 6);
+        let header = encode_reconvert_string(&text, 10..16, 12..16, 14..16).unwrap();
+        let header_size = std::mem::size_of::<RECONVERTSTRING>() as u32;
+        assert_eq!(header.dwVersion, 0);
+        assert_eq!(header.dwStrOffset, header_size);
+        assert_eq!(header.dwStrLen, 6);
+        assert_eq!(header.dwSize, header_size + (6 + 1) * 2);
+        assert_eq!(header.dwCompStrOffset, 2 * 2);
+        assert_eq!(header.dwCompStrLen, 4);
+        assert_eq!(header.dwTargetStrOffset, 4 * 2);
+        assert_eq!(header.dwTargetStrLen, 2);
+        assert_eq!(confirmed_reconvert_range(&header, 6), Some(2..6));
+        assert_eq!(confirmed_reconvert_range(&header, 5), None);
+
+        // Reject invalid ranges.
+        assert!(encode_reconvert_string(&text, 10..15, 12..15, 12..15).is_none());
+        assert!(encode_reconvert_string(&text, 10..16, 9..16, 10..16).is_none());
+        assert!(encode_reconvert_string(&text, 10..16, 12..14, 11..14).is_none());
+        assert!(encode_reconvert_string(&text, 10..16, 12..14, 12..15).is_none());
+    }
+
+    #[test]
+    fn confirm_reconvert_string_rejects_malformed_headers() {
+        let valid = encode_reconvert_string(&[b'a' as u16; 4], 0..4, 1..3, 1..2).unwrap();
+        assert_eq!(confirmed_reconvert_range(&valid, 4), Some(1..3));
+
+        // Too-small dwSize (truncates the UTF-16 string itself).
+        let mut bad = valid;
+        bad.dwSize -= 4;
+        assert_eq!(confirmed_reconvert_range(&bad, 4), None);
+
+        // Odd byte offset for comp string.
+        let mut bad = valid;
+        bad.dwCompStrOffset = 3;
+        assert_eq!(confirmed_reconvert_range(&bad, 4), None);
+
+        // Odd byte offset for target string.
+        let mut bad = valid;
+        bad.dwTargetStrOffset = 3;
+        assert_eq!(confirmed_reconvert_range(&bad, 4), None);
+
+        // Target outside comp.
+        let mut bad = valid;
+        bad.dwTargetStrOffset = 0;
+        bad.dwTargetStrLen = 1;
+        assert_eq!(confirmed_reconvert_range(&bad, 4), None);
+
+        // Comp extends past dwStrLen.
+        let mut bad = valid;
+        bad.dwCompStrLen = 4;
+        assert_eq!(confirmed_reconvert_range(&bad, 4), None);
+
+        // Header offset smaller than struct size.
+        let mut bad = valid;
+        bad.dwStrOffset = 4;
+        assert_eq!(confirmed_reconvert_range(&bad, 4), None);
+    }
 
     #[test]
     fn ime_caret_rect_matches_the_painted_pixels() {
