@@ -724,6 +724,18 @@ fn changed_primitives(
         return;
     }
 
+    if let Some((removed, inserted)) = few_edits(before, after) {
+        for i in removed {
+            add(before[i].region);
+        }
+        for i in inserted {
+            let region = measure(prefix + i);
+            after[i].region = region;
+            add(region);
+        }
+        return;
+    }
+
     // После отсечения одинаковых краёв два одиночных элемента заведомо различаются.
     let mut pairs =
         if before.is_empty() || after.is_empty() || (before.len() == 1 && after.len() == 1) {
@@ -770,6 +782,53 @@ fn replacements(before: &[Painted], after: &mut [Painted]) -> Option<SmallVec<[u
         }
     }
     Some(changes)
+}
+
+type Edits = SmallVec<[usize; 32]>;
+
+/// Finds which primitives of `before` are gone and which of `after` are new, if they are few. After
+/// each difference, it looks for the nearest place where both go on with the same primitive.
+fn few_edits(before: &[Painted], after: &mut [Painted]) -> Option<(Edits, Edits)> {
+    let mut removed = Edits::new();
+    let mut inserted = Edits::new();
+    let mut budget = removed
+        .inline_size()
+        .min(before.len().min(after.len()) / 16);
+    let (mut old, mut new) = (0, 0);
+    while old < before.len() || new < after.len() {
+        if let (Some(last), Some(item)) = (before.get(old), after.get_mut(new))
+            && last.key == item.key
+        {
+            item.region = last.region;
+            old += 1;
+            new += 1;
+            continue;
+        }
+        let meet = |&(gone, added): &(usize, usize)| {
+            let last = before.get(old + gone).map(|last| last.key);
+            let item = after.get(new + added).map(|item| item.key);
+            // Both can only be over if everything in between belongs to this difference.
+            let is_over = old + gone == before.len() && new + added == after.len();
+            is_over || last.is_some() && last == item
+        };
+        let (gone, added) = (1..=budget).find_map(|edits| {
+            let replaced = (0..=edits).rev().map(|added| (edits, added));
+            let longer = (0..edits).rev().map(|gone| (gone, edits));
+            replaced.chain(longer).find(meet)
+        })?;
+        removed.extend(old..old + gone);
+        inserted.extend(new..new + added);
+        old += gone;
+        new += added;
+        budget -= gone.max(added);
+    }
+    // Moved primitives are left to the table, which finds more of them.
+    for &i in &removed {
+        if inserted.iter().any(|&j| before[i].key == after[j].key) {
+            return None;
+        }
+    }
+    Some((removed, inserted))
 }
 
 /// The indices below `count` that aren't in `kept`, which grows.
@@ -1994,6 +2053,68 @@ mod tests {
             let image = test_effects::green_image();
             assert!(!advance(over(&image, 32.0)).is_empty(), "replaced");
         }
+    }
+
+    #[test]
+    fn adding_or_removing_a_glyph_keeps_the_rows_after_it() {
+        let painted = |key| Painted {
+            key,
+            region: region(key as i32, 0, key as i32 + 1, 1),
+        };
+        let row = (0..256).map(painted).collect::<Vec<_>>();
+        let mut longer = row.clone();
+        longer.insert(7, painted(400));
+        longer[231] = painted(401);
+        let check = |before: &[Painted], after: &[Painted], expected: &[i32], indices: &[usize]| {
+            let mut next = after.to_vec();
+            for item in &mut next {
+                item.region = DamageRegion::default();
+            }
+            let mut damaged = Vec::new();
+            let mut measured = Vec::new();
+            changed_primitives(
+                before,
+                &mut next,
+                |i| {
+                    measured.push(i);
+                    after[i].region
+                },
+                |area| damaged.push(area.left),
+            );
+            assert_eq!(damaged, expected);
+            assert_eq!(measured, indices);
+            for (item, expected) in next.iter().zip(after) {
+                assert_eq!(item.region, expected.region);
+            }
+        };
+        check(&row, &longer, &[230, 400, 401], &[7, 231]);
+        check(&longer, &row, &[400, 401, 230], &[230]);
+        longer[3] = painted(402);
+        check(&row, &longer, &[3, 230, 402, 400, 401], &[3, 7, 231]);
+        check(&longer, &row, &[402, 400, 401, 3, 230], &[3, 230]);
+        let mut appended = row.clone();
+        appended[7] = painted(400);
+        appended.push(painted(401));
+        check(&row, &appended, &[7, 400, 401], &[7, 256]);
+        check(&appended, &row, &[400, 401, 7], &[7]);
+        // Two rows get longer and one gets shorter.
+        let mut answered = longer.clone();
+        answered.insert(120, painted(403));
+        answered.remove(60);
+        check(
+            &row,
+            &answered,
+            &[3, 59, 230, 402, 400, 403, 401],
+            &[3, 7, 119, 231],
+        );
+        check(
+            &answered,
+            &row,
+            &[402, 400, 403, 401, 3, 59, 230],
+            &[3, 59, 230],
+        );
+        longer[7] = row[230];
+        assert!(few_edits(&row[7..231], &mut longer[7..232]).is_none());
     }
 
     #[test]
