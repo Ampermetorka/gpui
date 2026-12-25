@@ -869,6 +869,16 @@ impl A11yNodeBuilder {
         }
     }
 
+    /// Tells AccessKit that the node on top of the stack clips its children, if it is `id`. A
+    /// screen reader then skips those outside its bounds, except the next one on each side.
+    pub(crate) fn set_clips_children_if_current(&mut self, id: NodeId) {
+        if self.ids_stack.last() == Some(&id)
+            && let Some(node) = self.current_node_mut()
+        {
+            node.set_clips_children();
+        }
+    }
+
     /// Pop the current node off the stack and finalize it into the all_nodes
     /// list.
     pub(crate) fn pop(&mut self) {
