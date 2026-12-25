@@ -49,17 +49,95 @@ pub(crate) struct LeafMeasurement {
     pub first_baseline: Option<Pixels>,
 }
 
-/// Replaces `previous` in place when it already holds a `KeyedMeasure<K, F>`, returning
-/// whether `reuse` said its cached sizes still apply. Returns `Err((key, measure))` when
-/// the node held a measure of a different type and needs a fresh allocation.
+/// How a new measure key relates to an existing cached node's measure key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MeasureReuse {
+    /// Cached measurement still applies; keep the Taffy node clean.
+    Reuse,
+    /// Same element with changed measurement inputs (for example, font size or highlights on
+    /// identical text); update this node in place and mark it dirty without diverging the scope.
+    ReplaceInPlace,
+    /// Different element; leave the previous node unclaimed so a shifted or scrolled sibling
+    /// can still match it.
+    Mismatch,
+}
+
+enum ReuseCheck<K> {
+    Bool(fn(&mut K, &mut K) -> bool),
+    Classified(fn(&mut K, &mut K) -> MeasureReuse),
+}
+
+impl<K> Clone for ReuseCheck<K> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<K> Copy for ReuseCheck<K> {}
+
+impl<K> ReuseCheck<K> {
+    #[inline(always)]
+    fn check(self, key: &mut K, previous: &mut K) -> MeasureReuse {
+        match self {
+            Self::Bool(f) => {
+                if f(key, previous) {
+                    MeasureReuse::Reuse
+                } else {
+                    MeasureReuse::Mismatch
+                }
+            }
+            Self::Classified(f) => f(key, previous),
+        }
+    }
+}
+
+/// Replaces `previous` in place when it already holds a `KeyedMeasure<K, F>` and `reuse`
+/// returns [`MeasureReuse::Reuse`]. Otherwise leaves `previous` untouched and returns the
+/// [`MeasureReuse`] decision alongside `(key, measure)`.
 ///
 /// Unlike the rest of a layout request, this reads the node's context, which with the
 /// `stacker` feature may only be done from a stack-safe function.
 #[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
+fn try_reuse_measure_in_place<K, F>(
+    previous: &mut NodeContext,
+    mut key: K,
+    reuse: ReuseCheck<K>,
+    measure: F,
+) -> Result<(), (MeasureReuse, K, F)>
+where
+    K: 'static,
+    F: FnMut(
+            &K,
+            Size<Option<Pixels>>,
+            Size<AvailableSpace>,
+            bool,
+            &mut Window,
+            &mut App,
+        ) -> LeafMeasurement
+        + 'static,
+{
+    let previous: &mut Box<dyn Measure> = previous;
+    let Some(previous) = (&mut **previous as &mut dyn Any).downcast_mut::<KeyedMeasure<K, F>>()
+    else {
+        return Err((MeasureReuse::Mismatch, key, measure));
+    };
+    let decision = reuse.check(&mut key, &mut previous.key);
+    if decision != MeasureReuse::Reuse {
+        return Err((decision, key, measure));
+    }
+    previous.key = key;
+    previous.measure = measure;
+    Ok(())
+}
+
+/// Replaces `previous` in place when it already holds a `KeyedMeasure<K, F>`, returning
+/// whether `reuse` said its cached sizes still apply. Returns `Err((key, measure))` when
+/// the node held a measure of a different type and needs a fresh allocation.
+#[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
 fn replace_measure_in_place<K, F>(
     previous: &mut NodeContext,
     mut key: K,
-    reuse: fn(&mut K, &mut K) -> bool,
+    reuse: ReuseCheck<K>,
     measure: F,
 ) -> Result<bool, (K, F)>
 where
@@ -79,10 +157,40 @@ where
     else {
         return Err((key, measure));
     };
-    let reused = reuse(&mut key, &mut previous.key);
+    let reused = reuse.check(&mut key, &mut previous.key) == MeasureReuse::Reuse;
     previous.key = key;
     previous.measure = measure;
     Ok(reused)
+}
+
+/// Overwrites `previous` in place when it already holds a `KeyedMeasure<K, F>`, without
+/// re-invoking `reuse`.
+#[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
+fn overwrite_measure_in_place<K, F>(
+    previous: &mut NodeContext,
+    key: K,
+    measure: F,
+) -> Result<(), (K, F)>
+where
+    K: 'static,
+    F: FnMut(
+            &K,
+            Size<Option<Pixels>>,
+            Size<AvailableSpace>,
+            bool,
+            &mut Window,
+            &mut App,
+        ) -> LeafMeasurement
+        + 'static,
+{
+    let previous: &mut Box<dyn Measure> = previous;
+    let Some(previous) = (&mut **previous as &mut dyn Any).downcast_mut::<KeyedMeasure<K, F>>()
+    else {
+        return Err((key, measure));
+    };
+    previous.key = key;
+    previous.measure = measure;
+    Ok(())
 }
 
 #[cfg_attr(feature = "stacker", stacksafe::stacksafe)]
@@ -190,17 +298,81 @@ struct AbsoluteLayout {
     outer_origin: Point<f32>,
 }
 
+const NO_DIVERGED_SCOPE: u32 = u32::MAX;
+/// Maximum number of previous-frame slots scanned ahead when resyncing a measured node.
+const MAX_MEASURE_SCAN_SLOTS: usize = 32;
+
 /// Layout nodes requested by elements under one element ID path, in request order.
 ///
 /// Elements without IDs are distinguished only by their order within the nearest ancestor
 /// with one. Which node a request reuses only affects how much of Taffy's cache survives:
 /// a reused node's style, children and measure function are always brought up to date.
-#[derive(Default)]
 struct LayoutScope {
     /// How many of `nodes` were requested in `frame`.
-    requested: usize,
+    requested: u32,
+    /// Index into `LayoutCache::diverged_scopes` while this scope is matching against a
+    /// shifted previous-frame suffix, or [`NO_DIVERGED_SCOPE`] on the steady-state fast path.
+    diverged: u32,
     frame: u64,
     nodes: SmallVec<[NodeId; 4]>,
+}
+
+impl Default for LayoutScope {
+    fn default() -> Self {
+        Self {
+            requested: 0,
+            diverged: NO_DIVERGED_SCOPE,
+            frame: 0,
+            nodes: SmallVec::new(),
+        }
+    }
+}
+
+/// Temporary matching state for a [`LayoutScope`] whose request sequence diverged from the
+/// previous frame (an element was inserted, removed, or scrolled).
+#[derive(Default)]
+struct DivergedScope {
+    /// Remaining previous-frame nodes from the point of divergence.
+    prev: Vec<NodeId>,
+    /// Next expected unclaimed index in `prev`.
+    prev_cursor: usize,
+    prev_retention: BufferRetention,
+}
+
+impl DivergedScope {
+    fn advance_cursor(&mut self, nodes: &SecondaryMap<DefaultKey, CachedNode>, frame: u64) {
+        while self.prev_cursor < self.prev.len()
+            && nodes[node_key(self.prev[self.prev_cursor])].frame == frame
+        {
+            self.prev_cursor += 1;
+        }
+    }
+
+    fn finish(
+        &mut self,
+        nodes: &SecondaryMap<DefaultKey, CachedNode>,
+        frame: u64,
+        free_nodes: &mut Vec<NodeId>,
+    ) {
+        for &id in &self.prev {
+            if nodes[node_key(id)].frame != frame {
+                free_nodes.push(id);
+            }
+        }
+        let prev_used = self.prev.len();
+        self.prev.clear();
+        self.prev_cursor = 0;
+        shrink_vec(&mut self.prev, &mut self.prev_retention, prev_used);
+    }
+
+    fn shrink_idle(&mut self) {
+        shrink_vec(&mut self.prev, &mut self.prev_retention, 0);
+    }
+
+    #[cfg(test)]
+    fn allocated_bytes(&self) -> usize {
+        self.prev.capacity() * size_of::<NodeId>()
+    }
 }
 
 struct CachedNode {
@@ -214,8 +386,11 @@ impl CachedNode {
     const IS_REPLACED: u8 = 1 << 0;
     const FRACTIONAL_X: u8 = 1 << 1;
     const FRACTIONAL_Y: u8 = 1 << 2;
+    const HAS_MEASURE: u8 = 1 << 3;
+    const HAS_CHILDREN: u8 = 1 << 4;
+    const IS_DEFAULT_STYLE: u8 = 1 << 5;
 
-    fn flags_for(request: LayoutRequest<'_>) -> u8 {
+    fn flags_for(request: LayoutRequest<'_>, has_measure: bool, has_children: bool) -> u8 {
         let mut flags = 0;
         if request.is_replaced {
             flags |= Self::IS_REPLACED;
@@ -225,6 +400,23 @@ impl CachedNode {
         }
         if is_fractional_along(request.style, Axis::Vertical) {
             flags |= Self::FRACTIONAL_Y;
+        }
+        if has_measure {
+            flags |= Self::HAS_MEASURE;
+        }
+        if has_children {
+            flags |= Self::HAS_CHILDREN;
+        }
+        flags
+    }
+
+    fn flags_for_default(has_measure: bool, has_children: bool) -> u8 {
+        let mut flags = Self::IS_DEFAULT_STYLE;
+        if has_measure {
+            flags |= Self::HAS_MEASURE;
+        }
+        if has_children {
+            flags |= Self::HAS_CHILDREN;
         }
         flags
     }
@@ -240,12 +432,27 @@ impl CachedNode {
         };
         self.flags & bit != 0
     }
+
+    fn has_measure(&self) -> bool {
+        self.flags & Self::HAS_MEASURE != 0
+    }
+
+    fn has_children(&self) -> bool {
+        self.flags & Self::HAS_CHILDREN != 0
+    }
+
+    fn is_default_style(&self) -> bool {
+        self.flags & Self::IS_DEFAULT_STYLE != 0
+    }
 }
 
 struct LayoutCache {
     scopes: FxHashMap<PathHash, LayoutScope>,
     /// Scopes requested for the first time during the current frame.
     requested_scopes: Vec<PathHash>,
+    /// Reusable per-frame scratch entries for scopes that diverged from the previous frame.
+    diverged_scopes: Vec<DivergedScope>,
+    active_diverged_scopes: usize,
     nodes: SecondaryMap<DefaultKey, CachedNode>,
     /// Nodes no element requested last frame, detached from the tree. A request that
     /// misses reuses one before allocating, and those still unused at the end of this
@@ -253,6 +460,7 @@ struct LayoutCache {
     free_nodes: Vec<NodeId>,
     scopes_retention: BufferRetention,
     requested_scopes_retention: BufferRetention,
+    diverged_scopes_retention: BufferRetention,
     free_nodes_retention: BufferRetention,
     frame: u64,
     /// Scale factor Taffy's cached device-pixel styles and measurements were computed at.
@@ -264,10 +472,13 @@ impl Default for LayoutCache {
         Self {
             scopes: FxHashMap::default(),
             requested_scopes: Vec::new(),
+            diverged_scopes: Vec::new(),
+            active_diverged_scopes: 0,
             nodes: SecondaryMap::new(),
             free_nodes: Vec::new(),
             scopes_retention: BufferRetention::default(),
             requested_scopes_retention: BufferRetention::default(),
+            diverged_scopes_retention: BufferRetention::default(),
             free_nodes_retention: BufferRetention::default(),
             frame: 1,
             scale_factor: None,
@@ -468,6 +679,13 @@ impl TaffyLayoutEngine {
             + self.layout_bounds_scratch_space.capacity() * size_of::<LayoutId>()
             + self.cache.scopes.capacity() * size_of::<(PathHash, LayoutScope)>()
             + self.cache.requested_scopes.capacity() * size_of::<PathHash>()
+            + self.cache.diverged_scopes.capacity() * size_of::<DivergedScope>()
+            + self
+                .cache
+                .diverged_scopes
+                .iter()
+                .map(DivergedScope::allocated_bytes)
+                .sum::<usize>()
             + self.cache.free_nodes.capacity() * size_of::<NodeId>()
     }
 
@@ -481,15 +699,96 @@ impl TaffyLayoutEngine {
 
     pub(crate) fn request_layout(
         &mut self,
-        scope: PathHash,
+        scope_hash: PathHash,
         style: LayoutRequest<'_>,
         rem_size: Pixels,
         scale_factor: f32,
         children: &[LayoutId],
     ) -> LayoutId {
-        let id = self.acquire_node(scope, style, rem_size, scale_factor, children);
-        if self.contexts.remove(node_key(id)).is_some() {
-            self.taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
+        // This is safe because LayoutId is repr(transparent) to taffy::tree::NodeId.
+        let children = LayoutId::to_taffy_slice(children);
+        let wraps_fractions = self.cache.wraps_fractions(style.style, children);
+        let frame = self.cache.frame;
+        let has_children = !children.is_empty();
+
+        let (id, style_known_matching, children_known_matching, is_fresh) = if has_children {
+            self.acquire_container_node(
+                scope_hash,
+                style,
+                wraps_fractions,
+                rem_size,
+                scale_factor,
+                children,
+                frame,
+            )
+        } else {
+            self.acquire_plain_leaf_node(
+                scope_hash,
+                style,
+                wraps_fractions,
+                rem_size,
+                scale_factor,
+                frame,
+            )
+        };
+
+        if !is_fresh {
+            let key_id = node_key(id);
+            let node = &mut self.cache.nodes[key_id];
+            debug_assert_ne!(
+                node.frame, frame,
+                "layout node requested twice in one frame"
+            );
+            let old_is_replaced = node.is_replaced();
+            let old_has_measure = node.has_measure();
+            node.flags = CachedNode::flags_for(style, false, has_children);
+            node.frame = frame;
+
+            if old_has_measure {
+                self.contexts.remove(key_id);
+                self.taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
+            }
+
+            let style_matches = style_known_matching.unwrap_or_else(|| {
+                taffy_style_matches(
+                    self.taffy.style(id).expect(EXPECT_MESSAGE),
+                    style,
+                    wraps_fractions,
+                    rem_size,
+                    scale_factor,
+                )
+            });
+            if !style_matches {
+                let taffy_style = to_taffy_style(style, wraps_fractions, rem_size, scale_factor);
+                self.taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
+            } else if old_is_replaced != style.is_replaced {
+                // `is_replaced` alters how `compute_layout` resolves available space
+                // even when explicit dimensions produce the same Taffy style.
+                self.taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
+            }
+
+            let children_changed = match children_known_matching {
+                Some(true) => false,
+                Some(false) => true,
+                None => !self.taffy.child_ids(id).eq(children.iter().copied()),
+            };
+            if children_changed {
+                // Unlike `new_with_children`, this detaches children from their previous parents.
+                self.taffy.set_children(id, children).expect(EXPECT_MESSAGE);
+                // A child may have been measured as a root before its parent was requested.
+                if self.has_absolute_layouts {
+                    for &child in children {
+                        self.invalidate_absolute_layout(child.into());
+                    }
+                }
+            }
+        } else if has_children {
+            self.taffy.set_children(id, children).expect(EXPECT_MESSAGE);
+            if self.has_absolute_layouts {
+                for &child in children {
+                    self.invalidate_absolute_layout(child.into());
+                }
+            }
         }
         id.into()
     }
@@ -517,27 +816,597 @@ impl TaffyLayoutEngine {
             ) -> LeafMeasurement
             + 'static,
     {
-        let id = self.acquire_node(scope, style, rem_size, scale_factor, &[]);
-        let key_id = node_key(id);
-        // A measure that measures the same as the node's previous one keeps the sizes
-        // Taffy cached from it; any other must invalidate them. Updating a same-type
-        // context in place avoids allocating and freeing a Box on steady-state frames.
-        let reused = if let Some(previous) = self.contexts.get_mut(key_id) {
-            match replace_measure_in_place(previous, key, reuse, measure) {
-                Ok(reused) => reused,
-                Err((key, measure)) => {
-                    *previous = box_measure(key, measure);
-                    false
+        self.request_keyed_measure_inner(
+            scope,
+            Some(style),
+            rem_size,
+            scale_factor,
+            key,
+            ReuseCheck::Bool(reuse),
+            measure,
+        )
+    }
+
+    /// Like [`Self::request_keyed_measure`], with default layout style (`Style::default()`)
+    /// and a classified [`MeasureReuse`] check.
+    pub(crate) fn request_default_measure<K, F>(
+        &mut self,
+        scope: PathHash,
+        rem_size: Pixels,
+        scale_factor: f32,
+        key: K,
+        reuse: fn(&mut K, &mut K) -> MeasureReuse,
+        measure: F,
+    ) -> LayoutId
+    where
+        K: 'static,
+        F: FnMut(
+                &K,
+                Size<Option<Pixels>>,
+                Size<AvailableSpace>,
+                bool,
+                &mut Window,
+                &mut App,
+            ) -> LeafMeasurement
+            + 'static,
+    {
+        self.request_keyed_measure_inner(
+            scope,
+            None,
+            rem_size,
+            scale_factor,
+            key,
+            ReuseCheck::Classified(reuse),
+            measure,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn request_keyed_measure_inner<K, F>(
+        &mut self,
+        scope_hash: PathHash,
+        style: Option<LayoutRequest<'_>>,
+        rem_size: Pixels,
+        scale_factor: f32,
+        mut key: K,
+        reuse: ReuseCheck<K>,
+        mut measure: F,
+    ) -> LayoutId
+    where
+        K: 'static,
+        F: FnMut(
+                &K,
+                Size<Option<Pixels>>,
+                Size<AvailableSpace>,
+                bool,
+                &mut Window,
+                &mut App,
+            ) -> LeafMeasurement
+            + 'static,
+    {
+        let measure_style = MeasureStyle {
+            style,
+            wraps_fractions: style.is_some_and(|s| self.cache.wraps_fractions(s.style, &[])),
+            rem_size,
+            scale_factor,
+        };
+        let frame = self.cache.frame;
+        let taffy = &mut self.taffy;
+        let contexts = &mut self.contexts;
+        let cache = &mut self.cache;
+
+        let scope = cache.scopes.entry(scope_hash).or_default();
+        if scope.frame != frame {
+            scope.frame = frame;
+            scope.requested = 0;
+            scope.diverged = NO_DIVERGED_SCOPE;
+            cache.requested_scopes.push(scope_hash);
+        }
+
+        let mut just_diverged = false;
+        if scope.diverged == NO_DIVERGED_SCOPE {
+            let ordinal = scope.requested as usize;
+            if let Some(&cand) = scope.nodes.get(ordinal) {
+                let key_id = node_key(cand);
+                let node = &cache.nodes[key_id];
+                if node.has_measure() && !node.has_children() {
+                    if let Some(previous) = contexts.get_mut(key_id) {
+                        if ordinal + 1 == scope.nodes.len() {
+                            // Last node in the scope: no later sibling can claim it, so update
+                            // in place without diverging or allocating a new Box.
+                            let reused =
+                                match replace_measure_in_place(previous, key, reuse, measure) {
+                                    Ok(reused) => reused,
+                                    Err((k, m)) => {
+                                        *previous = box_measure(k, m);
+                                        false
+                                    }
+                                };
+                            scope.requested += 1;
+                            return Self::finish_reused_measure_node(
+                                taffy,
+                                &mut cache.nodes[key_id],
+                                cand,
+                                measure_style,
+                                frame,
+                                reused,
+                            );
+                        }
+                        match try_reuse_measure_in_place(previous, key, reuse, measure) {
+                            Ok(()) => {
+                                scope.requested += 1;
+                                return Self::finish_reused_measure_node(
+                                    taffy,
+                                    &mut cache.nodes[key_id],
+                                    cand,
+                                    measure_style,
+                                    frame,
+                                    true,
+                                );
+                            }
+                            Err((MeasureReuse::ReplaceInPlace, k, m)) => {
+                                if let Err((k, m)) = overwrite_measure_in_place(previous, k, m) {
+                                    *previous = box_measure(k, m);
+                                }
+                                scope.requested += 1;
+                                return Self::finish_reused_measure_node(
+                                    taffy,
+                                    &mut cache.nodes[key_id],
+                                    cand,
+                                    measure_style,
+                                    frame,
+                                    false,
+                                );
+                            }
+                            Err((MeasureReuse::Mismatch | MeasureReuse::Reuse, k, m)) => {
+                                key = k;
+                                measure = m;
+                            }
+                        }
+                    }
+                }
+                // Diverge: keep `scope.nodes[ordinal..]` in `prev` so shifted or scrolled
+                // siblings can still match their previous nodes.
+                diverge_scope(
+                    scope,
+                    &mut cache.diverged_scopes,
+                    &mut cache.active_diverged_scopes,
+                );
+                just_diverged = true;
+            } else {
+                // Past the end of previous nodes: allocate fresh.
+                let id = Self::alloc_fresh_measure_node(
+                    taffy,
+                    &mut cache.nodes,
+                    &mut cache.free_nodes,
+                    measure_style,
+                    frame,
+                );
+                scope.nodes.push(id);
+                scope.requested += 1;
+                contexts.insert(node_key(id), box_measure(key, measure));
+                taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
+                return id.into();
+            }
+        }
+
+        let diverged = &mut cache.diverged_scopes[scope.diverged as usize];
+        diverged.advance_cursor(&cache.nodes, frame);
+
+        let mut cursor_replace_in_place = false;
+        let (key, measure) = match 'search: {
+            // 1. Check the next expected slot in `prev` first (O(1) lockstep after resync).
+            if !just_diverged && diverged.prev_cursor < diverged.prev.len() {
+                let idx = diverged.prev_cursor;
+                let cand = diverged.prev[idx];
+                let key_id = node_key(cand);
+                let node = &cache.nodes[key_id];
+                if node.frame != frame
+                    && node.has_measure()
+                    && !node.has_children()
+                    && let Some(previous) = contexts.get_mut(key_id)
+                {
+                    match try_reuse_measure_in_place(previous, key, reuse, measure) {
+                        Ok(()) => break 'search Ok((cand, idx)),
+                        Err((decision, k, m)) => {
+                            cursor_replace_in_place = decision == MeasureReuse::ReplaceInPlace;
+                            key = k;
+                            measure = m;
+                        }
+                    }
                 }
             }
-        } else {
-            self.contexts.insert(key_id, box_measure(key, measure));
-            false
+
+            // 2. Short forward search ahead, strictly bounded by slots passed so non-matching
+            // siblings never scan across large non-measure runs.
+            let scan_end =
+                (diverged.prev_cursor + 1 + MAX_MEASURE_SCAN_SLOTS).min(diverged.prev.len());
+            for idx in (diverged.prev_cursor + 1)..scan_end {
+                let cand = diverged.prev[idx];
+                let key_id = node_key(cand);
+                let node = &cache.nodes[key_id];
+                if node.frame == frame || !node.has_measure() || node.has_children() {
+                    continue;
+                }
+                if let Some(previous) = contexts.get_mut(key_id) {
+                    match try_reuse_measure_in_place(previous, key, reuse, measure) {
+                        Ok(()) => break 'search Ok((cand, idx)),
+                        Err((_, k, m)) => {
+                            key = k;
+                            measure = m;
+                        }
+                    }
+                }
+            }
+
+            Err((key, measure))
+        } {
+            Ok((cand, idx)) => {
+                diverged.prev_cursor = idx + 1;
+                scope.nodes.push(cand);
+                scope.requested += 1;
+                return Self::finish_reused_measure_node(
+                    taffy,
+                    &mut cache.nodes[node_key(cand)],
+                    cand,
+                    measure_style,
+                    frame,
+                    true,
+                );
+            }
+            Err(unmatched) => unmatched,
         };
-        if !reused {
-            self.taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
+
+        // 3. Update `prev[prev_cursor]` in place when it is the same element with changed
+        // measurement inputs.
+        if cursor_replace_in_place {
+            let cand = diverged.prev[diverged.prev_cursor];
+            diverged.prev_cursor += 1;
+            let key_id = node_key(cand);
+            if let Some(previous) = contexts.get_mut(key_id) {
+                if let Err((k, m)) = overwrite_measure_in_place(previous, key, measure) {
+                    *previous = box_measure(k, m);
+                }
+            } else {
+                contexts.insert(key_id, box_measure(key, measure));
+            }
+            scope.nodes.push(cand);
+            scope.requested += 1;
+            return Self::finish_reused_measure_node(
+                taffy,
+                &mut cache.nodes[key_id],
+                cand,
+                measure_style,
+                frame,
+                false,
+            );
+        }
+
+        // 4. No matching previous node: allocate fresh without stealing `prev[prev_cursor]`.
+        let id = Self::alloc_fresh_measure_node(
+            taffy,
+            &mut cache.nodes,
+            &mut cache.free_nodes,
+            measure_style,
+            frame,
+        );
+        scope.nodes.push(id);
+        scope.requested += 1;
+        contexts.insert(node_key(id), box_measure(key, measure));
+        taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
+        id.into()
+    }
+
+    fn finish_reused_measure_node(
+        taffy: &mut TaffyTree,
+        node: &mut CachedNode,
+        id: NodeId,
+        measure_style: MeasureStyle<'_>,
+        frame: u64,
+        reused: bool,
+    ) -> LayoutId {
+        debug_assert_ne!(
+            node.frame, frame,
+            "layout node requested twice in one frame"
+        );
+        let old_is_replaced = node.is_replaced();
+        let old_is_default = node.is_default_style();
+        node.frame = frame;
+        match measure_style.style {
+            None => {
+                node.flags = CachedNode::flags_for_default(true, false);
+                if !old_is_default {
+                    let default_style = default_taffy_style();
+                    if *taffy.style(id).expect(EXPECT_MESSAGE) != default_style {
+                        taffy.set_style(id, default_style).expect(EXPECT_MESSAGE);
+                    } else if old_is_replaced || !reused {
+                        taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
+                    }
+                } else if !reused {
+                    taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
+                }
+            }
+            Some(style) => {
+                node.flags = CachedNode::flags_for(style, true, false);
+                if !taffy_style_matches(
+                    taffy.style(id).expect(EXPECT_MESSAGE),
+                    style,
+                    measure_style.wraps_fractions,
+                    measure_style.rem_size,
+                    measure_style.scale_factor,
+                ) {
+                    let taffy_style = to_taffy_style(
+                        style,
+                        measure_style.wraps_fractions,
+                        measure_style.rem_size,
+                        measure_style.scale_factor,
+                    );
+                    taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
+                } else if old_is_replaced != style.is_replaced || !reused {
+                    taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
+                }
+            }
         }
         id.into()
+    }
+
+    fn alloc_fresh_measure_node(
+        taffy: &mut TaffyTree,
+        nodes: &mut SecondaryMap<DefaultKey, CachedNode>,
+        free_nodes: &mut Vec<NodeId>,
+        measure_style: MeasureStyle<'_>,
+        frame: u64,
+    ) -> NodeId {
+        match measure_style.style {
+            None => {
+                let flags = CachedNode::flags_for_default(true, false);
+                if let Some(id) = free_nodes.pop() {
+                    let node = &mut nodes[node_key(id)];
+                    if !node.is_default_style() {
+                        taffy
+                            .set_style(id, default_taffy_style())
+                            .expect(EXPECT_MESSAGE);
+                    }
+                    node.frame = frame;
+                    node.flags = flags;
+                    id
+                } else {
+                    let id = taffy.new_leaf(default_taffy_style()).expect(EXPECT_MESSAGE);
+                    nodes.insert(node_key(id), CachedNode { frame, flags });
+                    id
+                }
+            }
+            Some(style) => Self::alloc_fresh_node(
+                taffy,
+                nodes,
+                free_nodes,
+                style,
+                measure_style.wraps_fractions,
+                measure_style.rem_size,
+                measure_style.scale_factor,
+                frame,
+                true,
+                false,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_fresh_node(
+        taffy: &mut TaffyTree,
+        nodes: &mut SecondaryMap<DefaultKey, CachedNode>,
+        free_nodes: &mut Vec<NodeId>,
+        style: LayoutRequest<'_>,
+        wraps_fractions: bool,
+        rem_size: Pixels,
+        scale_factor: f32,
+        frame: u64,
+        has_measure: bool,
+        has_children: bool,
+    ) -> NodeId {
+        let taffy_style = to_taffy_style(style, wraps_fractions, rem_size, scale_factor);
+        let flags = CachedNode::flags_for(style, has_measure, has_children);
+        if let Some(id) = free_nodes.pop() {
+            taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
+            let node = &mut nodes[node_key(id)];
+            node.frame = frame;
+            node.flags = flags;
+            id
+        } else {
+            let id = taffy.new_leaf(taffy_style).expect(EXPECT_MESSAGE);
+            nodes.insert(node_key(id), CachedNode { frame, flags });
+            id
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn acquire_container_node(
+        &mut self,
+        scope_hash: PathHash,
+        style: LayoutRequest<'_>,
+        wraps_fractions: bool,
+        rem_size: Pixels,
+        scale_factor: f32,
+        children: &[NodeId],
+        frame: u64,
+    ) -> (NodeId, Option<bool>, Option<bool>, bool) {
+        let taffy = &mut self.taffy;
+        let cache = &mut self.cache;
+        let scope = cache.scopes.entry(scope_hash).or_default();
+        if scope.frame != frame {
+            scope.frame = frame;
+            scope.requested = 0;
+            scope.diverged = NO_DIVERGED_SCOPE;
+            cache.requested_scopes.push(scope_hash);
+        }
+
+        if scope.diverged == NO_DIVERGED_SCOPE {
+            let ordinal = scope.requested as usize;
+            if let Some(&cand) = scope.nodes.get(ordinal) {
+                let node = &cache.nodes[node_key(cand)];
+                if !node.has_measure() && node.has_children() {
+                    let style_matches = taffy_style_matches(
+                        taffy.style(cand).expect(EXPECT_MESSAGE),
+                        style,
+                        wraps_fractions,
+                        rem_size,
+                        scale_factor,
+                    );
+                    let children_match = taffy.child_ids(cand).eq(children.iter().copied());
+                    if style_matches && children_match {
+                        scope.requested += 1;
+                        return (cand, Some(true), Some(true), false);
+                    }
+                    // If `cand` is the last node in the scope or its previous children were
+                    // already claimed in this frame, reuse `cand` in place without diverging.
+                    if ordinal + 1 == scope.nodes.len()
+                        || taffy
+                            .child_ids(cand)
+                            .any(|child| cache.nodes[node_key(child)].frame == frame)
+                    {
+                        scope.requested += 1;
+                        return (cand, Some(style_matches), Some(children_match), false);
+                    }
+                }
+                diverge_scope(
+                    scope,
+                    &mut cache.diverged_scopes,
+                    &mut cache.active_diverged_scopes,
+                );
+            }
+        } else {
+            let diverged = &mut cache.diverged_scopes[scope.diverged as usize];
+            diverged.advance_cursor(&cache.nodes, frame);
+
+            // Check `prev[prev_cursor]`: after a child measure resynced `prev_cursor`,
+            // `prev[prev_cursor]` is usually this exact container.
+            if diverged.prev_cursor < diverged.prev.len() {
+                let cand = diverged.prev[diverged.prev_cursor];
+                let node = &cache.nodes[node_key(cand)];
+                if node.frame != frame && !node.has_measure() && node.has_children() {
+                    let children_match = taffy.child_ids(cand).eq(children.iter().copied());
+                    if children_match
+                        || children
+                            .iter()
+                            .rev()
+                            .any(|&c| taffy.parent(c) == Some(cand))
+                    {
+                        diverged.prev_cursor += 1;
+                        scope.nodes.push(cand);
+                        scope.requested += 1;
+                        return (cand, None, Some(children_match), false);
+                    }
+                }
+            }
+        }
+
+        // No matching previous container: allocate fresh without stealing `prev[prev_cursor]`.
+        let id = Self::alloc_fresh_node(
+            taffy,
+            &mut cache.nodes,
+            &mut cache.free_nodes,
+            style,
+            wraps_fractions,
+            rem_size,
+            scale_factor,
+            frame,
+            false,
+            true,
+        );
+        scope.nodes.push(id);
+        scope.requested += 1;
+        (id, Some(true), Some(false), true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn acquire_plain_leaf_node(
+        &mut self,
+        scope_hash: PathHash,
+        style: LayoutRequest<'_>,
+        wraps_fractions: bool,
+        rem_size: Pixels,
+        scale_factor: f32,
+        frame: u64,
+    ) -> (NodeId, Option<bool>, Option<bool>, bool) {
+        let taffy = &mut self.taffy;
+        let cache = &mut self.cache;
+        let scope = cache.scopes.entry(scope_hash).or_default();
+        if scope.frame != frame {
+            scope.frame = frame;
+            scope.requested = 0;
+            scope.diverged = NO_DIVERGED_SCOPE;
+            cache.requested_scopes.push(scope_hash);
+        }
+
+        if scope.diverged == NO_DIVERGED_SCOPE {
+            let ordinal = scope.requested as usize;
+            if let Some(&cand) = scope.nodes.get(ordinal) {
+                let node = &cache.nodes[node_key(cand)];
+                if !node.has_measure() && !node.has_children() {
+                    if taffy_style_matches(
+                        taffy.style(cand).expect(EXPECT_MESSAGE),
+                        style,
+                        wraps_fractions,
+                        rem_size,
+                        scale_factor,
+                    ) {
+                        scope.requested += 1;
+                        return (cand, Some(true), Some(true), false);
+                    }
+                    if ordinal + 1 == scope.nodes.len() {
+                        scope.requested += 1;
+                        return (cand, Some(false), Some(true), false);
+                    }
+                }
+                diverge_scope(
+                    scope,
+                    &mut cache.diverged_scopes,
+                    &mut cache.active_diverged_scopes,
+                );
+            }
+        } else {
+            let diverged = &mut cache.diverged_scopes[scope.diverged as usize];
+            diverged.advance_cursor(&cache.nodes, frame);
+
+            // Reuse `prev[prev_cursor]` if it is a matching plain leaf; otherwise allocate a fresh
+            // node so an inserted leaf does not overwrite the next surviving sibling.
+            if diverged.prev_cursor < diverged.prev.len() {
+                let cand = diverged.prev[diverged.prev_cursor];
+                let node = &cache.nodes[node_key(cand)];
+                if node.frame != frame
+                    && !node.has_measure()
+                    && !node.has_children()
+                    && taffy_style_matches(
+                        taffy.style(cand).expect(EXPECT_MESSAGE),
+                        style,
+                        wraps_fractions,
+                        rem_size,
+                        scale_factor,
+                    )
+                {
+                    diverged.prev_cursor += 1;
+                    scope.nodes.push(cand);
+                    scope.requested += 1;
+                    return (cand, Some(true), Some(true), false);
+                }
+            }
+        }
+
+        let id = Self::alloc_fresh_node(
+            taffy,
+            &mut cache.nodes,
+            &mut cache.free_nodes,
+            style,
+            wraps_fractions,
+            rem_size,
+            scale_factor,
+            frame,
+            false,
+            false,
+        );
+        scope.nodes.push(id);
+        scope.requested += 1;
+        (id, Some(true), Some(true), true)
     }
 
     pub(crate) fn with_measure_key_mut<K, F, R>(
@@ -559,85 +1428,6 @@ impl TaffyLayoutEngine {
     {
         let context = self.contexts.get_mut(node_key(id.into()))?;
         with_context_measure_key_mut::<K, F, R>(context, f)
-    }
-
-    fn acquire_node(
-        &mut self,
-        scope: PathHash,
-        style: LayoutRequest<'_>,
-        rem_size: Pixels,
-        scale_factor: f32,
-        children: &[LayoutId],
-    ) -> NodeId {
-        // This is safe because LayoutId is repr(transparent) to taffy::tree::NodeId.
-        let children = LayoutId::to_taffy_slice(children);
-        let taffy = &mut self.taffy;
-        let cache = &mut self.cache;
-        let wraps_fractions = cache.wraps_fractions(style.style, children);
-
-        let frame = cache.frame;
-        let scope_hash = scope;
-        let scope = cache.scopes.entry(scope_hash).or_default();
-        if scope.frame != frame {
-            scope.frame = frame;
-            scope.requested = 0;
-            cache.requested_scopes.push(scope_hash);
-        }
-        let ordinal = scope.requested;
-        scope.requested += 1;
-        let (id, children_changed) = if let Some(&id) = scope.nodes.get(ordinal) {
-            let node = &mut cache.nodes[node_key(id)];
-            debug_assert_ne!(
-                node.frame, frame,
-                "layout node requested twice in one frame"
-            );
-            let old_is_replaced = node.is_replaced();
-            node.flags = CachedNode::flags_for(style);
-            if !taffy_style_matches(
-                taffy.style(id).expect(EXPECT_MESSAGE),
-                style,
-                wraps_fractions,
-                rem_size,
-                scale_factor,
-            ) {
-                let taffy_style = to_taffy_style(style, wraps_fractions, rem_size, scale_factor);
-                taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
-            } else if old_is_replaced != style.is_replaced {
-                // `is_replaced` alters how `compute_layout` resolves available space
-                // even when explicit dimensions produce the same Taffy style.
-                taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
-            }
-            (id, !taffy.child_ids(id).eq(children.iter().copied()))
-        } else {
-            let taffy_style = to_taffy_style(style, wraps_fractions, rem_size, scale_factor);
-            let flags = CachedNode::flags_for(style);
-            let id = if let Some(id) = cache.free_nodes.pop() {
-                taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
-                cache.nodes[node_key(id)].flags = flags;
-                id
-            } else {
-                let id = taffy.new_leaf(taffy_style).expect(EXPECT_MESSAGE);
-                cache
-                    .nodes
-                    .insert(node_key(id), CachedNode { frame, flags });
-                id
-            };
-            scope.nodes.push(id);
-            (id, !children.is_empty())
-        };
-
-        cache.nodes[node_key(id)].frame = frame;
-        if children_changed {
-            // Unlike `new_with_children`, this detaches children from their previous parents.
-            taffy.set_children(id, children).expect(EXPECT_MESSAGE);
-            // A child may have been measured as a root before its parent was requested.
-            if self.has_absolute_layouts {
-                for &child in children {
-                    self.invalidate_absolute_layout(child.into());
-                }
-            }
-        }
-        id
     }
 
     /// Treats any `auto` dimension of the given node's style as filling `size`.
@@ -693,6 +1483,9 @@ impl TaffyLayoutEngine {
             style.size.height = taffy::style::Dimension::length(height.max(0.0));
         }
         self.taffy.set_style(id.0, style).expect(EXPECT_MESSAGE);
+        if let Some(node) = self.cache.nodes.get_mut(node_key(id.0)) {
+            node.flags &= !CachedNode::IS_DEFAULT_STYLE;
+        }
     }
 
     // Used to understand performance
@@ -1225,8 +2018,11 @@ impl LayoutCache {
     fn compact_nodes(&mut self, target_nodes: usize) {
         self.nodes = SecondaryMap::with_capacity(target_nodes);
         self.scopes = FxHashMap::default();
+        self.diverged_scopes = Vec::new();
+        self.active_diverged_scopes = 0;
         self.free_nodes = Vec::new();
         self.scopes_retention.reset();
+        self.diverged_scopes_retention.reset();
         self.free_nodes_retention.reset();
     }
 
@@ -1244,14 +2040,20 @@ impl LayoutCache {
 
         let frame = self.frame;
         let free_nodes = &mut self.free_nodes;
+        let nodes = &self.nodes;
+        let diverged_scopes = &mut self.diverged_scopes;
         match dropped {
             Some(dropped) => {
                 for scope_hash in self.requested_scopes.iter().chain(dropped) {
                     let Some(scope) = self.scopes.get_mut(scope_hash) else {
                         continue;
                     };
+                    if scope.frame == frame && scope.diverged != NO_DIVERGED_SCOPE {
+                        diverged_scopes[scope.diverged as usize].finish(nodes, frame, free_nodes);
+                        scope.diverged = NO_DIVERGED_SCOPE;
+                    }
                     let requested = if scope.frame == frame {
-                        scope.requested
+                        scope.requested as usize
                     } else {
                         0
                     };
@@ -1270,8 +2072,12 @@ impl LayoutCache {
             }
             None => {
                 self.scopes.retain(|_, scope| {
+                    if scope.frame == frame && scope.diverged != NO_DIVERGED_SCOPE {
+                        diverged_scopes[scope.diverged as usize].finish(nodes, frame, free_nodes);
+                        scope.diverged = NO_DIVERGED_SCOPE;
+                    }
                     let requested = if scope.frame == frame {
-                        scope.requested
+                        scope.requested as usize
                     } else {
                         0
                     };
@@ -1280,6 +2086,20 @@ impl LayoutCache {
                 });
             }
         }
+        let diverged_used = self.active_diverged_scopes;
+        self.active_diverged_scopes = 0;
+        for diverged in &mut self.diverged_scopes[diverged_used..] {
+            diverged.shrink_idle();
+        }
+        if let Some(target) = self.diverged_scopes_retention.shrink_target(
+            self.diverged_scopes.capacity(),
+            diverged_used,
+            0,
+        ) {
+            self.diverged_scopes.truncate(target);
+            self.diverged_scopes.shrink_to(target);
+        }
+
         let requested_scopes_used = self.requested_scopes.len();
         self.requested_scopes.clear();
         shrink_vec(
@@ -1315,6 +2135,25 @@ impl LayoutCache {
         debug_assert!(self.free_nodes.iter().all(|&id| taffy.parent(id).is_none()));
         self.frame += 1;
     }
+}
+
+fn diverge_scope(
+    scope: &mut LayoutScope,
+    diverged_scopes: &mut Vec<DivergedScope>,
+    active_diverged_scopes: &mut usize,
+) {
+    let idx = *active_diverged_scopes;
+    *active_diverged_scopes += 1;
+    if idx == diverged_scopes.len() {
+        diverged_scopes.push(DivergedScope::default());
+    }
+    let diverged = &mut diverged_scopes[idx];
+    let split = scope.requested as usize;
+    diverged.prev.clear();
+    diverged.prev.extend_from_slice(&scope.nodes[split..]);
+    scope.nodes.truncate(split);
+    diverged.prev_cursor = 0;
+    scope.diverged = idx as u32;
 }
 
 /// A unique identifier for a layout node, generated when requesting a layout from Taffy
@@ -1490,6 +2329,14 @@ trait ToTaffy<Output> {
     fn side_to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> Output {
         self.to_taffy(rem_size, scale_factor)
     }
+}
+
+#[derive(Clone, Copy)]
+struct MeasureStyle<'a> {
+    style: Option<LayoutRequest<'a>>,
+    wraps_fractions: bool,
+    rem_size: Pixels,
+    scale_factor: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -1977,6 +2824,14 @@ taffy_style_fields! {
         grid_template_columns:
             build = to_grid_repeat(&style.grid_cols),
             matches(existing) = grid_repeat_matches(existing, &style.grid_cols),
+    }
+}
+
+fn default_taffy_style() -> taffy::style::Style {
+    taffy::style::Style {
+        display: taffy::style::Display::Block,
+        position: taffy::style::Position::Relative,
+        ..Default::default()
     }
 }
 
@@ -4086,6 +4941,1008 @@ mod tests {
         assert!(size_of::<CachedNode>() <= 16);
     }
 
+    #[test]
+    fn default_taffy_style_matches_default_gpui_style() {
+        let gpui_default = Style::default();
+        for (rem_size, scale_factor) in [(px(16.), 1.), (px(12.), 1.5), (px(18.), 2.)] {
+            let converted = to_taffy_style(
+                LayoutRequest::from(&gpui_default),
+                false,
+                rem_size,
+                scale_factor,
+            );
+            assert_eq!(default_taffy_style(), converted);
+        }
+    }
+
+    /// A default-styled leaf using `request_default_measure` with an explicit key,
+    /// variant (to test `MeasureReuse::ReplaceInPlace`), and measurement counter.
+    struct DefaultMeasuredLeaf {
+        key: usize,
+        variant: u32,
+        size: Size<Pixels>,
+        measurements: Rc<Cell<usize>>,
+    }
+
+    impl DefaultMeasuredLeaf {
+        fn new(key: usize, width: f32, height: f32, measurements: Rc<Cell<usize>>) -> Self {
+            Self {
+                key,
+                variant: 0,
+                size: size(px(width), px(height)),
+                measurements,
+            }
+        }
+
+        fn with_variant(mut self, variant: u32) -> Self {
+            self.variant = variant;
+            self
+        }
+    }
+
+    impl Element for DefaultMeasuredLeaf {
+        type RequestLayoutState = ();
+        type PrepaintState = ();
+
+        fn id(&self) -> Option<ElementId> {
+            None
+        }
+
+        fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+            None
+        }
+
+        fn request_layout(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            window: &mut Window,
+            _: &mut App,
+        ) -> (LayoutId, ()) {
+            #[derive(Clone, Copy)]
+            struct Key {
+                id: usize,
+                variant: u32,
+                size: Size<Pixels>,
+            }
+            let key = Key {
+                id: self.key,
+                variant: self.variant,
+                size: self.size,
+            };
+            let measurements = self.measurements.clone();
+            let layout_id = window.request_default_measure(
+                key,
+                |next, prev| {
+                    if next.id != prev.id {
+                        MeasureReuse::Mismatch
+                    } else if next.variant != prev.variant || next.size != prev.size {
+                        MeasureReuse::ReplaceInPlace
+                    } else {
+                        MeasureReuse::Reuse
+                    }
+                },
+                move |key, _, _, _, _, _| {
+                    measurements.set(measurements.get() + 1);
+                    LeafMeasurement {
+                        size: key.size,
+                        first_baseline: None,
+                    }
+                },
+            );
+            (layout_id, ())
+        }
+
+        fn prepaint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            _: Bounds<Pixels>,
+            _: &mut (),
+            _: &mut Window,
+            _: &mut App,
+        ) {
+        }
+
+        fn paint(
+            &mut self,
+            _: Option<&GlobalElementId>,
+            _: Option<&InspectorElementId>,
+            _: Bounds<Pixels>,
+            _: &mut (),
+            _: &mut (),
+            _: &mut Window,
+            _: &mut App,
+        ) {
+        }
+    }
+
+    #[crate::test]
+    fn layout_scope_resyncs_unnamed_insertion_and_deletion_without_remeasuring_siblings(
+        cx: &mut TestAppContext,
+    ) {
+        let row_count = 12usize;
+        let hashed_counts: Rc<Vec<Rc<Cell<usize>>>> =
+            Rc::new((0..row_count).map(|_| Rc::new(Cell::new(0))).collect());
+        let unhashed_counts: Rc<Vec<Rc<Cell<usize>>>> =
+            Rc::new((0..row_count).map(|_| Rc::new(Cell::new(0))).collect());
+
+        let make_frames =
+            |hashed: Rc<Vec<Rc<Cell<usize>>>>, unhashed: Rc<Vec<Rc<Cell<usize>>>>| -> Vec<Frame> {
+                let build_row =
+                    |ix: usize, hashed: &Vec<Rc<Cell<usize>>>, unhashed: &Vec<Rc<Cell<usize>>>| {
+                        div()
+                            .flex()
+                            .gap(px(4.))
+                            .debug_selector(move || format!("row-{ix}"))
+                            .child(div().w(px(8. + ix as f32)).h(px(14.)))
+                            .child(DefaultMeasuredLeaf::new(
+                                ix,
+                                40. + ix as f32 * 3.,
+                                16.,
+                                hashed[ix].clone(),
+                            ))
+                            .child(MeasuredLeaf::with_counter(
+                                size(px(20. + ix as f32), px(12.)),
+                                unhashed[ix].clone(),
+                            ))
+                    };
+                vec![
+                    // Frame 0: initial 12 rows.
+                    {
+                        let (h, u) = (hashed.clone(), unhashed.clone());
+                        frame(move |_| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .children((0..row_count).map(|ix| build_row(ix, &h, &u)))
+                                .into_any_element()
+                        })
+                    },
+                    // Frame 1: insert a conditional prefix (cursor-blink pattern).
+                    {
+                        let (h, u) = (hashed.clone(), unhashed.clone());
+                        frame(move |_| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .debug_selector(|| "prefix".into())
+                                        .child(div().w(px(2.)).h(px(14.))),
+                                )
+                                .children((0..row_count).map(|ix| build_row(ix, &h, &u)))
+                                .into_any_element()
+                        })
+                    },
+                    // Frame 2: remove the prefix again.
+                    {
+                        let (h, u) = (hashed.clone(), unhashed.clone());
+                        frame(move |_| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .children((0..row_count).map(|ix| build_row(ix, &h, &u)))
+                                .into_any_element()
+                        })
+                    },
+                    // Frame 3: insert a middle element between row 5 and row 6.
+                    {
+                        let (h, u) = (hashed.clone(), unhashed.clone());
+                        frame(move |_| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .children((0..6).map(|ix| build_row(ix, &h, &u)))
+                                .child(div().w(px(30.)).h(px(10.)).debug_selector(|| "mid".into()))
+                                .children((6..row_count).map(|ix| build_row(ix, &h, &u)))
+                                .into_any_element()
+                        })
+                    },
+                    // Frame 4: delete row 3 and remove the middle element.
+                    {
+                        let (h, u) = (hashed, unhashed);
+                        frame(move |_| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .children(
+                                    (0..row_count)
+                                        .filter(|&ix| ix != 3)
+                                        .map(|ix| build_row(ix, &h, &u)),
+                                )
+                                .into_any_element()
+                        })
+                    },
+                ]
+            };
+
+        // 1. Verify exact bounds parity against uncached on every frame.
+        let uncached_check_h: Rc<Vec<Rc<Cell<usize>>>> =
+            Rc::new((0..row_count).map(|_| Rc::new(Cell::new(0))).collect());
+        let uncached_check_u: Rc<Vec<Rc<Cell<usize>>>> =
+            Rc::new((0..row_count).map(|_| Rc::new(Cell::new(0))).collect());
+        assert_frames_match_uncached(cx, make_frames(uncached_check_h, uncached_check_u));
+
+        // 2. Verify zero re-measurements of surviving rows in a cached window.
+        let frames = Rc::new(make_frames(hashed_counts.clone(), unhashed_counts.clone()));
+        let frame_ix = Rc::new(Cell::new(0usize));
+        let window = cx.open_window(size(px(800.), px(600.)), {
+            let frame_ix = frame_ix.clone();
+            let frames = frames.clone();
+            move |_, _| FrameView {
+                frame: frame_ix,
+                frames,
+            }
+        });
+
+        let draw = |cx: &mut TestAppContext, ix: usize| {
+            frame_ix.set(ix);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .expect("window should remain open");
+        };
+
+        draw(cx, 0);
+        let initial_hashed: Vec<usize> = hashed_counts.iter().map(|c| c.get()).collect();
+        let initial_unhashed: Vec<usize> = unhashed_counts.iter().map(|c| c.get()).collect();
+        assert!(initial_hashed.iter().all(|&c| c > 0));
+        assert!(initial_unhashed.iter().all(|&c| c > 0));
+
+        for next_frame in 1..frames.len() {
+            draw(cx, next_frame);
+            for ix in 0..row_count {
+                assert_eq!(
+                    hashed_counts[ix].get(),
+                    initial_hashed[ix],
+                    "hashed row {ix} was re-measured on frame {next_frame}"
+                );
+                assert_eq!(
+                    unhashed_counts[ix].get(),
+                    initial_unhashed[ix],
+                    "unhashed row {ix} was re-measured on frame {next_frame}"
+                );
+            }
+        }
+    }
+
+    #[crate::test]
+    fn layout_scope_resyncs_scroll_up_down_large_jump_and_reorder(cx: &mut TestAppContext) {
+        let total_rows = 60usize;
+        let counts: Rc<Vec<Rc<Cell<usize>>>> =
+            Rc::new((0..total_rows).map(|_| Rc::new(Cell::new(0))).collect());
+
+        let sequences: Vec<Vec<usize>> = vec![
+            (10..35).collect(),       // Frame 0: initial 25-row window
+            (13..38).collect(),       // Frame 1: small downward scroll (+3 rows = 6 slots)
+            (25..50).collect(),       // Frame 2: larger downward scroll (+12 rows = 24 slots <= 32)
+            (22..47).collect(),       // Frame 3: small upward scroll (-3 rows)
+            (16..41).collect(),       // Frame 4: larger upward scroll (-6 rows)
+            (16..41).rev().collect(), // Frame 5: full reverse (bounds parity)
+        ];
+
+        // 1. Verify exact bounds parity against uncached with real StyledText rows.
+        let text_frames: Vec<Frame> = sequences
+            .iter()
+            .cloned()
+            .map(|rows| {
+                frame(move |_| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .children(rows.iter().map(|&ix| {
+                            div()
+                                .flex()
+                                .debug_selector(move || format!("text-row-{ix}"))
+                                .child(StyledText::new(format!(
+                                    "fn line_{ix:03}(arg: usize) -> usize {{ arg + {ix} }}"
+                                )))
+                        }))
+                        .into_any_element()
+                })
+            })
+            .collect();
+        assert_frames_match_uncached(cx, text_frames);
+
+        // 2. Verify reuse counts across every scroll and reorder transition.
+        let measure_frames: Rc<Vec<Frame>> = Rc::new(
+            sequences
+                .iter()
+                .cloned()
+                .map(|rows| {
+                    let counts = counts.clone();
+                    frame(move |_| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .children(rows.iter().map(|&ix| {
+                                div()
+                                    .flex()
+                                    .debug_selector(move || format!("row-{ix}"))
+                                    .child(DefaultMeasuredLeaf::new(
+                                        ix,
+                                        60. + (ix % 17) as f32 * 4.,
+                                        18.,
+                                        counts[ix].clone(),
+                                    ))
+                            }))
+                            .into_any_element()
+                    })
+                })
+                .collect(),
+        );
+        let frame_ix = Rc::new(Cell::new(0usize));
+        let window = cx.open_window(size(px(800.), px(600.)), {
+            let frame_ix = frame_ix.clone();
+            let frames = measure_frames.clone();
+            move |_, _| FrameView {
+                frame: frame_ix,
+                frames,
+            }
+        });
+        let snapshot = || -> Vec<usize> { counts.iter().map(|c| c.get()).collect() };
+        let draw = |cx: &mut TestAppContext, ix: usize| {
+            frame_ix.set(ix);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .expect("window should remain open");
+        };
+
+        // Frame 0: initial 10..35.
+        draw(cx, 0);
+        let after_0 = snapshot();
+        for ix in 10..35 {
+            assert!(after_0[ix] > 0, "row {ix} should be measured on frame 0");
+        }
+
+        // Frame 1: small downward scroll (13..38) -> ALL overlapping rows 13..35 stay cached!
+        draw(cx, 1);
+        let after_1 = snapshot();
+        for ix in 13..35 {
+            assert_eq!(
+                after_1[ix], after_0[ix],
+                "overlapping row {ix} was re-measured on small downward scroll"
+            );
+        }
+
+        // Frame 2: downward scroll (+12 rows = 24 slots <= MAX_MEASURE_SCAN_SLOTS) ->
+        // ALL overlapping rows 25..38 stay cached!
+        draw(cx, 2);
+        let after_2 = snapshot();
+        for ix in 25..38 {
+            assert_eq!(
+                after_2[ix], after_1[ix],
+                "overlapping row {ix} was re-measured on downward scroll within scan window"
+            );
+        }
+
+        // Frame 3: small upward scroll (22..47) -> ALL overlapping rows 25..47 stay cached!
+        draw(cx, 3);
+        let after_3 = snapshot();
+        for ix in 25..47 {
+            assert_eq!(
+                after_3[ix], after_2[ix],
+                "overlapping row {ix} was re-measured on small upward scroll"
+            );
+        }
+
+        // Frame 4: larger upward scroll (16..41) -> unmatched prefix rows allocate fresh without
+        // stealing `prev[prev_cursor]`, so ALL overlapping rows 22..41 stay cached!
+        draw(cx, 4);
+        let after_4 = snapshot();
+        for ix in 22..41 {
+            assert_eq!(
+                after_4[ix], after_3[ix],
+                "overlapping row {ix} was re-measured on larger upward scroll"
+            );
+        }
+
+        // Frame 5: full reverse (40 down to 16) completes cleanly (exact bounds checked above).
+        draw(cx, 5);
+    }
+
+    #[crate::test]
+    fn layout_scope_handles_duplicate_lines_same_text_updates_and_bulk_replacement(
+        cx: &mut TestAppContext,
+    ) {
+        // 1. Duplicate identical lines across scrolling + same-text highlight/font-size update.
+        let lines: Rc<Vec<&'static str>> = Rc::new(vec![
+            "fn a() {",
+            "    let x = 1;",
+            "}",
+            "fn b() {",
+            "    let y = 2;",
+            "}",
+            "fn c() {",
+            "    let z = 3;",
+            "}",
+            "fn d() {",
+            "    let w = 4;",
+            "}",
+            "fn e() {",
+            "    let u = 5;",
+            "}",
+            "fn f() {",
+            "    let v = 6;",
+            "}",
+            "fn g() {",
+            "    let q = 7;",
+            "}",
+            "fn h() {",
+            "    let r = 8;",
+            "}",
+        ]);
+        let dup_frames: Vec<Frame> = vec![
+            // Frame 0: lines 0..18
+            {
+                let lines = lines.clone();
+                frame(move |_| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .children((0..18).map(|i| {
+                            div()
+                                .flex()
+                                .debug_selector(move || format!("dup-{i}"))
+                                .child(StyledText::new(lines[i]))
+                        }))
+                        .into_any_element()
+                })
+            },
+            // Frame 1: scroll down by 3 (lines 3..21) with multiple duplicate "}" lines.
+            {
+                let lines = lines.clone();
+                frame(move |_| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .children((3..21).map(|i| {
+                            div()
+                                .flex()
+                                .debug_selector(move || format!("dup-{i}"))
+                                .child(StyledText::new(lines[i]))
+                        }))
+                        .into_any_element()
+                })
+            },
+            // Frame 2: scroll back up by 3 (lines 0..18) and change font size on line 0
+            // (exercises ReplaceInPlace on same text with changed measurement inputs).
+            {
+                let lines = lines.clone();
+                frame(move |_| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .children((0..18).map(|i| {
+                            let mut row = div().flex().debug_selector(move || format!("dup-{i}"));
+                            if i == 0 {
+                                row = row.text_size(px(24.));
+                            }
+                            row.child(StyledText::new(lines[i]))
+                        }))
+                        .into_any_element()
+                })
+            },
+            // Frame 3: same lines 0..18, change font size on line 0 again (fast path ReplaceInPlace).
+            {
+                let lines = lines.clone();
+                frame(move |_| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .children((0..18).map(|i| {
+                            let mut row = div().flex().debug_selector(move || format!("dup-{i}"));
+                            if i == 0 {
+                                row = row.text_size(px(12.));
+                            }
+                            row.child(StyledText::new(lines[i]))
+                        }))
+                        .into_any_element()
+                })
+            },
+        ];
+        assert_frames_match_uncached(cx, dup_frames);
+
+        // Verify ReplaceInPlace updates only the modified sibling without re-measuring others.
+        let counts: Rc<Vec<Rc<Cell<usize>>>> =
+            Rc::new((0..10).map(|_| Rc::new(Cell::new(0))).collect());
+        let variant = Rc::new(Cell::new(0u32));
+        let window = cx.open_window(size(px(800.), px(600.)), {
+            let counts = counts.clone();
+            let variant = variant.clone();
+            move |_, _| {
+                struct VariantList {
+                    counts: Rc<Vec<Rc<Cell<usize>>>>,
+                    variant: Rc<Cell<u32>>,
+                }
+                impl Render for VariantList {
+                    fn render(
+                        &mut self,
+                        _: &mut Window,
+                        _: &mut Context<Self>,
+                    ) -> impl IntoElement {
+                        let v = self.variant.get();
+                        div().flex().flex_col().children((0..10).map(|ix| {
+                            let width = if ix == 0 { 50. + v as f32 * 20. } else { 40. };
+                            DefaultMeasuredLeaf::new(ix, width, 16., self.counts[ix].clone())
+                                .with_variant(if ix == 0 { v } else { 0 })
+                        }))
+                    }
+                }
+                VariantList { counts, variant }
+            }
+        });
+        let draw_variant = |cx: &mut TestAppContext, v: u32| {
+            variant.set(v);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .expect("window should remain open");
+        };
+        draw_variant(cx, 0);
+        let before: Vec<usize> = counts.iter().map(|c| c.get()).collect();
+        draw_variant(cx, 1);
+        assert!(
+            counts[0].get() > before[0],
+            "modified row 0 should re-measure"
+        );
+        for ix in 1..10 {
+            assert_eq!(
+                counts[ix].get(),
+                before[ix],
+                "unchanged sibling {ix} should not re-measure after ReplaceInPlace"
+            );
+        }
+
+        // 2. Bulk replacement (every row changes every frame): bounds stay exact and
+        // node count stays bounded.
+        let bulk_frames: Vec<Frame> = (0..5usize)
+            .map(|round| {
+                frame(move |_| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .children((0..30).map(|ix| {
+                            div()
+                                .flex()
+                                .debug_selector(move || format!("bulk-{ix}"))
+                                .child(StyledText::new(format!("round-{round}-item-{ix}-text")))
+                        }))
+                        .into_any_element()
+                })
+            })
+            .collect();
+        let node_counts = assert_frames_match_uncached_with(
+            cx,
+            bulk_frames,
+            |_| {},
+            |window| window.layout_node_count(),
+        );
+        // Cached node count stays bounded (at most ~2x single-frame live nodes during 1-frame free list).
+        let uncached_nodes = node_counts[0][1];
+        for (frame_ix, [cached_nodes, _]) in node_counts.iter().enumerate() {
+            assert!(
+                *cached_nodes <= uncached_nodes * 2,
+                "frame {frame_ix} leaked layout nodes: cached={cached_nodes}, uncached={uncached_nodes}"
+            );
+        }
+    }
+
+    #[crate::test]
+    fn layout_scope_mixed_default_and_styled_measures_resync_together(cx: &mut TestAppContext) {
+        let default_counts: Rc<Vec<Rc<Cell<usize>>>> =
+            Rc::new((0..24).map(|_| Rc::new(Cell::new(0))).collect());
+        let trailing_styled = Rc::new(Cell::new(0usize));
+        let shifted = Rc::new(Cell::new(false));
+
+        let window = cx.open_window(size(px(800.), px(600.)), {
+            let trailing_styled = trailing_styled.clone();
+            let shifted = shifted.clone();
+            move |_, _| {
+                struct MixedScope {
+                    default_counts: Rc<Vec<Rc<Cell<usize>>>>,
+                    trailing_styled: Rc<Cell<usize>>,
+                    shifted: Rc<Cell<bool>>,
+                }
+                impl Render for MixedScope {
+                    fn render(
+                        &mut self,
+                        _: &mut Window,
+                        _: &mut Context<Self>,
+                    ) -> impl IntoElement {
+                        let (start, end) = if self.shifted.get() { (0, 22) } else { (4, 24) };
+                        div()
+                            .flex()
+                            .flex_col()
+                            .children((start..end).map(|ix| {
+                                DefaultMeasuredLeaf::new(
+                                    ix,
+                                    50.,
+                                    12.,
+                                    self.default_counts[ix].clone(),
+                                )
+                            }))
+                            .child(MeasuredLeaf::with_counter(
+                                size(px(77.), px(15.)),
+                                self.trailing_styled.clone(),
+                            ))
+                    }
+                }
+                MixedScope {
+                    default_counts,
+                    trailing_styled,
+                    shifted,
+                }
+            }
+        });
+
+        let draw = |cx: &mut TestAppContext, is_shifted: bool| {
+            shifted.set(is_shifted);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .expect("window should remain open");
+        };
+
+        // Frame 0: rows 4..24 + trailing styled measured leaf.
+        draw(cx, false);
+        let styled_before = trailing_styled.get();
+        assert!(styled_before > 0);
+
+        // Frame 1: prepend 4 new default-measured rows (0..4) before rows 4..22; the trailing
+        // styled measured leaf still resyncs without re-measuring.
+        draw(cx, true);
+        assert_eq!(
+            trailing_styled.get(),
+            styled_before,
+            "trailing styled measure should still resync after prepended siblings"
+        );
+    }
+
+    #[crate::test]
+    fn measure_lookahead_is_bounded_by_slots_passed(cx: &mut TestAppContext) {
+        let reuse_checks = Rc::new(Cell::new(0usize));
+        let phase = Rc::new(Cell::new(0u8));
+
+        struct CountingMeasureLeaf {
+            id: usize,
+            reuse_checks: Rc<Cell<usize>>,
+        }
+
+        impl Element for CountingMeasureLeaf {
+            type RequestLayoutState = ();
+            type PrepaintState = ();
+
+            fn id(&self) -> Option<ElementId> {
+                None
+            }
+
+            fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+                None
+            }
+
+            fn request_layout(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                window: &mut Window,
+                _: &mut App,
+            ) -> (LayoutId, ()) {
+                struct Key {
+                    id: usize,
+                    checks: Rc<Cell<usize>>,
+                }
+                let key = Key {
+                    id: self.id,
+                    checks: self.reuse_checks.clone(),
+                };
+                let layout_id = window.request_default_measure(
+                    key,
+                    |next, prev| {
+                        next.checks.set(next.checks.get() + 1);
+                        if next.id == prev.id {
+                            MeasureReuse::Reuse
+                        } else {
+                            MeasureReuse::Mismatch
+                        }
+                    },
+                    |_, _, _, _, _, _| LeafMeasurement {
+                        size: size(px(12.), px(12.)),
+                        first_baseline: None,
+                    },
+                );
+                (layout_id, ())
+            }
+
+            fn prepaint(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                _: Bounds<Pixels>,
+                _: &mut (),
+                _: &mut Window,
+                _: &mut App,
+            ) {
+            }
+
+            fn paint(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                _: Bounds<Pixels>,
+                _: &mut (),
+                _: &mut (),
+                _: &mut Window,
+                _: &mut App,
+            ) {
+            }
+        }
+
+        let window = cx.open_window(size(px(800.), px(600.)), {
+            let phase = phase.clone();
+            let reuse_checks = reuse_checks.clone();
+            move |_, _| {
+                struct Host {
+                    phase: Rc<Cell<u8>>,
+                    reuse_checks: Rc<Cell<usize>>,
+                }
+                impl Render for Host {
+                    fn render(
+                        &mut self,
+                        _: &mut Window,
+                        _: &mut Context<Self>,
+                    ) -> impl IntoElement {
+                        match self.phase.get() {
+                            // 300 plain boxes followed by 1 measured leaf far past the 32-slot window.
+                            0 => div()
+                                .flex()
+                                .flex_col()
+                                .children((0..300).map(|_| div().w(px(10.)).h(px(10.))))
+                                .child(CountingMeasureLeaf {
+                                    id: 9999,
+                                    reuse_checks: self.reuse_checks.clone(),
+                                }),
+                            // All 300 boxes turn into measured leaves: scanning must stop after 32
+                            // box slots and never reach the trailing leaf at slot 300.
+                            1 => div().flex().flex_col().children((0..300).map(|id| {
+                                CountingMeasureLeaf {
+                                    id,
+                                    reuse_checks: self.reuse_checks.clone(),
+                                }
+                            })),
+                            // Replace all 300 measured leaves with disjoint keys: each leaf may
+                            // check at most `1 + MAX_MEASURE_SCAN_SLOTS` candidates.
+                            _ => div().flex().flex_col().children((1_000..1_300).map(|id| {
+                                CountingMeasureLeaf {
+                                    id,
+                                    reuse_checks: self.reuse_checks.clone(),
+                                }
+                            })),
+                        }
+                    }
+                }
+                Host {
+                    phase,
+                    reuse_checks,
+                }
+            }
+        });
+
+        let draw = |cx: &mut TestAppContext, p: u8| {
+            phase.set(p);
+            reuse_checks.set(0);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .expect("window should remain open");
+            reuse_checks.get()
+        };
+
+        draw(cx, 0);
+        // Boxes turning into measured leaves must never walk past 32 box slots to slot 300.
+        assert_eq!(draw(cx, 1), 0);
+        // Disjoint measured leaves check at most `1 + MAX_MEASURE_SCAN_SLOTS` nodes each.
+        let checks = draw(cx, 2);
+        assert!(
+            checks <= 300 * (1 + MAX_MEASURE_SCAN_SLOTS),
+            "expected <= {} reuse checks, got {checks}",
+            300 * (1 + MAX_MEASURE_SCAN_SLOTS)
+        );
+    }
+
+    #[crate::test]
+    fn stretched_default_styled_text_root_restores_default_style_when_nested(
+        cx: &mut TestAppContext,
+    ) {
+        let frames: Vec<Frame> = vec![
+            // Frame 0: bare StyledText root gets `stretch_auto_size_to_fill` to 800x600.
+            frame(|_| StyledText::new("Short label").into_any_element()),
+            // Frame 1: same text now nested inside a flex row (not stretched to 800x600).
+            frame(|_| {
+                div()
+                    .flex()
+                    .items_start()
+                    .child(
+                        div()
+                            .debug_selector(|| "wrapped-text".into())
+                            .child(StyledText::new("Short label")),
+                    )
+                    .into_any_element()
+            }),
+        ];
+
+        // Frame 0 has no debug selector, so test directly on cached vs uncached windows.
+        let frames = Rc::new(frames);
+        let frame_ix = Rc::new(Cell::new(0usize));
+        let windows = [false, true].map(|rebuild| {
+            let frames = frames.clone();
+            let frame_ix = frame_ix.clone();
+            let window = cx.open_window(size(px(800.), px(600.)), move |_, _| FrameView {
+                frame: frame_ix,
+                frames,
+            });
+            (AnyWindowHandle::from(window), rebuild)
+        });
+        for ix in 0..2 {
+            frame_ix.set(ix);
+            let [cached, uncached] = windows.map(|(window, rebuild)| {
+                cx.update_window(window, |_, window, cx| {
+                    if rebuild {
+                        window.clear_layout_cache();
+                    }
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    window
+                        .rendered_frame
+                        .debug_bounds
+                        .get("wrapped-text")
+                        .copied()
+                })
+                .expect("window should remain open")
+            });
+            if ix == 1 {
+                let cached = cached.expect("wrapped-text bounds should exist");
+                let uncached = uncached.expect("wrapped-text bounds should exist");
+                assert_eq!(cached, uncached);
+                assert!(
+                    cached.size.width < px(200.) && cached.size.height < px(100.),
+                    "text kept stale stretched root size: {cached:?}"
+                );
+            }
+        }
+    }
+
+    #[crate::test]
+    fn diverged_scope_scratch_buffers_shrink_after_sustained_idle_and_clear_cache(
+        cx: &mut TestAppContext,
+    ) {
+        let mode = Rc::new(Cell::new(0u8));
+        let tick = Rc::new(Cell::new(0usize));
+        let window = cx.open_window(size(px(800.), px(600.)), {
+            let mode = mode.clone();
+            let tick = tick.clone();
+            move |_, _| {
+                struct DivergeStress {
+                    mode: Rc<Cell<u8>>,
+                    tick: Rc<Cell<usize>>,
+                }
+                impl Render for DivergeStress {
+                    fn render(
+                        &mut self,
+                        _: &mut Window,
+                        _: &mut Context<Self>,
+                    ) -> impl IntoElement {
+                        let m = self.mode.get();
+                        let t = self.tick.get();
+                        match m {
+                            // Mode 0: seed two keyed scopes (small + large 9,000-item scope).
+                            0 => div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div().id("small-scope").children(
+                                        (0..4).map(|i| StyledText::new(format!("s-{i}"))),
+                                    ),
+                                )
+                                .child(div().id("large-scope").children(
+                                    (0..9_000).map(|i| div().w(px(4. + (i % 7) as f32)).h(px(4.))),
+                                )),
+                            // Mode 1: diverge BOTH scopes simultaneously so slot 1 holds the
+                            // 9,000-item `prev` buffer (> 64 KB).
+                            1 => {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .id("small-scope")
+                                            .child(StyledText::new("inserted-small"))
+                                            .children(
+                                                (0..4).map(|i| StyledText::new(format!("s-{i}"))),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("large-scope")
+                                            .child(div().w(px(99.)).h(px(4.)))
+                                            .children((0..9_000).map(|i| {
+                                                div().w(px(4. + (i % 7) as f32)).h(px(4.))
+                                            })),
+                                    )
+                            }
+                            // Mode 2: only the small scope diverges each frame while slot 1 stays idle.
+                            2 => {
+                                let mut small = div().id("small-scope");
+                                if t.is_multiple_of(2) {
+                                    small = small.child(StyledText::new(format!("flip-{t}")));
+                                }
+                                small = small
+                                    .children((0..4).map(|i| StyledText::new(format!("s-{i}"))));
+                                div().flex().flex_col().child(small)
+                            }
+                            // Mode 3: steady state (no scope diverges).
+                            _ => div().flex().flex_col().child(
+                                div()
+                                    .id("small-scope")
+                                    .children((0..4).map(|i| StyledText::new(format!("s-{i}")))),
+                            ),
+                        }
+                    }
+                }
+                DivergeStress { mode, tick }
+            }
+        });
+
+        let draw = |cx: &mut TestAppContext, m: u8, t: usize| {
+            mode.set(m);
+            tick.set(t);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                window.layout_aux_allocated_bytes()
+            })
+            .expect("window should remain open")
+        };
+
+        draw(cx, 0, 0);
+        let peak_aux = draw(cx, 1, 1);
+        assert!(
+            peak_aux > MAX_IDLE_LAYOUT_BUFFER_BYTES * 4,
+            "expected large diverged scratch peak, got {peak_aux}"
+        );
+
+        // Keep slot 0 active while slot 1 is idle across the hysteresis window: slot 1's
+        // inner buffers must still shrink via `shrink_idle`.
+        let mut after_partial_idle = peak_aux;
+        for step in 0..(LAYOUT_BUFFER_SHRINK_FRAMES as usize + 2) {
+            after_partial_idle = draw(cx, 2, step);
+        }
+        assert!(
+            after_partial_idle < peak_aux / 2,
+            "idle diverged slot failed to shrink: peak={peak_aux}, after={after_partial_idle}"
+        );
+
+        // Steady state across the hysteresis window shrinks `diverged_scopes` down too.
+        for step in 0..(LAYOUT_BUFFER_SHRINK_FRAMES as usize + 2) {
+            draw(cx, 3, step);
+        }
+
+        // Explicit `clear_layout_cache()` drops all auxiliary storage immediately.
+        cx.update_window(window.into(), |_, window, _| {
+            window.clear_layout_cache();
+            assert_eq!(window.layout_aux_allocated_bytes(), 0);
+        })
+        .expect("window should remain open");
+    }
+
     #[crate::test]
     fn reused_node_with_explicit_size_remeasures_when_is_replaced_changes(cx: &mut TestAppContext) {
         let is_replaced = Rc::new(Cell::new(false));
@@ -4485,6 +6342,205 @@ mod tests {
         assert!(equal > 1_000, "{equal}");
         for (name, _) in TAFFY_STYLE_FIELDS {
             assert!(changed_alone.contains(name), "{name} never changed alone");
+        }
+    }
+
+    /// An element of a randomly built tree, which later frames change.
+    #[derive(Clone)]
+    enum RandomElement {
+        Container {
+            name: Option<usize>,
+            style: u32,
+            children: Vec<RandomElement>,
+        },
+        Box(u32),
+        Text(u32),
+        Highlighted(u32, u32),
+        Leaf(u32),
+    }
+
+    impl RandomElement {
+        fn new(rng: &mut StdRng, names: &mut usize, depth: usize) -> Self {
+            match rng.random_range(0..if depth == 0 { 8 } else { 14 }) {
+                0..=2 => Self::Text(rng.random_range(0..12)),
+                3 | 4 => Self::Highlighted(rng.random_range(0..12), rng.random_range(0..3)),
+                5 => Self::Leaf(rng.random_range(0..6)),
+                6 | 7 => Self::Box(rng.random_range(0..6)),
+                _ => {
+                    *names += 1;
+                    let count = if rng.random_ratio(1, 6) { 30 } else { 6 };
+                    let count = rng.random_range(0..count);
+                    Self::Container {
+                        name: rng.random_ratio(1, 5).then_some(*names),
+                        style: rng.random(),
+                        children: (0..count)
+                            .map(|_| Self::new(rng, names, depth - 1))
+                            .collect(),
+                    }
+                }
+            }
+        }
+
+        fn change(&mut self, rng: &mut StdRng, names: &mut usize, depth: usize) {
+            match self {
+                Self::Container {
+                    style, children, ..
+                } => {
+                    let edits = if rng.random_ratio(1, 3) {
+                        rng.random_range(1..4)
+                    } else {
+                        0
+                    };
+                    for _ in 0..edits {
+                        let len = children.len();
+                        match rng.random_range(0..9) {
+                            0 => children.insert(
+                                rng.random_range(0..=len),
+                                Self::new(rng, names, depth.saturating_sub(1)),
+                            ),
+                            1 | 2 if len > 0 => drop(children.remove(rng.random_range(0..len))),
+                            3 if len > 1 => {
+                                children.swap(rng.random_range(0..len), rng.random_range(0..len))
+                            }
+                            4 => *style = rng.random(),
+                            5 if len > 0 => {
+                                // Scrolls down.
+                                let rows = rng.random_range(1..=len);
+                                children.drain(..rows);
+                                children.extend(
+                                    (0..rows)
+                                        .map(|_| Self::new(rng, names, depth.saturating_sub(1))),
+                                );
+                            }
+                            6 if len > 0 => {
+                                // Scrolls up.
+                                let rows = rng.random_range(1..=len);
+                                children.truncate(len - rows);
+                                children.splice(
+                                    0..0,
+                                    (0..rows)
+                                        .map(|_| Self::new(rng, names, depth.saturating_sub(1))),
+                                );
+                            }
+                            7 if len > 0 && len < 40 => {
+                                let copy = children[rng.random_range(0..len)].without_names();
+                                children.insert(rng.random_range(0..=len), copy);
+                            }
+                            8 => children.reverse(),
+                            _ => {}
+                        }
+                    }
+                    for child in children {
+                        child.change(rng, names, depth.saturating_sub(1));
+                    }
+                }
+                Self::Box(value)
+                | Self::Text(value)
+                | Self::Leaf(value)
+                | Self::Highlighted(_, value) => {
+                    if rng.random_ratio(1, 20) {
+                        *value = rng.random_range(0..6);
+                    }
+                }
+            }
+        }
+
+        fn without_names(&self) -> Self {
+            match self {
+                Self::Container {
+                    style, children, ..
+                } => Self::Container {
+                    name: None,
+                    style: *style,
+                    children: children.iter().map(Self::without_names).collect(),
+                },
+                Self::Box(_) | Self::Text(_) | Self::Highlighted(..) | Self::Leaf(_) => {
+                    self.clone()
+                }
+            }
+        }
+
+        fn build(&self, count: &Cell<usize>) -> AnyElement {
+            use crate::prelude::FluentBuilder as _;
+            let selector = || {
+                let ix = count.replace(count.get() + 1);
+                format!("{ix:05}")
+            };
+            let text =
+                |ix: u32| "some words that wrap ".repeat(ix as usize / 2 + 1) + &ix.to_string();
+            match self {
+                Self::Container {
+                    name,
+                    style,
+                    children,
+                } => {
+                    let selector = selector();
+                    let container = div()
+                        .debug_selector(move || selector)
+                        .when(style & 1 != 0, |div| div.flex())
+                        .when(style & 2 != 0, |div| div.flex_col())
+                        .when(style & 4 != 0, |div| div.p(px(3.)).gap(px(2.)))
+                        .when(style & 24 == 8, |div| div.w(relative(0.5)))
+                        .when(style & 24 == 16, |div| div.max_w(px(150.)))
+                        .when(style & 224 == 32, |div| div.items_center())
+                        .when(style & 224 == 64, |div| div.grid().grid_cols(3))
+                        .when(style & 224 == 96, |div| {
+                            div.absolute().top(px(5.)).left(px(7.))
+                        })
+                        .when(style & 224 == 128, |div| div.flex_1().min_w_0())
+                        .when(style & 768 == 256, |div| div.text_size(px(20.)))
+                        .children(children.iter().map(|child| child.build(count)));
+                    match name {
+                        Some(name) => container.id(*name).into_any_element(),
+                        None => container.into_any_element(),
+                    }
+                }
+                Self::Box(ix) => {
+                    let selector = selector();
+                    div()
+                        .debug_selector(move || selector)
+                        .w(px(4. + *ix as f32))
+                        .h(px(9.))
+                        .into_any_element()
+                }
+                Self::Text(ix) => text(*ix).into_any_element(),
+                Self::Highlighted(ix, bold) => StyledText::new(text(*ix))
+                    .with_highlights((0..*bold).map(|at| {
+                        let at = at as usize * 2;
+                        (at..at + 1, crate::FontWeight::BOLD.into())
+                    }))
+                    .into_any_element(),
+                Self::Leaf(ix) => {
+                    MeasuredLeaf::new(size(px(10. + *ix as f32), px(12.))).into_any_element()
+                }
+            }
+        }
+    }
+
+    #[crate::test]
+    fn random_changes_lay_out_like_a_new_tree(cx: &mut TestAppContext) {
+        for seed in 0..40 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut names = 0;
+            let mut children: Vec<_> = (0..rng.random_range(1..12))
+                .map(|_| RandomElement::new(&mut rng, &mut names, 4))
+                .collect();
+            let mut frames = Vec::new();
+            for _ in 0..10 {
+                let mut root = RandomElement::Container {
+                    name: None,
+                    style: 3,
+                    children,
+                };
+                let drawn = root.clone();
+                frames.push(frame(move |_| drawn.build(&Cell::new(0))));
+                root.change(&mut rng, &mut names, 5);
+                children = match root {
+                    RandomElement::Container { children, .. } => children,
+                    _ => unreachable!(),
+                };
+            }
+            assert_frames_match_uncached(cx, frames);
         }
     }
 }

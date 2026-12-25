@@ -479,10 +479,9 @@ fn layout_inline_text(text: SharedString, window: &mut Window) -> LayoutId {
         font_generation: window.text_system().font_generation(),
         element_state: TextLayoutSlot::Inline(RefCell::new(None)),
     };
-    window.request_keyed_measure(
-        &crate::Style::default(),
+    window.request_default_measure(
         measure,
-        TextMeasure::reuse_measurement,
+        TextMeasure::classify_reuse,
         TextMeasure::measure as TextMeasureFn,
     )
 }
@@ -888,23 +887,30 @@ pub(crate) struct TextMeasure {
 impl TextMeasure {
     /// Takes over the lines `previous` measured, so a text element that hasn't changed
     /// since the last frame can paint without being measured again.
+    #[cfg(test)]
     fn reuse_measurement(&mut self, previous: &mut TextMeasure) -> bool {
-        if self.text != previous.text
-            || self.font_size != previous.font_size
+        self.classify_reuse(previous) == crate::taffy::MeasureReuse::Reuse
+    }
+
+    fn classify_reuse(&mut self, previous: &mut TextMeasure) -> crate::taffy::MeasureReuse {
+        if self.text != previous.text {
+            return crate::taffy::MeasureReuse::Mismatch;
+        }
+        if self.font_size != previous.font_size
             || self.line_height != previous.line_height
             || self.scale_factor != previous.scale_factor
             || self.font_generation != previous.font_generation
             || self.runs != previous.runs
             || self.text_style != previous.text_style
         {
-            return false;
+            return crate::taffy::MeasureReuse::ReplaceInPlace;
         }
         let Some(mut measured) = previous.element_state.take_for_reuse() else {
-            return false;
+            return crate::taffy::MeasureReuse::ReplaceInPlace;
         };
         measured.placement = None;
         self.element_state.store(measured);
-        true
+        crate::taffy::MeasureReuse::Reuse
     }
 
     /// Measures the text. The size only depends on the measure's inputs and the space
@@ -1466,10 +1472,9 @@ impl TextLayout {
         window: &mut Window,
         _: &mut App,
     ) -> LayoutId {
-        window.request_keyed_measure(
-            &crate::Style::default(),
+        window.request_default_measure(
             self.measurement_with_style(text, runs, text_style, window),
-            TextMeasure::reuse_measurement,
+            TextMeasure::classify_reuse,
             TextMeasure::measure as TextMeasureFn,
         )
     }
@@ -5095,5 +5100,44 @@ mod tests {
         });
         cx.run_until_parked_with_frame();
         assert_eq!(*observed.borrow(), Some((true, false)));
+    }
+
+    #[crate::test]
+    fn text_measure_classify_reuse_distinguishes_reuse_replace_and_mismatch(
+        cx: &mut TestAppContext,
+    ) {
+        let mut cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            let text: SharedString = "🦀🚀✨Приветмир日本語".repeat(8).into();
+            let space = Size {
+                width: crate::AvailableSpace::Definite(px(400.)),
+                height: crate::AvailableSpace::MaxContent,
+            };
+            let layout_a = TextLayout::default();
+            let mut a = layout_a.measurement(text.clone(), None, window);
+            a.measure(Size::default(), space, true, window, cx);
+
+            let layout_b = TextLayout::default();
+            let mut b = layout_b.measurement(text.clone(), None, window);
+            assert_eq!(b.classify_reuse(&mut a), crate::taffy::MeasureReuse::Reuse);
+
+            // Same text with changed style classifies as ReplaceInPlace (not Mismatch).
+            let mut red_style = window.text_style();
+            red_style.color = crate::red();
+            let layout_c = TextLayout::default();
+            let mut c = layout_c.measurement_with_style(text, None, red_style, window);
+            assert_eq!(
+                c.classify_reuse(&mut b),
+                crate::taffy::MeasureReuse::ReplaceInPlace
+            );
+
+            // Different text classifies as Mismatch.
+            let layout_d = TextLayout::default();
+            let mut d = layout_d.measurement("different text".into(), None, window);
+            assert_eq!(
+                d.classify_reuse(&mut b),
+                crate::taffy::MeasureReuse::Mismatch
+            );
+        });
     }
 }
