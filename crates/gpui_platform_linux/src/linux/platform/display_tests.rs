@@ -2545,6 +2545,34 @@ fn wtype_args(keys: &str) -> Vec<&str> {
     hold.chain(["-k", key]).chain(release).collect()
 }
 
+/// Waits until the window is active or not, and returns whether that was a change. Fails if the
+/// window closes.
+async fn activation_changes_to<V: gpui::Render + 'static>(
+    handle: WindowHandle<V>,
+    active: bool,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<bool> {
+    let (send, changed) = futures::channel::oneshot::channel();
+    let subscription = handle.update(cx, |_, window, cx| {
+        if window.is_window_active() == active {
+            return None;
+        }
+        let mut send = Some(send);
+        Some(cx.observe_window_activation(window, move |_, window, _| {
+            if window.is_window_active() == active
+                && let Some(send) = send.take()
+            {
+                let _ = send.send(());
+            }
+        }))
+    })?;
+    let Some(_subscription) = subscription else {
+        return Ok(false);
+    };
+    changed.await?;
+    Ok(true)
+}
+
 async fn press_keys<V: gpui::Render + 'static>(
     handle: WindowHandle<V>,
     keys: &[&str],
@@ -2561,27 +2589,15 @@ async fn press_keys<V: gpui::Render + 'static>(
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let (send, focused) = futures::channel::oneshot::channel();
-        let subscription = handle
-            .update(cx, |_, window, cx| {
-                if window.is_window_active() {
-                    return None;
-                }
-                let mut send = Some(send);
-                Some(cx.observe_window_activation(window, move |_, window, _| {
-                    if window.is_window_active()
-                        && let Some(send) = send.take()
-                    {
-                        let _ = send.send(());
-                    }
-                }))
-            })
-            .unwrap();
-        if let Some(_subscription) = subscription {
-            focused.await.unwrap();
-        }
+        let brings_focus = activation_changes_to(handle, true, cx).await.unwrap();
         drop(keyboard.stdin.take());
-        keyboard.status().await
+        let status = keyboard.status().await;
+        if brings_focus {
+            // The seat loses its keyboard with wtype. The next keys would be lost
+            // too if they were sent while the window still counts as active.
+            activation_changes_to(handle, false, cx).await.ok();
+        }
+        status
     } else {
         Command::new("xdotool")
             .args(["windowfocus", &x11_window(handle, cx), "key"])
