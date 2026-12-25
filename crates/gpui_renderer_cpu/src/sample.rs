@@ -32,6 +32,13 @@ pub(crate) trait Texel: Default + bytemuck::Pod {
         let across = |[one, other]: [Self; 2]| one.mix(other, 128);
         across(upper).mix(across(lower), 128)
     }
+
+    /// Halves a row of pairs from `upper` and `lower` into `row`.
+    fn halve_row(row: &mut [Self], upper: &[[Self; 2]], lower: &[[Self; 2]]) {
+        for ((texel, upper), lower) in row.iter_mut().zip(upper).zip(lower) {
+            *texel = Self::mean(*upper, *lower);
+        }
+    }
 }
 
 impl Texel for u8 {
@@ -52,8 +59,32 @@ impl Texel for u8 {
 }
 
 #[inline(always)]
+fn avg_u32(a: u32, b: u32) -> u32 {
+    (a | b) - (((a ^ b) >> 1) & 0x7f7f_7f7f)
+}
+
+#[inline(always)]
 fn mix_u8_le127(base: u8, other: u8, weight: i16) -> u8 {
     (i16::from(base) + (((i16::from(other) - i16::from(base)) * weight + 128) >> 8)) as u8
+}
+
+#[inline(always)]
+fn mix_rows_le127_chunk<const N: usize>(
+    texels: &mut [u32; N],
+    base: &[u32; N],
+    other: &[u32; N],
+    weight: i16,
+) {
+    let mut bytes = base.map(u32::to_le_bytes);
+    let other = other.map(u32::to_le_bytes);
+    for (byte, other) in bytes
+        .as_flattened_mut()
+        .iter_mut()
+        .zip(other.as_flattened())
+    {
+        *byte = mix_u8_le127(*byte, *other, weight);
+    }
+    *texels = bytes.map(u32::from_le_bytes);
 }
 
 #[inline(never)]
@@ -62,16 +93,13 @@ fn mix_rows_le127(row: &mut [u32], base: &[u32], other: &[u32], weight: i16) {
     let (base_blocks, rest_base) = base.as_chunks::<16>();
     let (other_blocks, rest_other) = other.as_chunks::<16>();
     for ((texels, base), other) in blocks.iter_mut().zip(base_blocks).zip(other_blocks) {
-        let mut bytes = base.map(u32::to_le_bytes);
-        let other = other.map(u32::to_le_bytes);
-        for (byte, other) in bytes
-            .as_flattened_mut()
-            .iter_mut()
-            .zip(other.as_flattened())
-        {
-            *byte = mix_u8_le127(*byte, *other, weight);
-        }
-        *texels = bytes.map(u32::from_le_bytes);
+        mix_rows_le127_chunk(texels, base, other, weight);
+    }
+    let (quads, rest) = rest.as_chunks_mut::<4>();
+    let (base_quads, rest_base) = rest_base.as_chunks::<4>();
+    let (other_quads, rest_other) = rest_other.as_chunks::<4>();
+    for ((texels, base), other) in quads.iter_mut().zip(base_quads).zip(other_quads) {
+        mix_rows_le127_chunk(texels, base, other, weight);
     }
     for ((texel, base), other) in rest.iter_mut().zip(rest_base).zip(rest_other) {
         let mut bytes = base.to_le_bytes();
@@ -83,22 +111,33 @@ fn mix_rows_le127(row: &mut [u32], base: &[u32], other: &[u32], weight: i16) {
     }
 }
 
+#[inline(always)]
+fn mix_rows_half_chunk<const N: usize>(texels: &mut [u32; N], above: &[u32; N], below: &[u32; N]) {
+    let mut bytes = above.map(u32::to_le_bytes);
+    let below = below.map(u32::to_le_bytes);
+    for (byte, below) in bytes
+        .as_flattened_mut()
+        .iter_mut()
+        .zip(below.as_flattened())
+    {
+        *byte = ((u16::from(*byte) + u16::from(*below) + 1) >> 1) as u8;
+    }
+    *texels = bytes.map(u32::from_le_bytes);
+}
+
 #[inline(never)]
 fn mix_rows_half(row: &mut [u32], above: &[u32], below: &[u32]) {
     let (blocks, rest) = row.as_chunks_mut::<16>();
     let (above_blocks, rest_above) = above.as_chunks::<16>();
     let (below_blocks, rest_below) = below.as_chunks::<16>();
     for ((texels, above), below) in blocks.iter_mut().zip(above_blocks).zip(below_blocks) {
-        let mut bytes = above.map(u32::to_le_bytes);
-        let below = below.map(u32::to_le_bytes);
-        for (byte, below) in bytes
-            .as_flattened_mut()
-            .iter_mut()
-            .zip(below.as_flattened())
-        {
-            *byte = ((u16::from(*byte) + u16::from(*below) + 1) >> 1) as u8;
-        }
-        *texels = bytes.map(u32::from_le_bytes);
+        mix_rows_half_chunk(texels, above, below);
+    }
+    let (quads, rest) = rest.as_chunks_mut::<4>();
+    let (above_quads, rest_above) = rest_above.as_chunks::<4>();
+    let (below_quads, rest_below) = rest_below.as_chunks::<4>();
+    for ((texels, above), below) in quads.iter_mut().zip(above_quads).zip(below_quads) {
+        mix_rows_half_chunk(texels, above, below);
     }
     for ((texel, above), below) in rest.iter_mut().zip(rest_above).zip(rest_below) {
         let mut bytes = above.to_le_bytes();
@@ -123,6 +162,50 @@ impl Texel for u32 {
         mix(self, other) | mix(self >> 8, other >> 8) << 8
     }
 
+    #[inline(always)]
+    fn mean(upper: [Self; 2], lower: [Self; 2]) -> Self {
+        avg_u32(avg_u32(upper[0], upper[1]), avg_u32(lower[0], lower[1]))
+    }
+
+    fn halve_row(row: &mut [Self], upper: &[[Self; 2]], lower: &[[Self; 2]]) {
+        #[inline(always)]
+        fn avg_byte(a: u8, b: u8) -> u8 {
+            ((u16::from(a) + u16::from(b) + 1) >> 1) as u8
+        }
+        #[inline(always)]
+        fn chunk<const N: usize>(out: &mut [u32; N], upper: &[[u32; 2]; N], lower: &[[u32; 2]; N]) {
+            let mut u0 = upper.map(|[a, _]| a.to_le_bytes());
+            let u1 = upper.map(|[_, b]| b.to_le_bytes());
+            let mut l0 = lower.map(|[a, _]| a.to_le_bytes());
+            let l1 = lower.map(|[_, b]| b.to_le_bytes());
+            for (a, b) in u0.as_flattened_mut().iter_mut().zip(u1.as_flattened()) {
+                *a = avg_byte(*a, *b);
+            }
+            for (a, b) in l0.as_flattened_mut().iter_mut().zip(l1.as_flattened()) {
+                *a = avg_byte(*a, *b);
+            }
+            for (a, b) in u0.as_flattened_mut().iter_mut().zip(l0.as_flattened()) {
+                *a = avg_byte(*a, *b);
+            }
+            *out = u0.map(u32::from_le_bytes);
+        }
+        let (blocks, rest) = row.as_chunks_mut::<16>();
+        let (ub, ur) = upper.as_chunks::<16>();
+        let (lb, lr) = lower.as_chunks::<16>();
+        for ((out, u), l) in blocks.iter_mut().zip(ub).zip(lb) {
+            chunk(out, u, l);
+        }
+        let (quads, rest) = rest.as_chunks_mut::<4>();
+        let (uq, ur) = ur.as_chunks::<4>();
+        let (lq, lr) = lr.as_chunks::<4>();
+        for ((out, u), l) in quads.iter_mut().zip(uq).zip(lq) {
+            chunk(out, u, l);
+        }
+        for ((texel, u), l) in rest.iter_mut().zip(ur).zip(lr) {
+            *texel = Self::mean(*u, *l);
+        }
+    }
+
     fn mix_columns(row: &mut [Self], texels: &[Self], columns: &Columns) {
         match &columns.layout {
             PairLayout::Overlapping if row.len() == columns.first.len() => {
@@ -144,8 +227,8 @@ impl Texel for u32 {
                 let start = columns.first[0] as usize;
                 let pairs = texels[start..].as_chunks::<2>().0;
                 if let Some(exceptions) = exceptions {
-                    for (pixel, [a, b]) in row.iter_mut().zip(pairs) {
-                        *pixel = (a | b) - (((a ^ b) >> 1) & 0x7f7f_7f7f);
+                    for (pixel, &[a, b]) in row.iter_mut().zip(pairs) {
+                        *pixel = avg_u32(a, b);
                     }
                     for (index, weight) in exceptions.iter().copied() {
                         let index = index as usize;
@@ -574,9 +657,7 @@ impl<'a, T: Texel> Tile<'a, T> {
             let texels = &self.row(y)[columns.start * 2..columns.end * 2];
             texels.as_chunks::<2>().0
         };
-        for ((texel, upper), lower) in row.iter_mut().zip(source(y * 2)).zip(source(y * 2 + 1)) {
-            *texel = T::mean(*upper, *lower);
-        }
+        T::halve_row(row, source(y * 2), source(y * 2 + 1));
     }
 }
 
@@ -1007,6 +1088,58 @@ mod tests {
                         row[dx],
                         tile.sample(x_pos, y_pos),
                         "{src_w}x{src_h}->{dst_w}x{dst_h} at ({dx}, {dy})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn halve_row_and_mix_rows_quad_tail_match_per_pixel_mix() {
+        let bytes = [0u8, 1, 127, 128, 254, 255];
+        let mut seed = 0x1234_5678u32;
+        let next = |seed: &mut u32| {
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *seed
+        };
+        for a in bytes {
+            for b in bytes {
+                let p0 = u32::from_le_bytes([a, b, 255 - a, a ^ b]);
+                let p1 = u32::from_le_bytes([b, a, 255 - b, b ^ 0x55]);
+                let p2 = u32::from_le_bytes([a, a, b, 255]);
+                let p3 = u32::from_le_bytes([b, 255 - a, a, 0]);
+                let across = |u: [u32; 2]| u[0].mix(u[1], 128);
+                assert_eq!(
+                    u32::mean([p0, p1], [p2, p3]),
+                    across([p0, p1]).mix(across([p2, p3]), 128)
+                );
+            }
+        }
+        let upper: Vec<[u32; 2]> = (0..40)
+            .map(|_| [next(&mut seed), next(&mut seed)])
+            .collect();
+        let lower: Vec<[u32; 2]> = (0..40)
+            .map(|_| [next(&mut seed), next(&mut seed)])
+            .collect();
+        let above: Vec<u32> = (0..40).map(|_| next(&mut seed)).collect();
+        let below: Vec<u32> = (0..40).map(|_| next(&mut seed)).collect();
+        for len in 0..=40 {
+            let mut halved = vec![0u32; len];
+            u32::halve_row(&mut halved, &upper[..len], &lower[..len]);
+            for i in 0..len {
+                let expected = upper[i][0]
+                    .mix(upper[i][1], 128)
+                    .mix(lower[i][0].mix(lower[i][1], 128), 128);
+                assert_eq!(halved[i], expected, "halve_row len={len} i={i}");
+            }
+            for weight in [1u16, 64, 127, 128, 129, 192, 255] {
+                let mut got = vec![0u32; len];
+                u32::mix_rows(&mut got, &above[..len], &below[..len], weight);
+                for i in 0..len {
+                    assert_eq!(
+                        got[i],
+                        above[i].mix(below[i], weight),
+                        "mix_rows len={len} w={weight} i={i}"
                     );
                 }
             }
