@@ -441,6 +441,64 @@ impl Default for TextStyle {
 }
 
 impl TextStyle {
+    /// Overwrites `self` with `base` refined by `refinement`, without cloning or dropping
+    /// reference-counted fields that already match.
+    #[inline]
+    pub(crate) fn assign_refined_from(&mut self, base: &Self, refinement: &TextStyleRefinement) {
+        let Self {
+            color,
+            font_family,
+            font_features,
+            font_fallbacks,
+            font_size,
+            line_height,
+            font_weight,
+            font_style,
+            background_color,
+            underline,
+            strikethrough,
+            white_space,
+            text_overflow,
+            text_align,
+            line_clamp,
+        } = self;
+        *color = refinement.color.unwrap_or(base.color);
+        let family = refinement.font_family.as_ref().unwrap_or(&base.font_family);
+        if font_family.as_ptr() != family.as_ptr() || font_family.len() != family.len() {
+            *font_family = family.clone();
+        }
+        let features = refinement.font_features.as_ref();
+        let features = features.unwrap_or(&base.font_features);
+        if font_features != features {
+            *font_features = features.clone();
+        }
+        let fallbacks = refinement.font_fallbacks.as_ref();
+        let fallbacks = fallbacks.or(base.font_fallbacks.as_ref());
+        let is_same = match (font_fallbacks.as_ref(), fallbacks) {
+            (Some(own), Some(new)) => std::sync::Arc::ptr_eq(&own.0, &new.0),
+            (None, None) => true,
+            (Some(_), None) | (None, Some(_)) => false,
+        };
+        if !is_same {
+            *font_fallbacks = fallbacks.cloned();
+        }
+        *font_size = refinement.font_size.unwrap_or(base.font_size);
+        *line_height = refinement.line_height.unwrap_or(base.line_height);
+        *font_weight = refinement.font_weight.unwrap_or(base.font_weight);
+        *font_style = refinement.font_style.unwrap_or(base.font_style);
+        *background_color = refinement.background_color.or(base.background_color);
+        *underline = refinement.underline.or(base.underline);
+        *strikethrough = refinement.strikethrough.or(base.strikethrough);
+        *white_space = refinement.white_space.unwrap_or(base.white_space);
+        let overflow = refinement.text_overflow.as_ref();
+        let overflow = overflow.or(base.text_overflow.as_ref());
+        if text_overflow.as_ref() != overflow {
+            *text_overflow = overflow.cloned();
+        }
+        *text_align = refinement.text_align.unwrap_or(base.text_align);
+        *line_clamp = refinement.line_clamp.or(base.line_clamp);
+    }
+
     /// Create a new text style with the given highlighting applied.
     pub fn highlight(mut self, style: impl Into<HighlightStyle>) -> Self {
         let style = style.into();
@@ -672,6 +730,7 @@ impl Style {
     /// Builds a `Style` containing every layout-affecting field from `refinement` without
     /// cloning visual or text fields (`background`, `box_shadow`, `text`) that layout ignores.
     #[inline]
+    #[cfg(test)]
     pub(crate) fn for_layout(refinement: &StyleRefinement) -> Self {
         let zero_length: Length = px(0.).into();
         let zero_definite: DefiniteLength = px(0.).into();
@@ -1944,5 +2003,113 @@ mod tests {
             assert!(actual.box_shadow.is_empty(), "case {case}");
             assert!(!actual.text.is_some(), "case {case}");
         }
+    }
+
+    #[test]
+    fn assign_refined_from_matches_refine_across_all_fields() {
+        let mut seed: u64 = 0x7e57_571e_abcd_1234;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let families: [SharedString; 3] = [
+            "Inter".into(),
+            "IBM Plex Mono".into(),
+            SharedString::from(String::from("OwnedFamily")),
+        ];
+        let features = [
+            FontFeatures::default(),
+            FontFeatures::disable_ligatures(),
+            FontFeatures::default(),
+        ];
+        let fallbacks = [
+            None,
+            Some(FontFallbacks::from_fonts(vec!["Arial".into()])),
+            Some(FontFallbacks::from_fonts(vec!["Georgia".into()])),
+        ];
+        let overflows = [
+            None,
+            Some(TextOverflow::Truncate("...".into())),
+            Some(TextOverflow::TruncateStart("..".into())),
+            Some(TextOverflow::TruncateMiddle("~".into())),
+        ];
+        let aligns = [TextAlign::Left, TextAlign::Center, TextAlign::Right];
+        let whites = [WhiteSpace::Normal, WhiteSpace::Nowrap];
+        let colors = [crate::black(), crate::red(), crate::blue(), crate::green()];
+
+        let mut random_refinement = || TextStyleRefinement {
+            color: (next_u64() % 2 == 0).then(|| colors[(next_u64() % 4) as usize]),
+            font_family: (next_u64() % 2 == 0).then(|| families[(next_u64() % 3) as usize].clone()),
+            font_features: (next_u64() % 2 == 0)
+                .then(|| features[(next_u64() % 3) as usize].clone()),
+            font_fallbacks: (next_u64() % 2 == 0)
+                .then(|| fallbacks[(next_u64() % 3) as usize].clone())
+                .flatten(),
+            font_size: (next_u64() % 2 == 0).then(|| px((10 + next_u64() % 20) as f32).into()),
+            line_height: (next_u64() % 2 == 0)
+                .then(|| DefiniteLength::Fraction(1.0 + (next_u64() % 10) as f32 * 0.1)),
+            font_weight: (next_u64() % 2 == 0)
+                .then(|| FontWeight(300. + (next_u64() % 5) as f32 * 100.)),
+            font_style: (next_u64() % 2 == 0).then(|| {
+                if next_u64() % 2 == 0 {
+                    FontStyle::Normal
+                } else {
+                    FontStyle::Italic
+                }
+            }),
+            background_color: (next_u64() % 2 == 0).then(|| colors[(next_u64() % 4) as usize]),
+            underline: (next_u64() % 2 == 0).then(|| UnderlineStyle {
+                color: Some(colors[(next_u64() % 4) as usize]),
+                thickness: px(1.5),
+                wavy: next_u64() % 2 == 0,
+            }),
+            strikethrough: (next_u64() % 2 == 0).then(|| StrikethroughStyle {
+                color: Some(colors[(next_u64() % 4) as usize]),
+                thickness: px(1.),
+            }),
+            white_space: (next_u64() % 2 == 0).then(|| whites[(next_u64() % 2) as usize]),
+            text_overflow: (next_u64() % 2 == 0)
+                .then(|| overflows[(next_u64() % 4) as usize].clone())
+                .flatten(),
+            text_align: (next_u64() % 2 == 0).then(|| aligns[(next_u64() % 3) as usize]),
+            line_clamp: (next_u64() % 2 == 0).then(|| (next_u64() % 5 + 1) as usize),
+        };
+
+        let mut reused = TextStyle::default();
+        for case in 0..500 {
+            let base = TextStyle::default().refined(random_refinement());
+            let refinement = random_refinement();
+            let expected = base.clone().refined(refinement.clone());
+            reused.assign_refined_from(&base, &refinement);
+            assert_eq!(reused, expected, "case {case}");
+        }
+
+        // Clearing optional fields from a populated reused slot must not retain stale values.
+        let populated = TextStyle::default().refined(TextStyleRefinement {
+            font_fallbacks: fallbacks[1].clone(),
+            text_overflow: overflows[1].clone(),
+            background_color: Some(crate::red()),
+            underline: Some(UnderlineStyle {
+                thickness: px(2.),
+                ..Default::default()
+            }),
+            strikethrough: Some(StrikethroughStyle {
+                thickness: px(2.),
+                ..Default::default()
+            }),
+            line_clamp: Some(3),
+            ..Default::default()
+        });
+        reused.assign_refined_from(&populated, &TextStyleRefinement::default());
+        assert_eq!(reused, populated);
+        let bare = TextStyle::default();
+        reused.assign_refined_from(&bare, &TextStyleRefinement::default());
+        assert_eq!(reused, bare);
+        assert!(reused.font_fallbacks.is_none());
+        assert!(reused.text_overflow.is_none());
+        assert!(reused.line_clamp.is_none());
     }
 }
