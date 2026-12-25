@@ -167,7 +167,7 @@ impl WebWindowInner {
     }
 
     fn dispatch_input(&self, input: PlatformInput) -> Option<DispatchEventResult> {
-        self.with_callback(|callbacks| &mut callbacks.input, |callback| callback(input))
+        self.callbacks.input.with(|callback| callback(input))
     }
 
     /// Records the latest modifier state and reports whether it changed, so
@@ -661,10 +661,9 @@ impl WebWindowInner {
                 modifiers,
             }));
 
-            this.with_callback(
-                |callbacks| &mut callbacks.hover_status_change,
-                |callback| callback(false),
-            );
+            this.callbacks
+                .hover_status_change
+                .with(|callback| callback(false));
         })
     }
 
@@ -761,7 +760,7 @@ impl WebWindowInner {
             if should_defer_keydown_to_ime_mirror(
                 this.touch_input,
                 this.ime_mirror.virtual_keyboard_enabled(),
-                this.state.borrow().input_handler.is_some(),
+                this.input_handler.is_some(),
                 &key,
                 key_char.as_deref(),
                 modifiers,
@@ -1247,10 +1246,9 @@ impl WebWindowInner {
                 let mut state = this.state.borrow_mut();
                 state.is_hovered = true;
             }
-            this.with_callback(
-                |callbacks| &mut callbacks.hover_status_change,
-                |callback| callback(true),
-            );
+            this.callbacks
+                .hover_status_change
+                .with(|callback| callback(true));
         })
     }
 }

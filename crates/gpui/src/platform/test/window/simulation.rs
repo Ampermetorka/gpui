@@ -60,12 +60,11 @@ impl TestWindow {
     }
 
     pub(crate) fn simulate_should_close(&self) -> bool {
-        let Some(mut handler) = self.0.lock().should_close_handler.take() else {
-            return true;
-        };
-        let should_close = handler();
-        self.on_should_close(handler);
-        should_close
+        let callbacks = self.callbacks();
+        callbacks
+            .should_close
+            .with(|callback| callback())
+            .unwrap_or(true)
     }
 
     /// Requests an immediate redraw and presentation even when no frame is scheduled.
@@ -91,15 +90,10 @@ impl TestWindow {
 
     /// Changes the window's visibility and notifies the application.
     pub fn simulate_visibility_change(&self, visibility: WindowVisibility) {
-        let callback = {
-            let mut state = self.0.lock();
-            state.visibility = visibility;
-            state.visibility_callback.take()
-        };
-        if let Some(mut callback) = callback {
-            callback(visibility);
-            self.0.lock().visibility_callback = Some(callback);
-        }
+        self.0.lock().visibility = visibility;
+        self.callbacks()
+            .visibility_change
+            .with(|callback| callback(visibility));
     }
 
     /// The display that the platform was asked to open the window on.
@@ -154,28 +148,16 @@ impl TestWindow {
 
     /// Moves the window to the display with the given ID.
     pub fn simulate_move_to_display(&self, display_id: DisplayId) {
-        let callback = {
-            let mut state = self.0.lock();
-            state.display = Rc::new(TestDisplay::with_id(display_id));
-            state.display_changed_callback.take()
-        };
-        if let Some(mut callback) = callback {
-            callback();
-            self.0.lock().display_changed_callback = Some(callback);
-        }
+        self.0.lock().display = Rc::new(TestDisplay::with_id(display_id));
+        self.callbacks().display_changed.with(|callback| callback());
     }
 
     /// Changes the visible viewport without resizing the window.
     pub fn simulate_visual_viewport_change(&self, bounds: Bounds<Pixels>) {
-        let callback = {
-            let mut state = self.0.lock();
-            state.visual_viewport = Some(bounds);
-            state.visual_viewport_callback.take()
-        };
-        if let Some(mut callback) = callback {
-            callback();
-            self.0.lock().visual_viewport_callback = Some(callback);
-        }
+        self.0.lock().visual_viewport = Some(bounds);
+        self.callbacks()
+            .visual_viewport_changed
+            .with(|callback| callback());
     }
 
     /// Simulates a display scale change through the resize callback, preserving logical bounds.
@@ -197,27 +179,16 @@ impl TestWindow {
     /// Maximizes the window without a new size, which backends report as a move.
     #[cfg(test)]
     pub(crate) fn maximize_in_place(&self) {
-        let callback = {
-            let mut state = self.0.lock();
-            state.is_maximized = true;
-            state.moved_callback.take()
-        };
-        if let Some(mut callback) = callback {
-            callback();
-            self.0.lock().moved_callback = Some(callback);
-        }
+        self.0.lock().is_maximized = true;
+        self.callbacks().moved.with(|callback| callback());
     }
 
     /// Changes the window decorations and notifies the application.
     pub fn simulate_decorations_change(&self, decorations: Decorations) {
-        let mut lock = self.0.lock();
-        lock.decorations = decorations;
-        let Some(mut callback) = lock.appearance_change_callback.take() else {
-            return;
-        };
-        drop(lock);
-        callback();
-        self.0.lock().appearance_change_callback = Some(callback);
+        self.0.lock().decorations = decorations;
+        self.callbacks()
+            .appearance_changed
+            .with(|callback| callback());
     }
 
     /// Returns how many times [`PlatformWindow::draw`] has been called on this window.
@@ -242,18 +213,16 @@ impl TestWindow {
 
     /// Reports a hover transition to the application. Does nothing if the state is unchanged.
     fn set_hovered(&self, hovered: bool) {
-        let callback = {
+        {
             let mut state = self.0.lock();
             if state.hovered == hovered {
                 return;
             }
             state.hovered = hovered;
-            state.hover_status_change_callback.take()
-        };
-        if let Some(mut callback) = callback {
-            callback(hovered);
-            self.0.lock().hover_status_change_callback = Some(callback);
         }
+        self.callbacks()
+            .hover_status_change
+            .with(|callback| callback(hovered));
     }
 
     /// Updates the window's hover state from mouse moves and exits, then delivers the event.
@@ -283,13 +252,8 @@ impl TestWindow {
             platform.restore_cursor_visibility();
         }
         lock.track_input(&event);
-        let Some(mut callback) = lock.input_callback.take() else {
-            return false;
-        };
         drop(lock);
-        let result = callback(event);
-        self.0.lock().input_callback = Some(callback);
-        !result.propagate
+        self.callbacks().dispatch_input(event)
     }
 }
 
@@ -304,22 +268,17 @@ impl TestWindow {
     }
 
     pub(crate) fn simulate_close(&self) {
-        let callback = self.0.lock().close_callback.take();
+        let callback = self.callbacks().close.take();
         if let Some(callback) = callback {
             callback();
         }
     }
 
     pub(crate) fn simulate_insets_change(&self, insets: WindowInsets) {
-        let callback = {
-            let mut state = self.0.lock();
-            state.insets = insets.clone();
-            state.insets_callback.take()
-        };
-        if let Some(mut callback) = callback {
-            callback(insets);
-            self.0.lock().insets_callback = Some(callback);
-        }
+        self.0.lock().insets = insets.clone();
+        self.callbacks()
+            .insets_changed
+            .with(|callback| callback(insets));
     }
 
     pub(crate) fn virtual_keyboard_requests(&self) -> usize {
@@ -351,44 +310,35 @@ impl TestWindow {
 
     /// Asks the window which native view a mouse event at `position` reaches.
     pub(crate) fn hit_test_native_view(&self, position: Point<Pixels>) -> Option<NativeViewId> {
-        let mut callback = self.0.lock().hit_test_native_view_callback.take()?;
-        let id = callback(position);
-        self.0.lock().hit_test_native_view_callback = Some(callback);
-        id
+        let callbacks = self.callbacks();
+        callbacks
+            .hit_test_native_view
+            .with(|callback| callback(position))?
     }
 
     /// Acts as if the user pressed a key while a native view had keyboard input,
     /// and returns whether the window used the key before the view saw it.
     pub(crate) fn simulate_key_down_before_native_view(&self, event: KeyDownEvent) -> bool {
-        let Some(mut callback) = self.0.lock().key_down_before_native_view_callback.take() else {
-            return false;
-        };
-        let handled = callback(event);
-        self.0.lock().key_down_before_native_view_callback = Some(callback);
-        handled
+        let callbacks = self.callbacks();
+        callbacks
+            .key_down_before_native_view
+            .with(|callback| callback(event))
+            .unwrap_or(false)
     }
 
     /// Acts as if the user moved keyboard input to a native view through the platform.
     pub(crate) fn simulate_native_view_focused(&self, id: NativeViewId) {
-        let mut lock = self.0.lock();
-        lock.focused_native_view = Some(id);
-        let Some(mut callback) = lock.native_view_focused_callback.take() else {
-            return;
-        };
-        drop(lock);
-        callback(id);
-        self.0.lock().native_view_focused_callback = Some(callback);
+        self.0.lock().focused_native_view = Some(id);
+        self.callbacks()
+            .native_view_focused
+            .with(|callback| callback(id));
     }
 
     pub(crate) fn simulate_appearance_change(&self, appearance: WindowAppearance) {
-        let mut lock = self.0.lock();
-        lock.appearance = appearance;
-        let Some(mut callback) = lock.appearance_change_callback.take() else {
-            return;
-        };
-        drop(lock);
-        callback();
-        self.0.lock().appearance_change_callback = Some(callback);
+        self.0.lock().appearance = appearance;
+        self.callbacks()
+            .appearance_changed
+            .with(|callback| callback());
     }
 
     /// Returns how many times this window's frame waker has been invoked.
@@ -398,10 +348,10 @@ impl TestWindow {
 
     /// Returns the window control under the pointer using the platform hit-test callback.
     pub(crate) fn simulate_window_control_hit_test(&self) -> Option<WindowControlArea> {
-        let mut callback = self.0.lock().hit_test_window_control_callback.take()?;
-        let area = callback();
-        self.0.lock().hit_test_window_control_callback = Some(callback);
-        area
+        let callbacks = self.callbacks();
+        callbacks
+            .hit_test_window_control
+            .with(|callback| callback())?
     }
 
     pub(crate) fn external_drag_files(&self) -> Vec<(PathBuf, bool)> {

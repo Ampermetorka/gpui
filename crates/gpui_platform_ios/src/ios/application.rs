@@ -1,5 +1,5 @@
-use super::{CallbackSlot, platform::IosPlatformState, window::IosWindowState};
-use gpui::{AppLifecyclePhase, WindowVisibility};
+use super::{platform::IosPlatformState, window::IosWindowState};
+use gpui::{AppLifecyclePhase, CallbackSlot, WindowVisibility};
 use gpui_platform_apple::main_thread_marker;
 use objc2::{
     ClassType, DefinedClass, MainThreadOnly, Message, define_class, extern_class, extern_methods,
@@ -63,7 +63,7 @@ pub(super) fn run(platform: &Rc<IosPlatformState>, on_finish_launching: Box<dyn 
     platform
         .application
         .finish_launching
-        .set(on_finish_launching);
+        .set(Some(on_finish_launching));
     // UIKit can restore a scene delegate by class name without asking for a new configuration.
     SceneDelegate::class();
     let delegate_class = NSString::from_class(AppDelegate::class());
@@ -420,10 +420,10 @@ mod tests {
 
         let state = IosApplicationState::default();
         let received = Rc::new(RefCell::new(Vec::new()));
-        state.open_urls.set(Box::new({
+        state.open_urls.set(Some(Box::new({
             let received = received.clone();
             move |urls| received.borrow_mut().extend(urls)
-        }));
+        })));
         let url_string = "https://example.com/thread/123?source=link#selection";
         let url = NSURL::URLWithString(&NSString::from_str(url_string)).expect("test URL is valid");
         let activity = NSUserActivity::initWithActivityType(NSUserActivity::alloc(), unsafe {
@@ -449,14 +449,18 @@ mod tests {
     fn launch_callback_runs_once_and_can_register_callbacks() {
         let state = Rc::new(IosApplicationState::default());
         let launches = Rc::new(Cell::new(0));
-        state.finish_launching.set(Box::new({
+        state.finish_launching.set(Some(Box::new({
             let state = Rc::downgrade(&state);
             let launches = launches.clone();
             move || {
                 launches.set(launches.get() + 1);
-                state.upgrade().unwrap().memory_warning.set(Box::new(|| {}));
+                state
+                    .upgrade()
+                    .unwrap()
+                    .memory_warning
+                    .set(Some(Box::new(|| {})));
             }
-        }));
+        })));
         state.finish_launching();
         state.finish_launching();
         assert_eq!(launches.get(), 1);
@@ -467,17 +471,17 @@ mod tests {
     fn lifecycle_callback_replacement_survives_dispatch() {
         let state = Rc::new(IosApplicationState::default());
         let events = Rc::new(RefCell::new(Vec::new()));
-        state.app_lifecycle.set(Box::new({
+        state.app_lifecycle.set(Some(Box::new({
             let state = Rc::downgrade(&state);
             let events = events.clone();
             move |phase| {
                 events.borrow_mut().push((0, phase));
-                state.upgrade().unwrap().app_lifecycle.set(Box::new({
+                state.upgrade().unwrap().app_lifecycle.set(Some(Box::new({
                     let events = events.clone();
                     move |phase| events.borrow_mut().push((1, phase))
-                }));
+                })));
             }
-        }));
+        })));
         state.notify_app_lifecycle(AppLifecyclePhase::Foreground);
         state.notify_app_lifecycle(AppLifecyclePhase::Active);
         assert_eq!(
@@ -493,14 +497,14 @@ mod tests {
     fn memory_warning_callback_is_restored_after_dispatch() {
         let state = Rc::new(IosApplicationState::default());
         let warnings = Rc::new(Cell::new(0));
-        state.memory_warning.set(Box::new({
+        state.memory_warning.set(Some(Box::new({
             let state = Rc::downgrade(&state);
             let warnings = warnings.clone();
             move || {
                 warnings.set(warnings.get() + 1);
-                state.upgrade().unwrap().quit.set(Box::new(|| {}));
+                state.upgrade().unwrap().quit.set(Some(Box::new(|| {})));
             }
-        }));
+        })));
         state.notify_memory_warning();
         state.notify_memory_warning();
         assert_eq!(warnings.get(), 2);
@@ -511,16 +515,16 @@ mod tests {
     fn lifecycle_removal_survives_reentrant_dispatch() {
         let state = Rc::new(IosApplicationState::default());
         let events = Rc::new(RefCell::new(Vec::new()));
-        state.app_lifecycle.set(Box::new({
+        state.app_lifecycle.set(Some(Box::new({
             let state = Rc::downgrade(&state);
             let events = events.clone();
             move |phase| {
                 events.borrow_mut().push(phase);
                 let state = state.upgrade().unwrap();
-                state.app_lifecycle.take();
+                state.app_lifecycle.set(None);
                 state.notify_app_lifecycle(AppLifecyclePhase::Inactive);
             }
-        }));
+        })));
         state.notify_app_lifecycle(AppLifecyclePhase::Disconnected);
         state.notify_app_lifecycle(AppLifecyclePhase::Foreground);
         assert_eq!(*events.borrow(), [AppLifecyclePhase::Disconnected]);
@@ -531,10 +535,10 @@ mod tests {
         let first = IosApplicationState::default();
         let second = IosApplicationState::default();
         let warnings = Rc::new(Cell::new(0));
-        first.memory_warning.set(Box::new({
+        first.memory_warning.set(Some(Box::new({
             let warnings = warnings.clone();
             move || warnings.set(warnings.get() + 1)
-        }));
+        })));
         second.notify_memory_warning();
         assert_eq!(warnings.get(), 0);
         first.notify_memory_warning();

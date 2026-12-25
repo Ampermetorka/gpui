@@ -3,6 +3,7 @@ mod deprecated;
 mod keyboard;
 mod keystroke;
 mod platform_info;
+mod window_callbacks;
 
 cfg_select! {
     all(any(target_os = "linux", target_os = "freebsd"), feature = "x11") => {
@@ -78,6 +79,7 @@ pub use test::{TestPlatform, TestWindow};
 pub use threaded_dispatcher::ThreadedDispatcher;
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "test-support")))]
 pub use visual_test::VisualTestPlatform;
+pub use window_callbacks::{CallbackSlot, WindowCallbacks};
 
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, AtlasTextureId, AtlasTextureKind, AtlasTile,
@@ -1575,23 +1577,47 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
         None
     }
-    fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>);
-    fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>);
-    fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>);
+    /// Returns where the window keeps the callbacks that the methods below register.
+    fn callbacks(&self) -> Rc<WindowCallbacks>;
+    fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
+        self.callbacks().request_frame.set(Some(callback));
+    }
+    fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
+        self.callbacks().input.set(Some(callback));
+    }
+    fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
+        self.callbacks().active_status_change.set(Some(callback));
+    }
     /// Registers the callback invoked when [`Self::visibility`] changes. Only
     /// transitions are reported; the callback runs on the main thread outside
     /// of any window update.
-    fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>);
-    fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>);
-    fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>);
-    fn on_moved(&self, callback: Box<dyn FnMut()>);
+    fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>) {
+        self.callbacks().visibility_change.set(Some(callback));
+    }
+    fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
+        self.callbacks().hover_status_change.set(Some(callback));
+    }
+    fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
+        self.callbacks().resize.set(Some(callback));
+    }
+    fn on_moved(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().moved.set(Some(callback));
+    }
     /// Registers the callback invoked when the window moves to another
     /// display. Calls may be spurious. The callback runs on the main thread
     /// outside of any window update.
-    fn on_display_changed(&self, callback: Box<dyn FnMut()>);
-    fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>);
-    fn on_close(&self, callback: Box<dyn FnOnce()>);
-    fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
+    fn on_display_changed(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().display_changed.set(Some(callback));
+    }
+    fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
+        self.callbacks().should_close.set(Some(callback));
+    }
+    fn on_close(&self, callback: Box<dyn FnOnce()>) {
+        self.callbacks().close.set(Some(callback));
+    }
+    fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().appearance_changed.set(Some(callback));
+    }
 
     fn draw(&self, scene: &Scene) -> DrawOutcome;
     /// Draws a rebuilt scene that doesn't have to be presented for its own sake. A platform
@@ -1628,8 +1654,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Registers the callback that identifies the window control under the pointer.
     fn on_hit_test_window_control(
         &self,
-        _callback: Box<dyn FnMut() -> Option<crate::WindowControlArea>>,
+        callback: Box<dyn FnMut() -> Option<crate::WindowControlArea>>,
     ) {
+        self.callbacks().hit_test_window_control.set(Some(callback));
     }
     fn start_window_move(&self) {}
     fn start_window_resize(&self, _edge: ResizeEdge) {}
@@ -1675,12 +1702,15 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// position belongs to a native view instead of the window's content.
     fn on_hit_test_native_view(
         &self,
-        _callback: Box<dyn FnMut(Point<Pixels>) -> Option<crate::NativeViewId>>,
+        callback: Box<dyn FnMut(Point<Pixels>) -> Option<crate::NativeViewId>>,
     ) {
+        self.callbacks().hit_test_native_view.set(Some(callback));
     }
     /// Registers the callback invoked when the user moves keyboard input to
     /// a native view through the platform, such as by clicking in it.
-    fn on_native_view_focused(&self, _callback: Box<dyn FnMut(crate::NativeViewId)>) {}
+    fn on_native_view_focused(&self, callback: Box<dyn FnMut(crate::NativeViewId)>) {
+        self.callbacks().native_view_focused.set(Some(callback));
+    }
     /// Registers the callback offered each key press before the native view
     /// that has keyboard input, which returns whether it used the key.
     ///
@@ -1688,8 +1718,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// view doesn't use either arrive afterwards as ordinary input.
     fn on_key_down_before_native_view(
         &self,
-        _callback: Box<dyn FnMut(crate::KeyDownEvent) -> bool>,
+        callback: Box<dyn FnMut(crate::KeyDownEvent) -> bool>,
     ) {
+        self.callbacks()
+            .key_down_before_native_view
+            .set(Some(callback));
     }
 
     fn can_preview_files(&self) -> bool {
@@ -1705,7 +1738,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn window_decorations(&self) -> Decorations {
         Decorations::Server
     }
-    fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_button_layout_changed(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().button_layout_changed.set(Some(callback));
+    }
     fn set_client_inset(&self, _inset: Pixels) {}
     fn set_app_id(&mut self, _app_id: &str) {}
     fn set_input_region(&self, _region: Option<&[Bounds<Pixels>]>) {}
@@ -1721,7 +1756,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Contract: fires continuously during animated transitions (Android
     /// `WindowInsetsAnimation` progress; on iOS the platform interpolates
     /// the keyboard animation curve on frame ticks) and is exact at rest.
-    fn on_insets_changed(&self, _callback: Box<dyn FnMut(WindowInsets)>) {}
+    fn on_insets_changed(&self, callback: Box<dyn FnMut(WindowInsets)>) {
+        self.callbacks().insets_changed.set(Some(callback));
+    }
 
     /// Requests that the soft keyboard be shown.
     fn show_soft_keyboard(&self) {}
@@ -1758,7 +1795,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     ///
     /// This requests a frame; backends can sample the new viewport and safe-area
     /// geometry in `prepare_frame` rather than updating it inside the callback.
-    fn on_visual_viewport_changed(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_visual_viewport_changed(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().visual_viewport_changed.set(Some(callback));
+    }
     /// Samples platform geometry before a draw, returning whether view caches must be invalidated.
     ///
     /// Geometry getters must remain consistent throughout the ensuing draw.
@@ -1789,15 +1828,25 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     #[cfg(target_os = "macos")]
     fn tab_bar_visible(&self) -> bool;
     #[cfg(target_os = "macos")]
-    fn on_move_tab_to_new_window(&self, callback: Box<dyn FnMut()>);
+    fn on_move_tab_to_new_window(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().move_tab_to_new_window.set(Some(callback));
+    }
     #[cfg(target_os = "macos")]
-    fn on_merge_all_windows(&self, callback: Box<dyn FnMut()>);
+    fn on_merge_all_windows(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().merge_all_windows.set(Some(callback));
+    }
     #[cfg(target_os = "macos")]
-    fn on_select_previous_tab(&self, callback: Box<dyn FnMut()>);
+    fn on_select_previous_tab(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().select_previous_tab.set(Some(callback));
+    }
     #[cfg(target_os = "macos")]
-    fn on_select_next_tab(&self, callback: Box<dyn FnMut()>);
+    fn on_select_next_tab(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().select_next_tab.set(Some(callback));
+    }
     #[cfg(target_os = "macos")]
-    fn on_toggle_tab_bar(&self, callback: Box<dyn FnMut()>);
+    fn on_toggle_tab_bar(&self, callback: Box<dyn FnMut()>) {
+        self.callbacks().toggle_tab_bar.set(Some(callback));
+    }
     #[cfg(target_os = "macos")]
     fn merge_all_windows(&self);
     #[cfg(target_os = "macos")]

@@ -5435,6 +5435,7 @@ const _: () = {
     const {
         assert!(size_of::<std::cell::OnceCell<WrapPlan>>() == 16);
     }
+    #[cfg(target_pointer_width = "64")]
     const {
         assert!(size_of::<CachedLine>() == 32);
     }

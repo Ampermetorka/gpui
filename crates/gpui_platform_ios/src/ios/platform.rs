@@ -8,8 +8,8 @@
 //! - Touch-based input instead of mouse
 //! - System keyboard handling differs significantly
 
-use super::{CallbackSlot, application::IosApplicationState, pasteboard};
 use super::{IosDisplay, IosWindow};
+use super::{application::IosApplicationState, pasteboard};
 use anyhow::anyhow;
 use block2::RcBlock;
 use futures::{
@@ -17,7 +17,7 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    AnyWindowHandle, AppLifecyclePhase, ClipboardItem, ClipboardKind, CursorStyle,
+    AnyWindowHandle, AppLifecyclePhase, CallbackSlot, ClipboardItem, ClipboardKind, CursorStyle,
     ForegroundExecutor, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
     PlatformTextSystem, PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance,
     WindowParams,
@@ -190,7 +190,7 @@ impl Platform for IosPlatform {
     }
 
     fn on_displays_changed(&self, callback: Box<dyn FnMut()>) {
-        self.0.displays_changed_callback.set(callback);
+        self.0.displays_changed_callback.set(Some(callback));
     }
 
     fn foreground_executor(&self) -> ForegroundExecutor {
@@ -296,7 +296,7 @@ impl Platform for IosPlatform {
     }
 
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
-        self.0.application.open_urls.set(callback);
+        self.0.application.open_urls.set(Some(callback));
     }
 
     fn register_url_scheme(&self, _url: &str) -> Task<Result<()>> {
@@ -342,10 +342,10 @@ impl Platform for IosPlatform {
     }
 
     fn on_quit(&self, mut callback: Box<dyn FnMut() -> bool>) {
-        self.0.application.quit.set(Box::new(move || {
+        self.0.application.quit.set(Some(Box::new(move || {
             // UIKit's termination notification cannot be vetoed.
             callback();
-        }));
+        })));
     }
 
     fn on_reopen(&self, _callback: Box<dyn FnMut()>) {
@@ -363,11 +363,11 @@ impl Platform for IosPlatform {
     }
 
     fn on_app_lifecycle(&self, callback: Box<dyn FnMut(AppLifecyclePhase)>) {
-        self.0.application.app_lifecycle.set(callback);
+        self.0.application.app_lifecycle.set(Some(callback));
     }
 
     fn on_memory_warning(&self, callback: Box<dyn FnMut()>) {
-        self.0.application.memory_warning.set(callback);
+        self.0.application.memory_warning.set(Some(callback));
     }
 
     fn app_path(&self) -> Result<PathBuf> {

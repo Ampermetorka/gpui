@@ -5,11 +5,11 @@
 //! frame callbacks. This lets command-line tools drive real `Window`-based code paths.
 
 use crate::{
-    Bounds, Capslock, DispatchEventResult, DisplayId, DrawOutcome, ForegroundExecutor,
-    FrameRequestSource, GpuSpecs, HeadlessAtlas, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
-    RequestFrameOptions, Scene, Size, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowParams, WindowVisibility,
+    Bounds, Capslock, DisplayId, DrawOutcome, ForegroundExecutor, FrameRequestSource, GpuSpecs,
+    HeadlessAtlas, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInputHandler,
+    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, Scene, Size,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowCallbacks, WindowParams,
+    WindowVisibility,
 };
 use futures::channel::oneshot;
 use gpui_scheduler::Instant;
@@ -68,9 +68,7 @@ impl HeadlessWindows {
                 input_handler: None,
                 frame_scheduled: false,
                 last_frame: None,
-                on_request_frame: None,
-                on_resize: None,
-                on_moved: None,
+                callbacks: Rc::default(),
             })),
             _lease: self.lease.clone(),
         })
@@ -94,24 +92,7 @@ struct HeadlessWindowState {
     input_handler: Option<PlatformInputHandler>,
     frame_scheduled: bool,
     last_frame: Option<Instant>,
-    on_request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
-    on_resize: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
-    on_moved: Option<Box<dyn FnMut()>>,
-}
-
-type CallbackSlot<F> = fn(&mut HeadlessWindowState) -> &mut Option<Box<F>>;
-
-/// Runs a callback without borrowing the state, since it can call back into the window.
-fn with_callback<F: ?Sized>(
-    state: &RefCell<HeadlessWindowState>,
-    slot: CallbackSlot<F>,
-    call: impl FnOnce(&mut F),
-) {
-    let callback = slot(&mut state.borrow_mut()).take();
-    if let Some(mut callback) = callback {
-        call(&mut callback);
-        slot(&mut state.borrow_mut()).get_or_insert(callback);
-    }
+    callbacks: Rc<WindowCallbacks>,
 }
 
 /// Delivers one frame, no sooner than [`FRAME_INTERVAL`] after the last. Does nothing if a frame
@@ -140,21 +121,18 @@ fn schedule_frame(executor: &ForegroundExecutor, window: &Weak<RefCell<HeadlessW
             let Some(state) = window.upgrade() else {
                 return;
             };
-            {
+            let callbacks = {
                 let mut state = state.borrow_mut();
                 state.frame_scheduled = false;
                 state.last_frame = Some(background.now());
-            }
-            with_callback(
-                &state,
-                |state| &mut state.on_request_frame,
-                |callback| {
-                    callback(RequestFrameOptions {
-                        signal_source: FrameRequestSource::LocalSchedule,
-                        ..Default::default()
-                    })
-                },
-            );
+                state.callbacks.clone()
+            };
+            callbacks.request_frame.with(|callback| {
+                callback(RequestFrameOptions {
+                    signal_source: FrameRequestSource::LocalSchedule,
+                    ..Default::default()
+                })
+            });
         })
         .detach();
 }
@@ -174,11 +152,11 @@ impl HeadlessWindow {
         if previous.size != bounds.size {
             self.report_resize();
         } else if previous.origin != bounds.origin {
-            let state = Rc::downgrade(&self.state);
+            let callbacks = Rc::downgrade(&self.callbacks());
             self.foreground_executor
                 .spawn(async move {
-                    if let Some(state) = state.upgrade() {
-                        with_callback(&state, |state| &mut state.on_moved, |callback| callback());
+                    if let Some(callbacks) = callbacks.upgrade() {
+                        callbacks.moved.with(|callback| callback());
                     }
                 })
                 .detach();
@@ -191,12 +169,16 @@ impl HeadlessWindow {
         self.foreground_executor
             .spawn(async move {
                 if let Some(state) = state.upgrade() {
-                    let size = state.borrow().window_bounds.get_bounds().size;
-                    with_callback(
-                        &state,
-                        |state| &mut state.on_resize,
-                        |callback| callback(size, scale_factor),
-                    );
+                    let (size, callbacks) = {
+                        let state = state.borrow();
+                        (
+                            state.window_bounds.get_bounds().size,
+                            state.callbacks.clone(),
+                        )
+                    };
+                    callbacks
+                        .resize
+                        .with(|callback| callback(size, scale_factor));
                 }
             })
             .detach();
@@ -380,34 +362,11 @@ impl PlatformWindow for HeadlessWindow {
         schedule_frame(&self.foreground_executor, &Rc::downgrade(&self.state));
     }
 
-    fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
-        self.state.borrow_mut().on_request_frame = Some(callback);
+    // No user or window manager acts on a headless window, so it only calls back for frames, sizes
+    // and moves.
+    fn callbacks(&self) -> Rc<WindowCallbacks> {
+        self.state.borrow().callbacks.clone()
     }
-
-    fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
-        self.state.borrow_mut().on_resize = Some(callback);
-    }
-
-    fn on_moved(&self, callback: Box<dyn FnMut()>) {
-        self.state.borrow_mut().on_moved = Some(callback);
-    }
-
-    // No user or window manager acts on a headless window, so nothing drives these callbacks.
-    fn on_input(&self, _callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {}
-
-    fn on_active_status_change(&self, _callback: Box<dyn FnMut(bool)>) {}
-
-    fn on_visibility_change(&self, _callback: Box<dyn FnMut(WindowVisibility)>) {}
-
-    fn on_hover_status_change(&self, _callback: Box<dyn FnMut(bool)>) {}
-
-    fn on_display_changed(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn on_should_close(&self, _callback: Box<dyn FnMut() -> bool>) {}
-
-    fn on_close(&self, _callback: Box<dyn FnOnce()>) {}
-
-    fn on_appearance_changed(&self, _callback: Box<dyn FnMut()>) {}
 
     fn draw(&self, _scene: &Scene) -> DrawOutcome {
         DrawOutcome::Presented
@@ -456,21 +415,6 @@ impl PlatformWindow for HeadlessWindow {
     fn tab_bar_visible(&self) -> bool {
         false
     }
-
-    #[cfg(target_os = "macos")]
-    fn on_move_tab_to_new_window(&self, _callback: Box<dyn FnMut()>) {}
-
-    #[cfg(target_os = "macos")]
-    fn on_merge_all_windows(&self, _callback: Box<dyn FnMut()>) {}
-
-    #[cfg(target_os = "macos")]
-    fn on_select_previous_tab(&self, _callback: Box<dyn FnMut()>) {}
-
-    #[cfg(target_os = "macos")]
-    fn on_select_next_tab(&self, _callback: Box<dyn FnMut()>) {}
-
-    #[cfg(target_os = "macos")]
-    fn on_toggle_tab_bar(&self, _callback: Box<dyn FnMut()>) {}
 
     #[cfg(target_os = "macos")]
     fn merge_all_windows(&self) {}

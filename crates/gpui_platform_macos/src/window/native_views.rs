@@ -15,7 +15,7 @@ use super::{
 };
 use crate::events::platform_input_from_native;
 use gpui::{
-    Bounds, KeyDownEvent, NativeViewId, Pixels, PlatformInput, Point, Rgba, ScaledPixels, Scene,
+    Bounds, KeyDownEvent, NativeViewId, PlatformInput, Rgba, ScaledPixels, Scene,
     WindowBackgroundAppearance,
 };
 use objc2::{
@@ -34,8 +34,6 @@ use std::{
     rc::{Rc, Weak},
     sync::OnceLock,
 };
-
-type HitTestCallback = Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>;
 
 #[derive(Default)]
 pub(super) struct NativeViews {
@@ -82,9 +80,6 @@ pub(super) struct NativeViews {
     stacking: Vec<NativeViewId>,
     /// The color the window was last given behind its native views.
     pub(super) background: Option<Rgba>,
-    pub(super) hit_test_callback: Option<HitTestCallback>,
-    pub(super) focused_callback: Option<Box<dyn FnMut(NativeViewId)>>,
-    pub(super) key_down_before_callback: Option<Box<dyn FnMut(KeyDownEvent) -> bool>>,
 }
 
 struct AttachedView {
@@ -809,15 +804,15 @@ fn hit_test_native_view(
     position_in_window: impl FnOnce() -> Option<NSPoint>,
 ) -> Option<NativeViewId> {
     // AppKit can hit-test while the state is locked for another call into it.
-    let mut lock = window_state.try_lock()?;
+    let lock = window_state.try_lock()?;
     let position_in_window = lock.native_views.hit_test_position(position_in_window)?;
     let position = convert_mouse_position(position_in_window, lock.content_size().height);
-    let mut callback = lock.native_views.hit_test_callback.take()?;
+    let callbacks = lock.callbacks.clone();
     drop(lock);
-    let id = callback(position);
-    let mut lock = window_state.lock();
-    lock.native_views.hit_test_callback = Some(callback);
-    id.filter(|id| lock.native_views.shown(*id).is_some())
+    let id = callbacks
+        .hit_test_native_view
+        .with(|callback| callback(position))?;
+    id.filter(|id| window_state.lock().native_views.shown(*id).is_some())
 }
 
 /// Lets mouse events that GPUI routes to a native view fall through to it.
@@ -1110,11 +1105,10 @@ extern "C" fn make_first_responder(this: &AnyObject, _: Sel, responder: *mut Any
                 took_input
             };
             if took_input && focused.is_none_or(|focused| focused.id != requested) {
-                let callback = window_state.lock().native_views.focused_callback.take();
-                if let Some(mut callback) = callback {
-                    callback(requested);
-                    window_state.lock().native_views.focused_callback = Some(callback);
-                }
+                let callbacks = window_state.lock().callbacks.clone();
+                callbacks
+                    .native_view_focused
+                    .with(|callback| callback(requested));
             }
         }
         // GPUI records a view that took keyboard input as focused when it follows.
@@ -1229,17 +1223,11 @@ fn offer_key_down_before_native_view(
     window_state: &Rc<Mutex<MacWindowState>>,
     key_down: KeyDownEvent,
 ) -> bool {
-    let Some(mut callback) = window_state
-        .lock()
-        .native_views
-        .key_down_before_callback
-        .take()
-    else {
-        return false;
-    };
-    let handled = callback(key_down);
-    window_state.lock().native_views.key_down_before_callback = Some(callback);
-    handled
+    let callbacks = window_state.lock().callbacks.clone();
+    callbacks
+        .key_down_before_native_view
+        .with(|callback| callback(key_down))
+        .unwrap_or(false)
 }
 
 /// Dispatches a key press that no native view used, and returns whether GPUI used it.
@@ -1252,23 +1240,18 @@ fn pass_key_down_to_gpui(window_state: &Rc<Mutex<MacWindowState>>, key_down: Key
 
 /// Dispatches input in GPUI, and returns whether GPUI used it.
 fn pass_input_to_gpui(window_state: &Rc<Mutex<MacWindowState>>, input: PlatformInput) -> bool {
-    let Some(mut callback) = window_state.lock().event_callback.take() else {
-        return false;
-    };
-    let handled = !callback(input).propagate;
-    window_state.lock().event_callback = Some(callback);
-    handled
+    let callbacks = window_state.lock().callbacks.clone();
+    callbacks.dispatch_input(input)
 }
 
 /// Dispatches a mouse press over a native view in GPUI, and returns whether an
 /// element in front of the view kept it from the view.
 fn gpui_keeps_press(window_state: &Rc<Mutex<MacWindowState>>, mouse_down: PlatformInput) -> bool {
-    let Some(mut callback) = window_state.lock().event_callback.take() else {
-        return false;
-    };
-    let result = callback(mouse_down);
-    window_state.lock().event_callback = Some(callback);
-    !result.propagate || result.default_prevented
+    let callbacks = window_state.lock().callbacks.clone();
+    callbacks
+        .input
+        .with(|callback| callback(mouse_down))
+        .is_some_and(|result| !result.propagate || result.default_prevented)
 }
 
 /// Lets the native view with keyboard input perform a key equivalent before GPUI.

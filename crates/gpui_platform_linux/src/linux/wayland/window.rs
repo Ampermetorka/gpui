@@ -46,30 +46,14 @@ use gpui::{
     GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
     RequestFrameOptions, ResizeEdge, Scene, Size, Task, Tiling, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowKind,
-    WindowParams, WindowVisibility,
+    WindowBackgroundAppearance, WindowBounds, WindowCallbacks, WindowControls, WindowDecorations,
+    WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     point,
     popup::PopupOptions,
     px, size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuSurfaceConfig, wgpu};
-
-#[derive(Default)]
-pub(crate) struct Callbacks {
-    request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
-    input: Option<Box<dyn FnMut(gpui::PlatformInput) -> gpui::DispatchEventResult>>,
-    active_status_change: Option<Box<dyn FnMut(bool)>>,
-    visibility_change: Option<Box<dyn FnMut(WindowVisibility)>>,
-    hover_status_change: Option<Box<dyn FnMut(bool)>>,
-    resize: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
-    moved: Option<Box<dyn FnMut()>>,
-    display_changed: Option<Box<dyn FnMut()>>,
-    should_close: Option<Box<dyn FnMut() -> bool>>,
-    close: Option<Box<dyn FnOnce()>>,
-    appearance_changed: Option<Box<dyn FnMut()>>,
-    button_layout_changed: Option<Box<dyn FnMut()>>,
-}
 
 /// The longest string in a request, in bytes. A longer message than 4096 bytes ends the connection,
 /// and with it the app. The string shares it with a header and the other arguments.
@@ -774,7 +758,7 @@ impl WaylandSurfaceState {
 #[derive(Clone)]
 pub(crate) struct WaylandWindowStatePtr {
     state: Rc<RefCell<WaylandWindowState>>,
-    callbacks: Rc<RefCell<Callbacks>>,
+    callbacks: Rc<WindowCallbacks>,
     input_handler: Rc<InputHandlerSlot>,
     frame_loop: Rc<Cell<FrameLoop>>,
     frame_ping: Ping,
@@ -1349,7 +1333,7 @@ impl WaylandWindow {
                 params,
                 parent,
             )?)),
-            callbacks: Rc::new(RefCell::new(Callbacks::default())),
+            callbacks: Rc::default(),
             input_handler: Rc::new(InputHandlerSlot::default()),
             frame_loop: Rc::new(Cell::new(frame_loop)),
             frame_ping,
@@ -1547,23 +1531,20 @@ impl WaylandWindowStatePtr {
             )
         };
 
-        let callback = self.callbacks.borrow_mut().request_frame.take();
-        let Some(mut request_frame_callback) = callback else {
+        let requested = self.callbacks.request_frame.with(|callback| {
+            callback(RequestFrameOptions {
+                bypass_inactive_throttling: false,
+                force_render,
+                require_presentation,
+                signal_at,
+                signal_source,
+            })
+        });
+        if requested.is_none() {
             self.state.borrow_mut().resize_throttle = false;
             self.frame_loop.set(FrameLoop::Parked);
             return;
-        };
-        request_frame_callback(RequestFrameOptions {
-            bypass_inactive_throttling: false,
-            force_render,
-            require_presentation,
-            signal_at,
-            signal_source,
-        });
-        self.callbacks
-            .borrow_mut()
-            .request_frame
-            .get_or_insert(request_frame_callback);
+        }
         self.update_ime_enabled();
 
         self.complete_frame();
@@ -1900,11 +1881,7 @@ impl WaylandWindowStatePtr {
             }
             // Same-size mode changes skip the resize callback, so report them as a move.
             if mode_changed && !resized && !fullscreen_changed {
-                let callback = self.callbacks.borrow_mut().moved.take();
-                if let Some(mut fun) = callback {
-                    fun();
-                    self.callbacks.borrow_mut().moved = Some(fun);
-                }
+                self.callbacks.moved.with(|callback| callback());
             }
         }
 
@@ -1951,14 +1928,9 @@ impl WaylandWindowStatePtr {
                     state.window_controls = window_controls;
 
                     drop(state);
-                    let callback = self.callbacks.borrow_mut().appearance_changed.take();
-                    if let Some(mut appearance_changed) = callback {
-                        appearance_changed();
-                        self.callbacks
-                            .borrow_mut()
-                            .appearance_changed
-                            .get_or_insert(appearance_changed);
-                    }
+                    self.callbacks
+                        .appearance_changed
+                        .with(|callback| callback());
                 }
             }
             let configure = {
@@ -1991,26 +1963,16 @@ impl WaylandWindowStatePtr {
             match mode {
                 WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ServerSide) => {
                     self.state.borrow_mut().decorations = WindowDecorations::Server;
-                    let callback = self.callbacks.borrow_mut().appearance_changed.take();
-                    if let Some(mut fun) = callback {
-                        fun();
-                        self.callbacks
-                            .borrow_mut()
-                            .appearance_changed
-                            .get_or_insert(fun);
-                    }
+                    self.callbacks
+                        .appearance_changed
+                        .with(|callback| callback());
                 }
                 WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ClientSide) => {
                     self.state.borrow_mut().decorations = WindowDecorations::Client;
                     // Update background to be transparent
-                    let callback = self.callbacks.borrow_mut().appearance_changed.take();
-                    if let Some(mut fun) = callback {
-                        fun();
-                        self.callbacks
-                            .borrow_mut()
-                            .appearance_changed
-                            .get_or_insert(fun);
-                    }
+                    self.callbacks
+                        .appearance_changed
+                        .with(|callback| callback());
                 }
                 WEnum::Value(_) => {
                     log::warn!("Unknown decoration mode");
@@ -2060,20 +2022,11 @@ impl WaylandWindowStatePtr {
                 false
             }
             xdg_toplevel::Event::Close => {
-                let callback = self.callbacks.borrow_mut().should_close.take();
-                if let Some(mut should_close) = callback {
-                    let result = (should_close)();
-                    self.callbacks
-                        .borrow_mut()
-                        .should_close
-                        .get_or_insert(should_close);
-                    if result {
-                        self.close();
-                    }
-                    result
-                } else {
-                    true
+                let should_close = self.callbacks.should_close.with(|callback| callback());
+                if should_close == Some(true) {
+                    self.close();
                 }
+                should_close.unwrap_or(true)
             }
             xdg_toplevel::Event::WmCapabilities { capabilities } => {
                 let mut window_controls = WindowControls {
@@ -2324,7 +2277,7 @@ impl WaylandWindowStatePtr {
             (state.bounds.size, state.scale)
         };
 
-        Self::dispatch_resize(&self.callbacks, size, scale);
+        self.callbacks.resize.with(|callback| callback(size, scale));
 
         let state = self.state.borrow_mut();
         if let Some(viewport) = &state.viewport {
@@ -2335,20 +2288,12 @@ impl WaylandWindowStatePtr {
         update_window(state);
     }
 
-    fn dispatch_resize(callbacks: &RefCell<Callbacks>, size: Size<Pixels>, scale: f32) {
-        let callback = callbacks.borrow_mut().resize.take();
-        if let Some(mut fun) = callback {
-            fun(size, scale);
-            callbacks.borrow_mut().resize.get_or_insert(fun);
-        }
-    }
-
     fn notify_resize(&self) {
         let (size, scale) = {
             let state = self.state.borrow();
             (state.bounds.size, state.scale)
         };
-        Self::dispatch_resize(&self.callbacks, size, scale);
+        self.callbacks.resize.with(|callback| callback(size, scale));
     }
 
     /// Lets the buffers be larger than a window that is being resized. The viewport then shows a
@@ -2418,9 +2363,8 @@ impl WaylandWindowStatePtr {
                 }
             }
         }
-        let callback = self.callbacks.borrow_mut().close.take();
-        if let Some(fun) = callback {
-            fun();
+        if let Some(callback) = self.callbacks.close.take() {
+            callback();
         }
     }
 
@@ -2441,13 +2385,8 @@ impl WaylandWindowStatePtr {
             }
             _ => return,
         };
-        let callback = self.callbacks.borrow_mut().input.take();
-        if let Some(mut fun) = callback {
-            let result = fun(input.clone());
-            self.callbacks.borrow_mut().input.get_or_insert(fun);
-            if !result.propagate {
-                return;
-            }
+        if self.callbacks.dispatch_input(input.clone()) {
+            return;
         }
         if let PlatformInput::KeyDown(event) = input
             && event.keystroke.modifiers.is_subset_of(&Modifiers::shift())
@@ -2467,34 +2406,20 @@ impl WaylandWindowStatePtr {
             state.active = focus;
             state.a11y.update_focus(focus);
         }
-        let callback = self.callbacks.borrow_mut().active_status_change.take();
-        if let Some(mut fun) = callback {
-            fun(focus);
-            self.callbacks
-                .borrow_mut()
-                .active_status_change
-                .get_or_insert(fun);
-        }
+        self.callbacks
+            .active_status_change
+            .with(|callback| callback(focus));
     }
 
     pub(crate) fn set_hovered(&self, focus: bool) {
         self.state.borrow_mut().hovered = focus;
-        let callback = self.callbacks.borrow_mut().hover_status_change.take();
-        if let Some(mut fun) = callback {
-            fun(focus);
-            self.callbacks.borrow_mut().hover_status_change = Some(fun);
-        }
+        self.callbacks
+            .hover_status_change
+            .with(|callback| callback(focus));
     }
 
     fn report_display_changed(&self) {
-        let callback = self.callbacks.borrow_mut().display_changed.take();
-        if let Some(mut callback) = callback {
-            callback();
-            self.callbacks
-                .borrow_mut()
-                .display_changed
-                .get_or_insert(callback);
-        }
+        self.callbacks.display_changed.with(|callback| callback());
     }
 
     /// Gives a new window the scale that all outputs have. The compositor names the window's own
@@ -2531,38 +2456,23 @@ impl WaylandWindowStatePtr {
     }
 
     fn report_visibility(&self, visibility: WindowVisibility) {
-        let callback = self.callbacks.borrow_mut().visibility_change.take();
-        if let Some(mut callback) = callback {
-            callback(visibility);
-            self.callbacks
-                .borrow_mut()
-                .visibility_change
-                .get_or_insert(callback);
-        }
+        self.callbacks
+            .visibility_change
+            .with(|callback| callback(visibility));
     }
 
     pub(crate) fn set_appearance(&mut self, appearance: WindowAppearance) {
         self.state.borrow_mut().appearance = appearance;
 
-        let callback = self.callbacks.borrow_mut().appearance_changed.take();
-        if let Some(mut fun) = callback {
-            fun();
-            self.callbacks
-                .borrow_mut()
-                .appearance_changed
-                .get_or_insert(fun);
-        }
+        self.callbacks
+            .appearance_changed
+            .with(|callback| callback());
     }
 
     pub(crate) fn set_button_layout(&self) {
-        let callback = self.callbacks.borrow_mut().button_layout_changed.take();
-        if let Some(mut fun) = callback {
-            fun();
-            self.callbacks
-                .borrow_mut()
-                .button_layout_changed
-                .get_or_insert(fun);
-        }
+        self.callbacks
+            .button_layout_changed
+            .with(|callback| callback());
     }
 
     pub(crate) fn primary_output_scale(&self) -> i32 {
@@ -2960,52 +2870,8 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().fullscreen
     }
 
-    fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
-        self.0.callbacks.borrow_mut().request_frame = Some(callback);
-    }
-
-    fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>) {
-        self.0.callbacks.borrow_mut().input = Some(callback);
-    }
-
-    fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.0.callbacks.borrow_mut().active_status_change = Some(callback);
-    }
-
-    fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>) {
-        self.0.callbacks.borrow_mut().visibility_change = Some(callback);
-    }
-
-    fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.0.callbacks.borrow_mut().hover_status_change = Some(callback);
-    }
-
-    fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
-        self.0.callbacks.borrow_mut().resize = Some(callback);
-    }
-
-    fn on_moved(&self, callback: Box<dyn FnMut()>) {
-        self.0.callbacks.borrow_mut().moved = Some(callback);
-    }
-
-    fn on_display_changed(&self, callback: Box<dyn FnMut()>) {
-        self.0.callbacks.borrow_mut().display_changed = Some(callback);
-    }
-
-    fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
-        self.0.callbacks.borrow_mut().should_close = Some(callback);
-    }
-
-    fn on_close(&self, callback: Box<dyn FnOnce()>) {
-        self.0.callbacks.borrow_mut().close = Some(callback);
-    }
-
-    fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
-        self.0.callbacks.borrow_mut().appearance_changed = Some(callback);
-    }
-
-    fn on_button_layout_changed(&self, callback: Box<dyn FnMut()>) {
-        self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
+    fn callbacks(&self) -> Rc<WindowCallbacks> {
+        self.0.callbacks.clone()
     }
 
     fn draw_if_changed(&self, scene: &Scene) -> gpui::DrawOutcome {
@@ -3770,26 +3636,6 @@ mod toplevel_scale_tests {
         assert_eq!(toplevel_scale(150), 1.25);
         assert_eq!(toplevel_scale(240), 2.0);
     }
-}
-
-#[test]
-fn resize_callback_keeps_its_replacement() {
-    let callbacks = Rc::new(RefCell::new(Callbacks::default()));
-    let last_size = Rc::new(Cell::new(None));
-    callbacks.borrow_mut().resize = Some(Box::new({
-        let callbacks = Rc::downgrade(&callbacks);
-        let last_size = last_size.clone();
-        move |_, _| {
-            let last_size = last_size.clone();
-            callbacks.upgrade().unwrap().borrow_mut().resize =
-                Some(Box::new(move |size, _| last_size.set(Some(size))));
-        }
-    }));
-
-    WaylandWindowStatePtr::dispatch_resize(&callbacks, size(px(100.), px(80.)), 1.0);
-    let next = size(px(200.), px(80.));
-    WaylandWindowStatePtr::dispatch_resize(&callbacks, next, 1.0);
-    assert_eq!(last_size.get(), Some(next));
 }
 
 #[cfg(test)]

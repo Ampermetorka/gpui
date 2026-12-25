@@ -16,8 +16,9 @@ use gpui::{
     EffectState, ExternalDragPayload, FileDropEvent, ForegroundExecutor, GpuSpecs, Modifiers,
     Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
     Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, ScaledPixels, Scene, Size,
-    Task, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
-    WindowKind, WindowParams, WindowVisibility, popup::PopupNotSupportedError, px,
+    Task, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowCallbacks,
+    WindowDecorations, WindowKind, WindowParams, WindowVisibility, popup::PopupNotSupportedError,
+    px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuSurfaceConfig};
 
@@ -399,35 +400,6 @@ unsafe impl Send for RawWindow {}
 unsafe impl Sync for RawWindow {}
 
 #[derive(Default)]
-pub(crate) struct Callbacks {
-    request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
-    input: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
-    active_status_change: Option<Box<dyn FnMut(bool)>>,
-    visibility_change: Option<Box<dyn FnMut(WindowVisibility)>>,
-    hovered_status_change: Option<Box<dyn FnMut(bool)>>,
-    resize: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
-    moved: Option<Box<dyn FnMut()>>,
-    display_changed: Option<Box<dyn FnMut()>>,
-    should_close: Option<Box<dyn FnMut() -> bool>>,
-    close: Option<Box<dyn FnOnce()>>,
-    appearance_changed: Option<Box<dyn FnMut()>>,
-    button_layout_changed: Option<Box<dyn FnMut()>>,
-}
-
-impl Callbacks {
-    fn invoke_hovered_status_change(callbacks: &RefCell<Self>, hovered: bool) {
-        let callback = callbacks.borrow_mut().hovered_status_change.take();
-        if let Some(mut fun) = callback {
-            fun(hovered);
-            callbacks
-                .borrow_mut()
-                .hovered_status_change
-                .get_or_insert(fun);
-        }
-    }
-}
-
-#[derive(Default)]
 struct WmState {
     fullscreen: bool,
     hidden: bool,
@@ -644,7 +616,7 @@ enum NextFrame {
 #[derive(Clone)]
 pub(crate) struct X11WindowStatePtr {
     pub(super) state: Rc<RefCell<X11WindowState>>,
-    pub(crate) callbacks: Rc<RefCell<Callbacks>>,
+    pub(crate) callbacks: Rc<WindowCallbacks>,
     input_handler: Rc<InputHandlerSlot>,
     next_frame: Rc<Cell<NextFrame>>,
     client: X11ClientStatePtr,
@@ -1487,7 +1459,7 @@ impl X11Window {
                 supports_xinput_touch,
                 is_bgr,
             )?)),
-            callbacks: Rc::new(RefCell::new(Callbacks::default())),
+            callbacks: Rc::default(),
             input_handler: Rc::new(InputHandlerSlot::default()),
             next_frame: Rc::new(Cell::new(NextFrame::Unscheduled)),
             client,
@@ -1604,17 +1576,10 @@ impl X11Window {
 
 impl X11WindowStatePtr {
     pub(crate) fn should_close(&self) -> bool {
-        let callback = self.callbacks.borrow_mut().should_close.take();
-        if let Some(mut should_close) = callback {
-            let result = (should_close)();
-            self.callbacks
-                .borrow_mut()
-                .should_close
-                .get_or_insert(should_close);
-            result
-        } else {
-            true
-        }
+        self.callbacks
+            .should_close
+            .with(|callback| callback())
+            .unwrap_or(true)
     }
 
     pub(crate) fn property_notify(&self, event: xproto::PropertyNotifyEvent) -> anyhow::Result<()> {
@@ -1737,11 +1702,7 @@ impl X11WindowStatePtr {
         self.fix_size_if_restored(&mut state);
         drop(state);
         if maximized_changed {
-            let callback = self.callbacks.borrow_mut().moved.take();
-            if let Some(mut fun) = callback {
-                fun();
-                self.callbacks.borrow_mut().moved.get_or_insert(fun);
-            }
+            self.callbacks.moved.with(|callback| callback());
         }
 
         Ok(())
@@ -1893,9 +1854,8 @@ impl X11WindowStatePtr {
             }
         }
 
-        let callback = self.callbacks.borrow_mut().close.take();
-        if let Some(fun) = callback {
-            fun()
+        if let Some(callback) = self.callbacks.close.take() {
+            callback();
         }
     }
 
@@ -2043,16 +2003,14 @@ impl X11WindowStatePtr {
             self.request_redraw();
             return;
         }
-        let callback = self.callbacks.borrow_mut().request_frame.take();
-        if let Some(mut fun) = callback {
+        self.callbacks.request_frame.with(|callback| {
             // Expose events can present a frame before the refresh timer runs, so every frame
             // request must honor a pending redraw: after device recovery, when the renderer needs
             // one, or after a setting that changes what text paints.
             request_frame_options.force_render |=
                 std::mem::take(&mut self.state.borrow_mut().redraw_requested);
-            fun(request_frame_options);
-            self.callbacks.borrow_mut().request_frame.get_or_insert(fun);
-        }
+            callback(request_frame_options);
+        });
         self.answer_sync_request(&mut self.state.borrow_mut());
     }
 
@@ -2084,13 +2042,8 @@ impl X11WindowStatePtr {
             }
             _ => return,
         };
-        let callback = self.callbacks.borrow_mut().input.take();
-        if let Some(mut fun) = callback {
-            let result = fun(input.clone());
-            self.callbacks.borrow_mut().input.get_or_insert(fun);
-            if !result.propagate {
-                return;
-            }
+        if self.callbacks.dispatch_input(input.clone()) {
+            return;
         }
         if let PlatformInput::KeyDown(event) = input {
             // only allow shift modifier when inserting text
@@ -2220,12 +2173,7 @@ impl X11WindowStatePtr {
         state.display = Rc::new(display);
         drop(state);
 
-        let callback = self.callbacks.borrow_mut().display_changed.take();
-        if let Some(mut fun) = callback {
-            fun();
-            let mut callbacks = self.callbacks.borrow_mut();
-            callbacks.display_changed.get_or_insert(fun);
-        }
+        self.callbacks.display_changed.with(|callback| callback());
     }
 
     pub(crate) fn get_ime_area(&self) -> Option<Bounds<ScaledPixels>> {
@@ -2298,17 +2246,11 @@ impl X11WindowStatePtr {
             self.update_blur_region(&mut self.state.borrow_mut());
         }
         if is_resize {
-            let callback = self.callbacks.borrow_mut().resize.take();
-            if let Some(mut fun) = callback {
-                fun(content_size, scale_factor);
-                self.callbacks.borrow_mut().resize.get_or_insert(fun);
-            }
+            self.callbacks
+                .resize
+                .with(|callback| callback(content_size, scale_factor));
         } else if did_move {
-            let callback = self.callbacks.borrow_mut().moved.take();
-            if let Some(mut fun) = callback {
-                fun();
-                self.callbacks.borrow_mut().moved.get_or_insert(fun);
-            }
+            self.callbacks.moved.with(|callback| callback());
         }
 
         Ok(())
@@ -2363,11 +2305,9 @@ impl X11WindowStatePtr {
             (state.content_size(), state.scale_factor)
         };
         self.fix_size_after_scale_change();
-        let callback = self.callbacks.borrow_mut().resize.take();
-        if let Some(mut fun) = callback {
-            fun(content_size, scale_factor);
-            self.callbacks.borrow_mut().resize.get_or_insert(fun);
-        }
+        self.callbacks
+            .resize
+            .with(|callback| callback(content_size, scale_factor));
     }
 
     pub(crate) fn set_active(&self, focus: bool) {
@@ -2381,19 +2321,16 @@ impl X11WindowStatePtr {
         if focus {
             set_wm_hints_urgency(&self.xcb, self.x_window, false);
         }
-        let callback = self.callbacks.borrow_mut().active_status_change.take();
-        if let Some(mut fun) = callback {
-            fun(focus);
-            self.callbacks
-                .borrow_mut()
-                .active_status_change
-                .get_or_insert(fun);
-        }
+        self.callbacks
+            .active_status_change
+            .with(|callback| callback(focus));
     }
 
     pub(crate) fn set_hovered(&self, focus: bool) {
         self.state.borrow_mut().hovered = focus;
-        Callbacks::invoke_hovered_status_change(&self.callbacks, focus);
+        self.callbacks
+            .hover_status_change
+            .with(|callback| callback(focus));
     }
 
     pub(crate) fn set_mapped(&self, is_mapped: bool) {
@@ -2438,14 +2375,9 @@ impl X11WindowStatePtr {
         }
         self.keep_buffers_while(visibility, &mut state);
         drop(state);
-        let callback = self.callbacks.borrow_mut().visibility_change.take();
-        if let Some(mut fun) = callback {
-            fun(visibility);
-            self.callbacks
-                .borrow_mut()
-                .visibility_change
-                .get_or_insert(fun);
-        }
+        self.callbacks
+            .visibility_change
+            .with(|callback| callback(visibility));
     }
 
     pub(crate) fn set_appearance(&mut self, appearance: WindowAppearance) {
@@ -2454,14 +2386,9 @@ impl X11WindowStatePtr {
         state.update_transparency();
         state.appearance = appearance;
         drop(state);
-        let callback = self.callbacks.borrow_mut().appearance_changed.take();
-        if let Some(mut fun) = callback {
-            fun();
-            self.callbacks
-                .borrow_mut()
-                .appearance_changed
-                .get_or_insert(fun);
-        }
+        self.callbacks
+            .appearance_changed
+            .with(|callback| callback());
     }
 
     /// Tells the window manager whether to draw its title bar light or dark, or with `None`, to
@@ -2547,25 +2474,15 @@ impl X11WindowStatePtr {
         }
 
         drop(state);
-        let callback = self.callbacks.borrow_mut().appearance_changed.take();
-        if let Some(mut appearance_changed) = callback {
-            appearance_changed();
-            self.callbacks
-                .borrow_mut()
-                .appearance_changed
-                .get_or_insert(appearance_changed);
-        }
+        self.callbacks
+            .appearance_changed
+            .with(|callback| callback());
     }
 
     pub(crate) fn set_button_layout(&self) {
-        let callback = self.callbacks.borrow_mut().button_layout_changed.take();
-        if let Some(mut fun) = callback {
-            fun();
-            self.callbacks
-                .borrow_mut()
-                .button_layout_changed
-                .get_or_insert(fun);
-        }
+        self.callbacks
+            .button_layout_changed
+            .with(|callback| callback());
     }
 }
 
@@ -3035,52 +2952,8 @@ impl PlatformWindow for X11Window {
         self.0.state.borrow().wm_state.fullscreen
     }
 
-    fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
-        self.0.callbacks.borrow_mut().request_frame = Some(callback);
-    }
-
-    fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>) {
-        self.0.callbacks.borrow_mut().input = Some(callback);
-    }
-
-    fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.0.callbacks.borrow_mut().active_status_change = Some(callback);
-    }
-
-    fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>) {
-        self.0.callbacks.borrow_mut().visibility_change = Some(callback);
-    }
-
-    fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.0.callbacks.borrow_mut().hovered_status_change = Some(callback);
-    }
-
-    fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
-        self.0.callbacks.borrow_mut().resize = Some(callback);
-    }
-
-    fn on_moved(&self, callback: Box<dyn FnMut()>) {
-        self.0.callbacks.borrow_mut().moved = Some(callback);
-    }
-
-    fn on_display_changed(&self, callback: Box<dyn FnMut()>) {
-        self.0.callbacks.borrow_mut().display_changed = Some(callback);
-    }
-
-    fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
-        self.0.callbacks.borrow_mut().should_close = Some(callback);
-    }
-
-    fn on_close(&self, callback: Box<dyn FnOnce()>) {
-        self.0.callbacks.borrow_mut().close = Some(callback);
-    }
-
-    fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
-        self.0.callbacks.borrow_mut().appearance_changed = Some(callback);
-    }
-
-    fn on_button_layout_changed(&self, callback: Box<dyn FnMut()>) {
-        self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
+    fn callbacks(&self) -> Rc<WindowCallbacks> {
+        self.0.callbacks.clone()
     }
 
     fn draw_if_changed(&self, scene: &Scene) -> gpui::DrawOutcome {
@@ -4311,36 +4184,6 @@ mod tests {
                 PlatformInputHandler::new(window.to_async(cx), Box::new(handler))
             })
             .unwrap()
-    }
-
-    #[test]
-    fn hovered_status_change_keeps_reentrant_replacement_and_restores_otherwise() {
-        let callbacks = Rc::new(RefCell::new(Callbacks::default()));
-        let seen = Rc::new(RefCell::new(Vec::new()));
-
-        callbacks.borrow_mut().hovered_status_change = Some(Box::new({
-            let seen = seen.clone();
-            move |hovered| seen.borrow_mut().push(("initial", hovered))
-        }));
-        Callbacks::invoke_hovered_status_change(&callbacks, true);
-        Callbacks::invoke_hovered_status_change(&callbacks, false);
-        assert_eq!(*seen.borrow(), [("initial", true), ("initial", false)]);
-
-        seen.borrow_mut().clear();
-        callbacks.borrow_mut().hovered_status_change = Some(Box::new({
-            let callbacks = callbacks.clone();
-            let seen = seen.clone();
-            move |hovered| {
-                seen.borrow_mut().push(("first", hovered));
-                let seen = seen.clone();
-                callbacks.borrow_mut().hovered_status_change = Some(Box::new(move |hovered| {
-                    seen.borrow_mut().push(("second", hovered));
-                }));
-            }
-        }));
-        Callbacks::invoke_hovered_status_change(&callbacks, true);
-        Callbacks::invoke_hovered_status_change(&callbacks, false);
-        assert_eq!(*seen.borrow(), [("first", true), ("second", false)]);
     }
 
     #[gpui::test]
