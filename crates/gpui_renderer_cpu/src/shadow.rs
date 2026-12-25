@@ -85,9 +85,10 @@ impl Hole {
         area: DamageRegion,
     ) {
         let straight = match self {
-            Self::Sharp(hole) => Some((hole.straight_rows(&area), element.straight_rows(&area))),
-            Self::Blurred(_) => None,
+            Self::Sharp(hole) => hole.straight_rows(&area),
+            Self::Blurred(hole) => hole.straight_rows(&area),
         };
+        let element_straight = element.straight_rows(&area);
         let mut y = area.top;
         while y < area.bottom {
             match self {
@@ -110,9 +111,7 @@ impl Hole {
                     .find(|rows| rows.contains(&y))
                     .map_or(y + 1, |rows| rows.end)
             };
-            let until = straight
-                .as_ref()
-                .map_or(y + 1, |(hole, element)| end(hole).min(end(element)));
+            let until = end(&straight).min(end(&element_straight));
             y += 1;
             if y < until {
                 let middle = strengths.len() / 2;
@@ -390,6 +389,46 @@ impl BlurredBox {
             && others.end.min(area.right) <= gap.end
     }
 
+    fn straight_rows(&self, area: &DamageRegion) -> [Range<i32>; 2] {
+        let middle_x = self.middle[0].clamp(area.left, area.right);
+        let middle_y = self.middle[1];
+        let [top, bottom] = &self.corners;
+        let has_left = area.left < middle_x;
+        let has_right = middle_x < area.right;
+        let row = |[left, right]: &[PlacedCorner; 2]| {
+            [
+                has_left.then(|| {
+                    (
+                        left.bend[1],
+                        left.corner.straight_max_row(left.bend[0] - (middle_x - 1)),
+                    )
+                }),
+                has_right.then(|| {
+                    (
+                        right.bend[1],
+                        right.corner.straight_max_row(middle_x - right.bend[0]),
+                    )
+                }),
+            ]
+        };
+        let top_start = row(top)
+            .into_iter()
+            .flatten()
+            .map(|(bend_y, max_row)| bend_y.saturating_sub(max_row))
+            .max()
+            .unwrap_or(area.top);
+        let bottom_end = row(bottom)
+            .into_iter()
+            .flatten()
+            .map(|(bend_y, max_row)| bend_y.saturating_add(max_row).saturating_add(1))
+            .min()
+            .unwrap_or(area.bottom);
+        let start = top_start.min(middle_y).max(area.top).min(area.bottom);
+        let end = bottom_end.max(middle_y).max(start).min(area.bottom);
+        let center = middle_y.clamp(start, end);
+        [start..center, center..end]
+    }
+
     /// Writes the strengths of a row between the left and the right edge of `area`. Returns which
     /// of them, around the middle of the box, are all the same.
     fn write_row(&self, y: i32, area: &DamageRegion, strengths: &mut [u16]) -> Range<usize> {
@@ -425,31 +464,99 @@ impl BlurredCorner {
                 bent: Vec::new(),
             };
         }
-        let bent = if shape.exponent == 2.0 {
-            let squares = |offset: f32| {
-                (0..outer).map(move |pixel| {
-                    let distance = offset + pixel as f32;
-                    distance * distance
-                })
+        let BlurredCornerShape {
+            radius,
+            exponent,
+            peak,
+            inverse_scale,
+            min_edge,
+            offset: [offset_x, _],
+        } = shape;
+        let width = outer as usize;
+        let mut bent = vec![0u16; width * width];
+        if peak > 0.0 && min_edge > 0.0 {
+            let inner_distance = radius - 0.5 * min_edge;
+            let outer_distance = if peak <= 0.5 {
+                radius + 3.7 / inverse_scale
+            } else {
+                f32::INFINITY
             };
-            let across = squares(shape.offset[0]).collect::<Vec<_>>();
-            squares(shape.offset[1])
-                .flat_map(|down| across.iter().map(move |across| across + down))
-                .map(|sum| shape.strength(sum.sqrt()))
-                .collect()
-        } else {
-            let powers = |offset: f32| {
-                (0..outer).map(move |pixel| (offset + pixel as f32).powf(shape.exponent))
-            };
-            let across = powers(shape.offset[0]).collect::<Vec<_>>();
-            let inv_exponent = 1.0 / shape.exponent;
-            powers(shape.offset[1])
-                .flat_map(|down| across.iter().map(move |across| across + down))
-                .map(|sum| shape.strength(sum.powf(inv_exponent)))
-                .collect()
-        };
+            let plateau = shape.strength(0.0);
+            if exponent == 2.0 {
+                let inner_bound = if inner_distance > 0.0 {
+                    let bound = inner_distance * inner_distance;
+                    if bound.sqrt() <= inner_distance {
+                        bound
+                    } else {
+                        bound.next_down()
+                    }
+                } else {
+                    -1.0
+                };
+                let outer_bound = if outer_distance.is_finite() && outer_distance > 0.0 {
+                    let bound = outer_distance * outer_distance;
+                    if bound.sqrt() >= outer_distance {
+                        bound
+                    } else {
+                        bound.next_up()
+                    }
+                } else {
+                    f32::INFINITY
+                };
+                fill_bent_grid(
+                    &mut bent,
+                    width,
+                    shape,
+                    plateau,
+                    [inner_bound, outer_bound],
+                    |value| value * value,
+                    f32::sqrt,
+                );
+            } else {
+                let inv_exponent = 1.0 / exponent;
+                let inner_bound = if inner_distance > 0.0 {
+                    let bound = inner_distance.powf(exponent);
+                    if bound.powf(inv_exponent) <= inner_distance {
+                        bound
+                    } else {
+                        let bound = bound * (1.0 - 4.0 * f32::EPSILON);
+                        if bound.powf(inv_exponent) <= inner_distance {
+                            bound
+                        } else {
+                            -1.0
+                        }
+                    }
+                } else {
+                    -1.0
+                };
+                let outer_bound = if outer_distance.is_finite() && outer_distance > 0.0 {
+                    let bound = outer_distance.powf(exponent);
+                    if bound.powf(inv_exponent) >= outer_distance {
+                        bound
+                    } else {
+                        let bound = bound * (1.0 + 4.0 * f32::EPSILON);
+                        if bound.powf(inv_exponent) >= outer_distance {
+                            bound
+                        } else {
+                            f32::INFINITY
+                        }
+                    }
+                } else {
+                    f32::INFINITY
+                };
+                fill_bent_grid(
+                    &mut bent,
+                    width,
+                    shape,
+                    plateau,
+                    [inner_bound, outer_bound],
+                    |value| value.powf(exponent),
+                    |sum| sum.powf(inv_exponent),
+                );
+            }
+        }
         let straight = (-inner..outer)
-            .map(|column| shape.strength(shape.offset[0] + column as f32))
+            .map(|column| shape.strength(offset_x + column as f32))
             .collect();
         Self {
             shape,
@@ -458,6 +565,33 @@ impl BlurredCorner {
             straight,
             bent,
         }
+    }
+
+    fn straight_max_row(&self, column: i32) -> i32 {
+        let [offset_x, offset_y] = self.shape.offset;
+        let start_row = |target: i32| {
+            let mut limit = (ceil(target as f32 + offset_x - offset_y) - 1).min(-1);
+            for _ in 0..4 {
+                if self.start(limit) <= target {
+                    return limit;
+                }
+                limit = limit.saturating_sub(1);
+            }
+            i32::MIN
+        };
+        if column >= -self.inner {
+            return start_row(column);
+        }
+        let start_limit = start_row(-self.inner);
+        let clamped = -0.5 * self.shape.min_edge;
+        let mut clamp_limit = floor(self.shape.radius + clamped - offset_y);
+        for _ in 0..4 {
+            if (offset_y + clamp_limit as f32) - self.shape.radius <= clamped {
+                return start_limit.min(clamp_limit).min(-1);
+            }
+            clamp_limit = clamp_limit.saturating_sub(1);
+        }
+        i32::MIN
     }
 
     /// The first column of a row where the strength changes. It does until `outer`.
@@ -558,6 +692,65 @@ impl BlurredCornerShape {
             * (erf(self.inverse_scale * (self.min_edge + distance))
                 - erf(self.inverse_scale * distance));
         (strength.clamp(0.0, 1.0) * f32::from(u16::MAX) + 0.5) as u16
+    }
+}
+
+fn fill_bent_grid(
+    bent: &mut [u16],
+    width: usize,
+    shape: BlurredCornerShape,
+    plateau: u16,
+    [inner_bound, outer_bound]: [f32; 2],
+    coord: impl Fn(f32) -> f32,
+    distance: impl Fn(f32) -> f32,
+) {
+    let [offset_x, offset_y] = shape.offset;
+    let coords = |offset: f32| -> Vec<f32> {
+        (0..width)
+            .map(|pixel| coord(offset + pixel as f32))
+            .collect()
+    };
+    let across = coords(offset_x);
+    let mut col_end = width;
+    if offset_x == offset_y {
+        for (row, &down) in across.iter().enumerate() {
+            if row >= col_end {
+                break;
+            }
+            for (offset, &across_value) in across[row..col_end].iter().enumerate() {
+                let col = row + offset;
+                let sum = across_value + down;
+                let value = if sum <= inner_bound {
+                    plateau
+                } else if sum >= outer_bound {
+                    col_end = col;
+                    break;
+                } else {
+                    shape.strength(distance(sum))
+                };
+                bent[row * width + col] = value;
+                bent[col * width + row] = value;
+            }
+        }
+        return;
+    }
+    let down_coords = coords(offset_y);
+    for (row, &down) in down_coords.iter().enumerate() {
+        if col_end == 0 {
+            break;
+        }
+        for (col, &across_value) in across[..col_end].iter().enumerate() {
+            let sum = across_value + down;
+            let value = if sum <= inner_bound {
+                plateau
+            } else if sum >= outer_bound {
+                col_end = col;
+                break;
+            } else {
+                shape.strength(distance(sum))
+            };
+            bent[row * width + col] = value;
+        }
     }
 }
 
@@ -740,6 +933,222 @@ mod tests {
                     assert!(
                         write(&computing) == write(&corner),
                         "row {row} from column {column} differs with exponent {exponent}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A shadow with a box at `[x, y]` of the size `[width, height]`.
+    fn blurred_shadow(
+        [x, y, width, height]: [f32; 4],
+        shape_corner_radii: gpui::Corners<gpui::ScaledPixels>,
+        blur: f32,
+        curve: CornerCurve,
+    ) -> Shadow {
+        #[cfg(not(gpui_corner_curve))]
+        let _ = curve;
+        let shape_bounds = gpui::Bounds {
+            origin: gpui::point(x.into(), y.into()),
+            size: gpui::size(width.into(), height.into()),
+        };
+        Shadow {
+            order: 0,
+            blur_radius: blur.into(),
+            bounds: shape_bounds,
+            corner_radii: Default::default(),
+            content_mask: gpui::ContentMask {
+                bounds: shape_bounds,
+            },
+            color: gpui::black(),
+            shape_bounds,
+            shape_corner_radii,
+            inset: true.into(),
+            #[cfg(gpui_corner_curve)]
+            corner_curve: curve,
+            pad: 0,
+        }
+    }
+
+    #[test]
+    fn blurred_inset_matches_drawing_one_row_at_a_time() {
+        use gpui::{Bounds, Corners, ScaledPixels, point, size};
+
+        let mut shapes = Shapes::default();
+        let mut corners = BlurredCorners::default();
+        let radii = Corners {
+            top_left: ScaledPixels(6.5),
+            top_right: ScaledPixels(2.0),
+            bottom_left: ScaledPixels(4.25),
+            bottom_right: ScaledPixels(10.0),
+        };
+        for curve in [CornerCurve::Circular, CornerCurve::Continuous] {
+            let bounds = Bounds {
+                origin: point(3.75.into(), 4.5.into()),
+                size: size(85.0.into(), 92.0.into()),
+            };
+            let element = shapes.get(&bounds, &radii, curve, StraightEdges::Soft, None);
+            for blur in [0.5, 4.0, 12.0, 32.0, 400.0] {
+                for [x, y, width, height] in [
+                    [-40.0, 12.25, 78.0, 69.0],
+                    [7.25, 12.25, 78.0, 69.0],
+                    [30.0, 12.25, 78.0, 69.0],
+                    [101.0, 12.25, 78.0, 69.0],
+                    [30.0, -20.0, 78.0, 140.0],
+                    [3.75, 4.5, 85.0, 92.0],
+                    [2.0, 2.0, 100.0, 100.0],
+                ] {
+                    let shadow = blurred_shadow([x, y, width, height], radii, blur, curve);
+                    let blurred = BlurredBox::new(&shadow, &mut corners);
+                    if blur == 400.0 {
+                        assert!(blurred.corners[0][0].corner.straight.is_empty());
+                    }
+                    let hole = Hole::Blurred(blurred);
+                    for columns in [0..100, 6..91, 13..36, 55..98, 82..83, 0..0] {
+                        let area = DamageRegion {
+                            left: columns.start,
+                            right: columns.end,
+                            top: 0,
+                            bottom: 100,
+                        };
+                        let draw = |separate| {
+                            let mut pixels: Vec<_> =
+                                (0u32..10000).map(|i| i.wrapping_mul(1234567)).collect();
+                            let mut canvas = Canvas::new(&mut pixels, 100, 100);
+                            let mut strengths = vec![0; columns.len()];
+                            let mut fill = |region| {
+                                hole.fill_around(
+                                    &element,
+                                    [0.2, 0.4, 0.7, 0.83],
+                                    &mut strengths,
+                                    &mut canvas,
+                                    region,
+                                )
+                            };
+                            if separate {
+                                for y in 0..100 {
+                                    fill(DamageRegion {
+                                        left: area.left,
+                                        right: area.right,
+                                        top: y,
+                                        bottom: y + 1,
+                                    });
+                                }
+                            } else {
+                                fill(area);
+                            }
+                            pixels
+                        };
+                        assert!(
+                            draw(false) == draw(true),
+                            "blurred hole blur {blur} at {x}, {y}, size {width}x{height}, columns {columns:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn straight_rows_of_a_blurred_box_have_the_same_strengths() {
+        let mut corners = BlurredCorners::default();
+        let radii = gpui::Corners {
+            top_left: 6.5.into(),
+            top_right: 0.0.into(),
+            bottom_left: 14.25.into(),
+            bottom_right: 30.0.into(),
+        };
+        let mut reused = 0;
+        for curve in [CornerCurve::Circular, CornerCurve::Continuous] {
+            for blur in [0.5, 2.0, 4.0, 9.0, 20.0] {
+                for [x, y, width, height] in [
+                    [10.0, 10.0, 80.0, 180.0],
+                    [10.3, 7.6, 83.5, 171.2],
+                    [-25.4, 20.7, 150.0, 90.3],
+                    [40.0, 5.25, 24.75, 188.0],
+                ] {
+                    let shadow = blurred_shadow([x, y, width, height], radii, blur, curve);
+                    let blurred = BlurredBox::new(&shadow, &mut corners);
+                    for left in (0..100).step_by(3) {
+                        for right in [left + 1, left + 9, 100] {
+                            let area = DamageRegion {
+                                left,
+                                right,
+                                top: 0,
+                                bottom: 200,
+                            };
+                            let strengths = |y| {
+                                let mut strengths = vec![0; (right - left) as usize];
+                                blurred.write_row(y, &area, &mut strengths);
+                                strengths
+                            };
+                            for mut rows in blurred.straight_rows(&area) {
+                                reused += rows.len().saturating_sub(1);
+                                let Some(first) = rows.next().map(strengths) else {
+                                    continue;
+                                };
+                                for y in rows {
+                                    assert!(
+                                        strengths(y) == first,
+                                        "row {y}, columns {left}..{right}, blur {blur}, \
+                                         box {:?}",
+                                        shadow.shape_bounds
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(reused > 0);
+    }
+
+    #[test]
+    fn blurred_corner_matches_direct_evaluation() {
+        for exponent in [2.0f32, 2.3, 2.7, 3.5] {
+            for offset in [
+                [0.0, 0.0],
+                [0.5, 0.5],
+                [1.0, 1.0],
+                [0.25, 0.75],
+                [0.0, 0.625],
+                [0.9, 0.1],
+            ] {
+                for (radius, min_edge, inverse_scale, peak) in [
+                    (0.0, 90.0, 0.1, 0.5),
+                    (12.0, 90.0, 0.1, 0.5),
+                    (40.0, 90.0, 0.1, 0.5),
+                    (80.0, 20.0, 0.2, 0.5),
+                    (20.0, 1.0, 0.5, 0.25),
+                    (12.0, 0.0, 0.1, 0.5),
+                    (12.0, 90.0, 0.1, 0.0),
+                    (12.0, 90.0, 0.1, 1.0),
+                    (2.0, 40.0, 2.0, 0.5),
+                    (55.0, 100.0, 0.05, 0.45),
+                ] {
+                    let shape = BlurredCornerShape {
+                        radius,
+                        exponent,
+                        peak,
+                        inverse_scale,
+                        min_edge,
+                        offset,
+                    };
+                    let corner = BlurredCorner::new(shape);
+                    assert!(corner.outer <= MAX_KEPT_COLUMNS);
+                    let mut expected = vec![0u16; (corner.outer * corner.outer) as usize];
+                    for row in 0..corner.outer {
+                        let start = (row * corner.outer) as usize;
+                        shape.compute_row(
+                            row,
+                            0,
+                            &mut expected[start..start + corner.outer as usize],
+                        );
+                    }
+                    assert!(
+                        corner.bent == expected,
+                        "bent mismatch for exp={exponent} offset={offset:?} r={radius} m={min_edge} s={inverse_scale} p={peak}"
                     );
                 }
             }
