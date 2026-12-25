@@ -904,7 +904,7 @@ impl WindowsWindowInner {
                 position,
                 // Caption releases and synthetic cancellations have no client key flags.
                 modifiers: self.button_modifiers(),
-                click_count: self.state.click_state.count(button).get(),
+                click_count: self.state.click_state.clicks.borrow().release_count(button),
             }))
         })
     }
