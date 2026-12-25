@@ -2,7 +2,7 @@
 use gpui::{DevicePixels, Scene, Size, size};
 use gpui_renderer_wgpu::{GpuContext, WgpuRenderer, WgpuSurfaceConfig};
 use raw_window_handle as rwh;
-use std::{num::NonZeroU32, ptr::NonNull, sync::Arc};
+use std::{io, num::NonZeroU32, ptr::NonNull, rc::Rc, sync::Arc};
 use x11rb::{
     connection::Connection as _,
     protocol::xproto::{
@@ -146,4 +146,37 @@ fn isolated_display_draws_to_replacements_of_impossible_sizes() {
     for width in [-1, 100_000] {
         assert!(draw_to_replacement(32, width), "with a width of {width}");
     }
+}
+
+#[test]
+#[ignore = "requires a private X server"]
+fn isolated_display_moves_a_window_from_a_lost_gpu_to_a_new_one() {
+    let context = GpuContext::default();
+    let window = TestWindow::open(32, 64);
+    let mut renderer = WgpuRenderer::new(context.clone(), &window, config(64, true), None).unwrap();
+    assert!(draw(&mut renderer));
+    let atlas = renderer.sprite_atlas().clone();
+
+    let errors = context.borrow().as_ref().unwrap().errors().clone();
+    errors.simulate_device_loss();
+    assert!(renderer.device_lost());
+    // The GPU gets time to come back, but the event loop doesn't wait for it.
+    let error = renderer.recover(&window).unwrap_err();
+    let error = error.downcast::<io::Error>().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert!(!draw(&mut renderer));
+    renderer.update_drawable_size(surface_size(48));
+    renderer.update_transparency(false);
+
+    // Another window was the first to find a GPU.
+    let recovered = GpuContext::default();
+    let other = TestWindow::open(32, 64);
+    WgpuRenderer::new(recovered.clone(), &other, config(64, true), None).unwrap();
+    context.replace(recovered.take());
+    renderer.recover(&window).unwrap();
+    assert!(!renderer.device_lost());
+    assert_eq!(renderer.viewport_size(), surface_size(48));
+    assert!(Rc::ptr_eq(renderer.sprite_atlas(), &atlas));
+    assert!(draw(&mut renderer));
+    assert_eq!(window.first_pixel(), 0xff00_0000);
 }

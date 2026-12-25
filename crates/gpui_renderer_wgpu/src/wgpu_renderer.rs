@@ -794,7 +794,18 @@ enum RendererState {
     Released,
 }
 
-pub struct WgpuRenderer {
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+mod window;
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+pub use SurfaceRenderer as WgpuRenderer;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub use window::WindowRenderer as WgpuRenderer;
+
+#[cfg_attr(
+    any(target_os = "linux", target_os = "freebsd"),
+    expect(unreachable_pub, reason = "`WindowRenderer` wraps it")
+)]
+pub struct SurfaceRenderer {
     /// Shared GPU context for device recovery coordination (unused on WASM).
     #[allow(dead_code)]
     context: Option<GpuContext>,
@@ -882,7 +893,11 @@ impl SurfaceFormats {
     }
 }
 
-impl WgpuRenderer {
+#[cfg_attr(
+    any(target_os = "linux", target_os = "freebsd"),
+    expect(unreachable_pub, reason = "`WindowRenderer` wraps it")
+)]
+impl SurfaceRenderer {
     fn core(&self) -> Option<&WgpuRendererCore> {
         match &self.state {
             RendererState::Ready { core, .. } | RendererState::Unconfigured { core } => Some(core),
@@ -1848,7 +1863,11 @@ impl WgpuPipelines {
     }
 }
 
-impl WgpuRenderer {
+#[cfg_attr(
+    any(target_os = "linux", target_os = "freebsd"),
+    expect(unreachable_pub, reason = "`WindowRenderer` wraps it")
+)]
+impl SurfaceRenderer {
     /// Records the new drawable size and reconfigures the surface when one is present.
     /// The size is kept even without GPU resources so that recovery restores it.
     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
@@ -3904,7 +3923,11 @@ impl WgpuRendererCore {
     }
 }
 
-impl WgpuRenderer {
+#[cfg_attr(
+    any(target_os = "linux", target_os = "freebsd"),
+    expect(unreachable_pub, reason = "`WindowRenderer` wraps it")
+)]
+impl SurfaceRenderer {
     /// Mark the surface as unconfigured so rendering is skipped until a new
     /// surface is provided via [`replace_surface`](Self::replace_surface).
     ///
@@ -4021,7 +4044,7 @@ impl WgpuRenderer {
     /// This method coordinates recovery across multiple windows:
     /// - The first window to call this will recreate the shared context
     /// - Subsequent windows will adopt the already-recovered context
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(any(target_family = "wasm", target_os = "linux", target_os = "freebsd")))]
     pub fn recover<W>(&mut self, window: &W) -> anyhow::Result<()>
     where
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
@@ -7838,7 +7861,7 @@ fn fs_main() -> @location(0) vec4<f32> {
     #[test]
     fn desired_maximum_frame_latency_uses_two_buffers_for_software_adapters() {
         assert_eq!(
-            WgpuRenderer::desired_maximum_frame_latency(wgpu::DeviceType::Cpu),
+            SurfaceRenderer::desired_maximum_frame_latency(wgpu::DeviceType::Cpu),
             1
         );
         for device_type in [
@@ -7847,7 +7870,10 @@ fn fs_main() -> @location(0) vec4<f32> {
             wgpu::DeviceType::VirtualGpu,
             wgpu::DeviceType::Other,
         ] {
-            assert_eq!(WgpuRenderer::desired_maximum_frame_latency(device_type), 2);
+            assert_eq!(
+                SurfaceRenderer::desired_maximum_frame_latency(device_type),
+                2
+            );
         }
     }
 
