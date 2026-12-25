@@ -207,10 +207,20 @@ enum Strip {
     Translucent(Layers),
 }
 
-/// Remembers the rows of the last few backgrounds for the next band and the next frame. The one
-/// that was drawn last is the first.
+/// Remembers the rows of the last few backgrounds for the next band and the next frame.
 #[derive(Default)]
-pub(crate) struct Strips(Vec<(Place, [Option<Strip>; 4])>);
+pub(crate) struct Strips {
+    remembered: Vec<Remembered>,
+    /// How often a background was looked up.
+    lookups: u64,
+}
+
+struct Remembered {
+    place: Place,
+    rows: [Option<Strip>; 4],
+    /// The value of [`Strips::lookups`] when it was looked up last.
+    last_lookup: u64,
+}
 
 /// What the rows of a background depend on.
 #[derive(Clone, Copy, PartialEq)]
@@ -222,17 +232,32 @@ struct Place {
 
 impl Strips {
     /// How many backgrounds are remembered.
-    const MOST: usize = 8;
+    const MOST: usize = 64;
 
+    /// Entries stay where they are, because they are large and moving them takes time.
     fn get(&mut self, place: Place) -> &mut [Option<Strip>; 4] {
-        match self.0.iter().position(|(other, _)| *other == place) {
-            Some(index) => self.0[..=index].rotate_right(1),
-            None => {
-                self.0.truncate(Self::MOST - 1);
-                self.0.insert(0, (place, Default::default()));
+        self.lookups += 1;
+        let mut entries = self.remembered.iter();
+        let index = entries.position(|known| known.place == place);
+        let index = index.unwrap_or_else(|| {
+            let new = Remembered {
+                place,
+                rows: Default::default(),
+                last_lookup: 0,
+            };
+            if self.remembered.len() < Self::MOST {
+                self.remembered.push(new);
+                return self.remembered.len() - 1;
             }
-        }
-        &mut self.0[0].1
+            let entries = self.remembered.iter().enumerate();
+            let oldest = entries.min_by_key(|(_, known)| known.last_lookup);
+            let oldest = oldest.map_or(0, |(index, _)| index);
+            self.remembered[oldest] = new;
+            oldest
+        });
+        let remembered = &mut self.remembered[index];
+        remembered.last_lookup = self.lookups;
+        &mut remembered.rows
     }
 }
 
@@ -351,7 +376,7 @@ mod tests {
         let mut strips = Strips::default();
         let first = (1.0, 0.0, 64);
         assert_ne!(fill(&mut strips, first), MARK);
-        let Some(Strip::Opaque(pixels)) = &mut strips.0[0].1[0] else {
+        let Some(Strip::Opaque(pixels)) = &mut strips.remembered[0].rows[0] else {
             panic!("the row isn't kept");
         };
         pixels[0] = MARK;
@@ -382,5 +407,41 @@ mod tests {
         };
         assert_eq!(fill_others(Strips::MOST - 1), MARK);
         assert_ne!(fill_others(Strips::MOST), MARK);
+    }
+
+    #[test]
+    fn sixteen_distinct_horizontal_gradients_stay_cached() {
+        const MARK: u32 = 0x1234_5678;
+        let bounds = Bounds {
+            origin: point(0.0.into(), 0.0.into()),
+            size: size(64.0.into(), 64.0.into()),
+        };
+        let area = DamageRegion {
+            left: 0,
+            top: 0,
+            right: 64,
+            bottom: 64,
+        };
+        let fill = |strips: &mut Strips, index: usize| {
+            let (mut row, mut ramps) = ([0; 32], Ramps::default());
+            let gradient = linear_gradient(
+                90.0,
+                linear_color_stop(black(), 0.0),
+                linear_color_stop(white(), 0.25 + index as f32 * 0.03),
+            );
+            let mut paint = BackgroundPaint::new(&gradient, &bounds, area, strips, &mut ramps);
+            paint.fill(&mut row, 0, 0);
+            row[0]
+        };
+        let mut strips = Strips::default();
+        assert_ne!(fill(&mut strips, 0), MARK);
+        let Some(Strip::Opaque(pixels)) = &mut strips.remembered[0].rows[0] else {
+            panic!("the first row is not cached");
+        };
+        pixels[0] = MARK;
+        for index in 1..16 {
+            assert_ne!(fill(&mut strips, index), MARK, "index {index}");
+        }
+        assert_eq!(fill(&mut strips, 0), MARK);
     }
 }
