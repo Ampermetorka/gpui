@@ -14,6 +14,7 @@ use std::{
     cell::{Cell, RefCell},
     ops::Range,
     rc::Rc,
+    sync::Mutex,
     thread::JoinHandle,
     time::Duration,
 };
@@ -216,6 +217,34 @@ fn replace_composed_text(cx: &mut AsyncApp) -> LocalBoxFuture<'_, ()> {
         let text = field.wait_for(|text| !text.composed.is_empty()).await;
         assert_eq!([text.committed, text.composed], ["", "1"]);
     })
+}
+
+// Until the input method knows, its window with candidates stays open.
+#[test]
+#[ignore = "requires a private display and input devices"]
+fn isolated_display_composition_ends_without_another_key() {
+    run(|cx| {
+        Box::pin(async move {
+            let (window, mut field) = open_field(cx).await;
+            field.compose(window, cx).await;
+            let mut resets = InputMethod::resets();
+            field.text.take();
+            window
+                .update(cx, |field, window, _| {
+                    window.notify_text_input_changed(&field.focus)
+                })
+                .unwrap();
+            resets.next().await.unwrap();
+
+            field.compose(window, cx).await;
+            let mut resets = InputMethod::resets();
+            let list = cx.update(|cx| cx.focus_handle());
+            window
+                .update(cx, |_, window, cx| list.focus(window, cx))
+                .unwrap();
+            resets.next().await.unwrap();
+        })
+    });
 }
 
 /// Counts the windows of an app, with the one that it makes for the input method.
@@ -505,6 +534,13 @@ impl InputMethod {
         Self(Some(thread))
     }
 
+    /// Hears of each reset from now on.
+    fn resets() -> mpsc::UnboundedReceiver<()> {
+        let (sender, resets) = mpsc::unbounded();
+        *RESETS.lock().unwrap() = Some(sender);
+        resets
+    }
+
     /// An input method ends when it loses its selection.
     fn end() {
         let (connection, _) = x11rb::connect(None).unwrap();
@@ -526,6 +562,7 @@ impl Drop for InputMethod {
     }
 }
 
+static RESETS: Mutex<Option<mpsc::UnboundedSender<()>>> = Mutex::new(None);
 const SELECTION: &[u8] = b"@server=gpui-test";
 const RETURN_KEY: u8 = 36;
 
@@ -618,6 +655,11 @@ fn serve(started: std::sync::mpsc::Sender<()>, commit_on_reset: bool) -> anyhow:
             }
             _ => continue,
         };
+        if matches!(request, Request::ResetIc { .. })
+            && let Some(resets) = RESETS.lock().unwrap().as_ref()
+        {
+            let _ = resets.unbounded_send(());
+        }
         let sends_text = commit_on_reset || !matches!(request, Request::ResetIc { .. });
         let replies = match request {
             Request::Connect { .. } => vec![Request::ConnectReply {
