@@ -9,7 +9,7 @@ use gpui::{
 use std::{rc::Weak, sync};
 
 /// Temporary textures that the latest effects didn't use are dropped while all of them together take more than this.
-const POOL_BYTES: u64 = 128 << 20;
+const POOL_BYTES: u64 = 32 << 20;
 /// How many frames that draw only a part of the window a temporary texture survives without being used.
 const IDLE_FRAMES: u64 = 2;
 
@@ -456,6 +456,34 @@ impl Effects {
         let snapshot = self.snapshot.clone();
         let copied = snapshot.as_ref().map(|texture| self.view(texture, None));
         let can_sample = can_sample(frame.texture, frame.view_format, frame.size);
+        let mut needed_bytes = 0u64;
+        for placed in group {
+            let effect = &placed.effect;
+            let mut lifetimes = texture_lifetimes(&effect.textures, &effect.steps);
+            for (slot, description) in effect.textures.iter().enumerate() {
+                if let Some(first) = lifetimes.get(slot).and_then(|life| life.clear)
+                    && let Some(previous) =
+                        lifetimes[..slot].iter().enumerate().position(|(i, life)| {
+                            life.clear.is_some()
+                                && life.last < first
+                                && effect.textures[i] == *description
+                        })
+                {
+                    lifetimes[previous].clear = None;
+                    continue;
+                }
+                if !self
+                    .pool
+                    .iter()
+                    .any(|pooled| !pooled.in_use && pooled.description == *description)
+                {
+                    needed_bytes = needed_bytes.saturating_add(texture_bytes(*description));
+                }
+            }
+        }
+        if needed_bytes > 0 {
+            self.trim_for(needed_bytes, Some(self.run));
+        }
         let mut runs = Vec::new();
         for placed in group {
             let effect = &placed.effect;
@@ -522,18 +550,26 @@ impl Effects {
     }
 
     fn trim(&mut self, protected_run: Option<u64>) {
+        self.trim_for(0, protected_run);
+    }
+
+    fn trim_for(&mut self, incoming_bytes: u64, protected_run: Option<u64>) {
         let mut bytes: u64 = self
             .pool
             .iter()
             .map(|pooled| texture_bytes(pooled.description))
             .sum();
-        while bytes > self.pool_bytes_limit {
+        while bytes.saturating_add(incoming_bytes) > self.pool_bytes_limit {
             let oldest = self
                 .pool
                 .iter()
                 .enumerate()
-                .filter(|(_, pooled)| !pooled.in_use && Some(pooled.last_run) != protected_run)
-                .min_by_key(|(_, pooled)| pooled.last_run);
+                .filter(|(_, pooled)| {
+                    !pooled.in_use
+                        && Some(pooled.last_run) != protected_run
+                        && (protected_run.is_none() || pooled.last_used + 1 < self.frame)
+                })
+                .min_by_key(|(_, pooled)| (pooled.last_used, pooled.last_run));
             let Some((index, _)) = oldest else {
                 break;
             };
@@ -556,6 +592,8 @@ impl Effects {
         {
             return;
         }
+        self.clear_views();
+        self.snapshot = None;
         let snapshot = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("effect_snapshot"),
             size,
@@ -567,7 +605,6 @@ impl Effects {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        self.clear_views();
         self.snapshot = Some(snapshot);
     }
 

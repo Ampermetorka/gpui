@@ -35,7 +35,7 @@ use super::effect_shaders::{Bytecode, COMPILER, CONSTANTS_SLOT, Program};
 use super::update_buffer;
 
 /// Temporary textures that the latest effects didn't use are dropped while all of them together take more than this.
-const POOL_BYTES: u64 = 128 << 20;
+const POOL_BYTES: u64 = 32 << 20;
 /// How many frames a temporary texture or buffer survives without being used.
 const IDLE_FRAMES: u64 = 2;
 /// The first uniform slot that a shader can't use.
@@ -70,6 +70,8 @@ pub(super) struct Effects {
     buffers: Vec<PooledBuffer>,
     frame: u64,
     run: u64,
+    #[cfg(test)]
+    peak_pool_bytes: u64,
 }
 
 #[derive(Clone)]
@@ -230,6 +232,8 @@ impl Effects {
             buffers: Vec::new(),
             frame: 0,
             run: 0,
+            #[cfg(test)]
+            peak_pool_bytes: 0,
         }
     }
 
@@ -408,18 +412,26 @@ impl Effects {
 
     /// Drops the textures unused for longest, down to the budget, keeping those of the run `protected`.
     fn trim(&mut self, protected: Option<u64>) {
+        self.trim_for(0, protected);
+    }
+
+    fn trim_for(&mut self, incoming_bytes: u64, protected: Option<u64>) {
         let mut bytes: u64 = self
             .pool
             .iter()
             .map(|pooled| texture_bytes(pooled.texture.description))
             .sum();
-        while bytes > self.pool_bytes_limit {
+        while bytes.saturating_add(incoming_bytes) > self.pool_bytes_limit {
             let oldest = self
                 .pool
                 .iter()
                 .enumerate()
-                .filter(|(_, pooled)| !pooled.in_use && Some(pooled.last_run) != protected)
-                .min_by_key(|(_, pooled)| pooled.last_run);
+                .filter(|(_, pooled)| {
+                    !pooled.in_use
+                        && Some(pooled.last_run) != protected
+                        && (protected.is_none() || pooled.last_frame + 1 < self.frame)
+                })
+                .min_by_key(|(_, pooled)| (pooled.last_frame, pooled.last_run));
             let Some((index, _)) = oldest else {
                 break;
             };
@@ -582,7 +594,7 @@ impl Effects {
                 }
             }
         }
-        let textures = self.allocate(device, &effect.textures)?;
+        let textures = self.allocate(device, &effect.textures, &effect.steps)?;
         let snapshot = self.snapshot.clone();
         let sources = Sources {
             textures: &textures,
@@ -629,32 +641,54 @@ impl Effects {
         &mut self,
         device: &ID3D11Device,
         descriptions: &[EffectTexture],
+        steps: &[EffectStep],
     ) -> Result<Vec<Rc<Texture>>> {
-        descriptions
-            .iter()
-            .map(|description| {
-                let free = self.pool.iter().position(|pooled| {
-                    !pooled.in_use && pooled.texture.description == *description
-                });
-                let index = match free {
-                    Some(index) => index,
-                    None => {
-                        self.pool.push(PooledTexture {
-                            texture: Rc::new(Texture::for_effect(device, *description)?),
-                            in_use: false,
-                            last_frame: 0,
-                            last_run: 0,
-                        });
-                        self.pool.len() - 1
+        let mut lifetimes = texture_lifetimes(descriptions, steps);
+        let mut textures: Vec<Rc<Texture>> = Vec::with_capacity(descriptions.len());
+        for (slot, description) in descriptions.iter().enumerate() {
+            if let Some(first) = lifetimes.get(slot).and_then(|life| life.clear)
+                && let Some(previous) =
+                    lifetimes[..slot].iter().enumerate().position(|(i, life)| {
+                        life.clear.is_some() && life.last < first && descriptions[i] == *description
+                    })
+            {
+                lifetimes[previous].clear = None;
+                textures.push(textures[previous].clone());
+                continue;
+            }
+            let free = self
+                .pool
+                .iter()
+                .position(|pooled| !pooled.in_use && pooled.texture.description == *description);
+            let index = match free {
+                Some(index) => index,
+                None => {
+                    self.trim_for(texture_bytes(*description), Some(self.run));
+                    self.pool.push(PooledTexture {
+                        texture: Rc::new(Texture::for_effect(device, *description)?),
+                        in_use: false,
+                        last_frame: 0,
+                        last_run: 0,
+                    });
+                    #[cfg(test)]
+                    {
+                        let bytes: u64 = self
+                            .pool
+                            .iter()
+                            .map(|pooled| texture_bytes(pooled.texture.description))
+                            .sum();
+                        self.peak_pool_bytes = self.peak_pool_bytes.max(bytes);
                     }
-                };
-                let pooled = &mut self.pool[index];
-                pooled.in_use = true;
-                pooled.last_frame = self.frame;
-                pooled.last_run = self.run;
-                Ok(pooled.texture.clone())
-            })
-            .collect()
+                    self.pool.len() - 1
+                }
+            };
+            let pooled = &mut self.pool[index];
+            pooled.in_use = true;
+            pooled.last_frame = self.frame;
+            pooled.last_run = self.run;
+            textures.push(pooled.texture.clone());
+        }
+        Ok(textures)
     }
 
     fn prepare_image(
@@ -703,7 +737,7 @@ impl Effects {
                     }
                 }
                 let texture = Rc::new(Texture::for_effect(device, description)?);
-                let textures = self.allocate(device, textures)?;
+                let textures = self.allocate(device, textures, steps)?;
                 let sources = Sources {
                     textures: &textures,
                     snapshot: None,
@@ -1435,6 +1469,40 @@ fn texture_format(format: EffectFormat) -> DXGI_FORMAT {
         EffectFormat::R32Float => DXGI_FORMAT_R32_FLOAT,
         EffectFormat::R8Unorm => DXGI_FORMAT_R8_UNORM,
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct TextureLifetime {
+    clear: Option<usize>,
+    last: usize,
+}
+
+fn texture_lifetimes(textures: &[EffectTexture], steps: &[EffectStep]) -> Vec<TextureLifetime> {
+    if textures.len() < 2 || steps.len() < 2 {
+        return Vec::new();
+    }
+    let mut lives = vec![TextureLifetime::default(); textures.len()];
+    for (step_index, step) in steps.iter().enumerate().rev() {
+        if let EffectTarget::Texture { index, mip: 0 } = step.target()
+            && textures[index].mip_levels == 1
+        {
+            let life = &mut lives[index];
+            life.last = life.last.max(step_index);
+            life.clear = matches!(
+                step,
+                EffectStep::Draw { area: None, .. } | EffectStep::Program { area: None, .. }
+            )
+            .then_some(step_index);
+        }
+        for binding in step.bindings() {
+            if let EffectBinding::Texture(index) | EffectBinding::TextureMip(index, _) = *binding {
+                let life = &mut lives[index];
+                life.last = life.last.max(step_index);
+                life.clear = None;
+            }
+        }
+    }
+    lives
 }
 
 fn texture_bytes(texture: EffectTexture) -> u64 {
@@ -2193,6 +2261,103 @@ mod tests {
         // Red gets the green, green the blue and blue the red of cyan.
         assert_eq!(pixel(&image, 16, 32), [0, 255, 255, 255]);
         assert_ne!(pixel(&image, 16, 32), MAGENTA);
+        Ok(())
+    }
+
+    #[test]
+    fn effect_reuses_finished_textures_in_draw_chain() -> Result<()> {
+        let mut renderer = test_renderer(64, 64)?;
+        let mut effect = test_effects::inversion([0., 0., 64., 64.], SIZE);
+        let mut draw = effect.steps.pop().context("missing draw step")?;
+        for index in 0..4 {
+            effect.textures.push(EffectTexture {
+                size: SIZE,
+                format: EffectFormat::Rgba8Unorm,
+                mip_levels: 1,
+            });
+            let mut offscreen = draw.clone();
+            let EffectStep::Draw { target, area, .. } = &mut offscreen else {
+                unreachable!()
+            };
+            *target = EffectTarget::Texture { index, mip: 0 };
+            *area = None;
+            effect.steps.push(offscreen);
+            let EffectStep::Draw { bindings, .. } = &mut draw else {
+                unreachable!()
+            };
+            bindings[1] = EffectBinding::Texture(index);
+        }
+        effect.steps.push(draw);
+        let image = render(&mut renderer, &scene([effect]))?;
+        // Five inversions turn red into cyan while reusing two pooled textures for all four slots.
+        assert_eq!(pixel(&image, 32, 32), CYAN);
+        assert_eq!(renderer.effects.pool.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn effect_pool_evicts_before_allocating_over_budget() -> Result<()> {
+        assert_eq!(POOL_BYTES, 32 << 20);
+        let mut renderer = test_renderer(64, 64)?;
+        let budget = 64 * 64 * 4 + 56 * 56 * 4;
+        renderer.effects.pool_bytes_limit = budget;
+        render(
+            &mut renderer,
+            &scene([test_effects::channel_rotation([0., 0., 64., 64.], [48, 48])]),
+        )?;
+        render(
+            &mut renderer,
+            &scene([test_effects::channel_rotation([0., 0., 64., 64.], [64, 64])]),
+        )?;
+        assert_eq!(renderer.effects.pool.len(), 2);
+        render(
+            &mut renderer,
+            &scene([test_effects::channel_rotation([0., 0., 64., 64.], [56, 56])]),
+        )?;
+        assert_eq!(renderer.effects.pool.len(), 2);
+        let sizes: Vec<[u32; 2]> = renderer
+            .effects
+            .pool
+            .iter()
+            .map(|p| p.texture.description.size)
+            .collect();
+        assert!(sizes.contains(&[64, 64]));
+        assert!(sizes.contains(&[56, 56]));
+        assert!(!sizes.contains(&[48, 48]));
+        assert!(renderer.effects.peak_pool_bytes <= budget);
+        Ok(())
+    }
+
+    #[test]
+    fn steady_over_budget_effects_do_not_evict_each_other() -> Result<()> {
+        let mut renderer = test_renderer(64, 64)?;
+        renderer.effects.pool_bytes_limit = 64 * 64 * 4;
+        let two = scene([
+            test_effects::channel_rotation([0., 0., 32., 64.], [48, 48]),
+            test_effects::channel_rotation([32., 0., 32., 64.], [64, 64]),
+        ]);
+        render(&mut renderer, &two)?;
+        assert_eq!(renderer.effects.pool.len(), 2);
+        let mut ptrs_before: Vec<usize> = renderer
+            .effects
+            .pool
+            .iter()
+            .map(|p| Rc::as_ptr(&p.texture) as usize)
+            .collect();
+        ptrs_before.sort_unstable();
+
+        for _ in 0..3 {
+            render(&mut renderer, &two)?;
+        }
+        assert_eq!(renderer.effects.pool.len(), 2);
+        let mut ptrs_after: Vec<usize> = renderer
+            .effects
+            .pool
+            .iter()
+            .map(|p| Rc::as_ptr(&p.texture) as usize)
+            .collect();
+        ptrs_after.sort_unstable();
+        assert_eq!(ptrs_before, ptrs_after);
         Ok(())
     }
 }
