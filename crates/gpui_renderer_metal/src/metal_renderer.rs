@@ -603,12 +603,29 @@ impl MetalRenderer {
         }
     }
 
-    /// Frees the drawables that aren't on screen, and the depth textures. The layer keeps showing
-    /// its last frame, and the next one makes new buffers of the same size.
+    /// Frees the drawables that aren't on screen, depth textures, temporary effect/blur/group
+    /// targets, scratch buffers, spare atlas textures, and cached video surfaces. The layer keeps
+    /// showing its last frame, and the next one makes new buffers of the same size.
     pub fn release_buffers(&mut self) {
         self.depth_textures.clear();
         // A new drawable can have the address of an old one, but not its contents.
         self.drawable_damage.clear();
+        self.effects.release_temporaries();
+        self.custom.blur_targets.clear();
+        self.custom.blur_targets.shrink_to_fit();
+        self.group_targets.release_unused();
+        self.path_scratch.release();
+        self.partial_instance_scratch.release();
+        if self.offscreen.is_none() {
+            self.offscreen_instance_pool = None;
+        }
+        gpui::PlatformAtlas::release_spare_textures(&*self.sprite_atlas);
+        if self.has_cached_surfaces
+            && let Ok(cache) = new_core_video_texture_cache(&self.device)
+        {
+            self.core_video_texture_cache = cache;
+            self.has_cached_surfaces = false;
+        }
         if let Some(layer) = &self.layer {
             // Core Animation frees the drawables of a size as soon as the layer has another one.
             let size = layer.drawableSize();
@@ -2383,6 +2400,14 @@ struct PathScratch {
     tiles: Vec<gpui::PathTile>,
 }
 
+impl PathScratch {
+    fn release(&mut self) {
+        self.paints = Vec::new();
+        self.curves = Vec::new();
+        self.tiles = Vec::new();
+    }
+}
+
 #[derive(Default)]
 struct PartialInstanceScratch {
     quad_offsets: Vec<usize>,
@@ -2390,6 +2415,16 @@ struct PartialInstanceScratch {
     underline_offsets: Vec<usize>,
     monochrome_offsets: Vec<usize>,
     polychrome_offsets: Vec<usize>,
+}
+
+impl PartialInstanceScratch {
+    fn release(&mut self) {
+        self.quad_offsets = Vec::new();
+        self.shadow_offsets = Vec::new();
+        self.underline_offsets = Vec::new();
+        self.monochrome_offsets = Vec::new();
+        self.polychrome_offsets = Vec::new();
+    }
 }
 
 fn prepare_slice<'a, T>(
@@ -5038,6 +5073,64 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
         );
         let texture = acquire()?.texture();
         assert_eq!((texture.width(), texture.height()), (64, 48));
+        Ok(())
+    }
+
+    #[test]
+    fn release_buffers_drops_temporary_pools_and_scratch() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let mut scene = Scene::default();
+        let mut builder = gpui::PathBuilder::fill();
+        builder.move_to(gpui::point(gpui::px(4.), gpui::px(4.)));
+        builder.line_to(gpui::point(gpui::px(28.), gpui::px(4.)));
+        builder.line_to(gpui::point(gpui::px(16.), gpui::px(20.)));
+        builder.close();
+        scene.insert_primitive(gpui::PaintedPath::new(
+            builder.build()?,
+            1.,
+            gpui::ContentMask {
+                bounds: Bounds::new(
+                    gpui::point(gpui::px(0.), gpui::px(0.)),
+                    size(gpui::px(64.), gpui::px(64.)),
+                ),
+            },
+            gpui::blue().into(),
+        ));
+        scene.insert_primitive(gpui::PaintCustom::backdrop_effect(
+            Rc::new(gpui::test_effects::channel_rotation(
+                [0., 0., 64., 64.],
+                [64, 64],
+            )),
+            gpui::ContentMask {
+                bounds: Bounds::new(
+                    gpui::point(ScaledPixels(0.), ScaledPixels(0.)),
+                    size(ScaledPixels(64.), ScaledPixels(64.)),
+                ),
+            },
+        ));
+        scene.finish();
+
+        let target = size(DevicePixels(64), DevicePixels(64));
+        let before = renderer.render_scene_to_image(&scene, target)?;
+        let group = recorded_group_scene(0., 0., 32., 24.);
+        renderer.render_scene_to_image(&group, target)?;
+        renderer.group_targets.reclaim(true);
+        assert!(renderer.group_targets.has_free());
+        assert!(renderer.effects.pooled().0 > 0);
+        assert!(renderer.path_scratch.paints.capacity() > 0);
+        assert!(!renderer.depth_textures.is_empty());
+
+        renderer.release_buffers();
+        assert!(renderer.depth_textures.is_empty());
+        assert_eq!(renderer.path_scratch.paints.capacity(), 0);
+        assert_eq!(renderer.path_scratch.curves.capacity(), 0);
+        assert_eq!(renderer.path_scratch.tiles.capacity(), 0);
+        assert!(renderer.custom.blur_targets.is_empty());
+        assert!(!renderer.group_targets.has_free());
+        assert_eq!(renderer.effects.pooled(), (0, 0));
+
+        let after = renderer.render_scene_to_image(&scene, target)?;
+        assert!(before == after);
         Ok(())
     }
 

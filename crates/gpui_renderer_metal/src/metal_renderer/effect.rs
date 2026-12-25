@@ -369,18 +369,27 @@ impl EffectRenderer {
     /// The number and total size in bytes of the intermediate textures kept for later calls.
     #[cfg(test)]
     pub(super) fn pooled(&self) -> (usize, u64) {
-        let pool = &self.effects.pool;
-        (
-            pool.len(),
-            pool.iter().map(|pooled| pooled.key.bytes()).sum(),
-        )
+        self.effects.pooled()
     }
 }
 
 impl Effects {
+    #[cfg(test)]
+    pub(super) fn pooled(&self) -> (usize, u64) {
+        let bytes = self.pool.iter().map(|pooled| pooled.key.bytes());
+        (self.pool.len(), bytes.sum())
+    }
+
     /// Starts a frame of a scene, dropping temporary textures that the last frames didn't use.
     pub(super) fn begin_frame(&mut self) {
         self.begin_frame_keeping(IDLE_FRAMES);
+    }
+
+    /// Drops pooled temporary textures and dead cached images when a window stays hidden.
+    pub(super) fn release_temporaries(&mut self) {
+        self.pool.clear();
+        self.pool.shrink_to_fit();
+        self.release_dead_images();
     }
 
     fn begin_frame_keeping(&mut self, idle: u64) {

@@ -484,6 +484,12 @@ impl PlatformAtlas for CpuAtlas {
         textures.subpixel.trim();
     }
 
+    fn release_spare_textures(&self) {
+        let spares = &mut self.state.borrow_mut().backend.spare_polychrome;
+        spares.clear();
+        spares.shrink_to_fit();
+    }
+
     fn take_glyphs_invalidated(&self) -> bool {
         self.glyphs_invalidated.take()
     }
@@ -1069,5 +1075,42 @@ mod tests {
                 assert_eq!(reused.is_opaque, reused.has_only_opaque_colors());
             }
         }
+    }
+
+    #[test]
+    fn release_spare_textures_frees_idle_large_image_buffers() -> Result<()> {
+        let atlas = CpuAtlas::default();
+        let large = size(DevicePixels(2048), DevicePixels(2048));
+        let bytes = vec![255u8; 2048 * 2048 * 4];
+        let keys = [1usize, 2usize].map(|id| {
+            AtlasKey::Image(gpui::RenderImageParams {
+                image_id: gpui::ImageId(id),
+                frame_index: 0,
+            })
+        });
+        for key in &keys {
+            atlas.get_or_insert_with(key.clone(), &mut || {
+                Ok(Some((large, Cow::Borrowed(&bytes))))
+            })?;
+        }
+        for key in &keys {
+            atlas.remove(key);
+        }
+        assert_eq!(spare_count(&atlas), 2);
+        assert_eq!(spare_bytes(&atlas), 32 * 1024 * 1024);
+
+        atlas.release_spare_textures();
+        assert_eq!(spare_count(&atlas), 0);
+        assert_eq!(spare_bytes(&atlas), 0);
+
+        let key = AtlasKey::Image(gpui::RenderImageParams {
+            image_id: gpui::ImageId(3),
+            frame_index: 0,
+        });
+        let tile = atlas
+            .get_or_insert_with(key, &mut || Ok(Some((large, Cow::Borrowed(&bytes)))))?
+            .expect("tile inserted after releasing spares");
+        assert_eq!(tile.bounds.size, large);
+        Ok(())
     }
 }
