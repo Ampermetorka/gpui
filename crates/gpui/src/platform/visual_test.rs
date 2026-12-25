@@ -149,10 +149,6 @@ impl Platform for VisualTestPlatform {
         self.platform.open_url(url)
     }
 
-    fn register_url_scheme(&self, _url: &str) -> Task<Result<()>> {
-        Task::ready(Ok(()))
-    }
-
     fn prompt_for_paths(
         &self,
         _options: PathPromptOptions,
@@ -234,10 +230,6 @@ impl Platform for VisualTestPlatform {
 
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
         self.platform.keyboard_layout()
-    }
-
-    fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
-        ActivityGuard::noop()
     }
 
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {

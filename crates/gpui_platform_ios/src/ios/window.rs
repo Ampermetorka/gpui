@@ -15,9 +15,9 @@ use super::{IosDisplay, platform::IosPlatformState};
 use gpui::{
     AnyWindowHandle, BackGestureEvent, BackGesturePhase, Bounds, Capslock, Corners, DevicePixels,
     DisplayId, Edges, GpuSpecs, Modifiers, ModifiersChangedEvent, Pixels, PlatformAtlas,
-    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration, TextInputStateChange,
-    TouchEvent, TouchId, TouchPhase, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    RequestFrameOptions, Scene, Size, TextInputConfiguration, TextInputStateChange, TouchEvent,
+    TouchId, TouchPhase, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
     WindowCallbacks, WindowInsets, WindowParams, WindowVisibility, px, size,
 };
 use gpui_platform_apple::main_thread_marker;
@@ -944,16 +944,6 @@ impl PlatformWindow for IosWindow {
         handler
     }
 
-    fn prompt(
-        &self,
-        _level: PromptLevel,
-        _msg: &str,
-        _detail: Option<&str>,
-        _answers: &[PromptButton],
-    ) -> Option<futures::channel::oneshot::Receiver<usize>> {
-        None
-    }
-
     fn activate(&self) {
         self.window.makeKeyAndVisible();
     }
@@ -1015,10 +1005,6 @@ impl PlatformWindow for IosWindow {
 
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.renderer.lock().sprite_atlas().clone()
-    }
-
-    fn is_subpixel_rendering_supported(&self) -> bool {
-        false
     }
 
     fn supports_backdrop_effects(&self) -> bool {

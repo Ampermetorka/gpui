@@ -262,10 +262,6 @@ impl Platform for TestPlatform {
         Box::new(TestKeyboardLayout)
     }
 
-    fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
-        ActivityGuard::noop()
-    }
-
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
         let count = self.idle_sleep_prevention_count.clone();
         let fails = self.idle_sleep_prevention_fails.get();
@@ -497,14 +493,8 @@ impl Platform for TestPlatform {
         self.system_notifications.borrow_mut().response_callback = Some(callback);
     }
 
-    fn add_recent_document(&self, _paths: &Path) {}
-
     fn app_path(&self) -> Result<std::path::PathBuf> {
         Ok(std::env::current_exe()?)
-    }
-
-    fn path_for_auxiliary_executable(&self, name: &str) -> Result<std::path::PathBuf> {
-        gpui_util::sibling_executable(name)
     }
 
     fn set_cursor_style(&self, style: crate::CursorStyle) {
@@ -544,10 +534,6 @@ impl Platform for TestPlatform {
 
     fn delete_credentials(&self, key: &str) -> Task<Result<()>> {
         self.credentials.borrow_mut().remove(key);
-        Task::ready(Ok(()))
-    }
-
-    fn register_url_scheme(&self, _: &str) -> Task<anyhow::Result<()>> {
         Task::ready(Ok(()))
     }
 

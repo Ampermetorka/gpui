@@ -8,7 +8,6 @@ use std::{
 };
 
 use calloop::ping::Ping;
-use futures::channel::oneshot::Receiver;
 use gpui_util::collections::FxHashMap;
 
 use raw_window_handle as rwh;
@@ -44,8 +43,8 @@ use gpui::{
     AnyWindowHandle, BackdropEffect, Bounds, Capslock, Corners, Decorations, DevicePixels,
     EffectBuild, EffectState, ExternalContentKinds, ExternalDragPayload, FileDropEvent, FocusId,
     FrameRequestSource, GpuSpecs, InputRegion, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Task, Tiling, WindowAppearance,
+    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    RequestFrameOptions, ResizeEdge, Scene, Size, Task, Tiling, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowCallbacks, WindowControls, WindowDecorations,
     WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
@@ -2728,16 +2727,6 @@ impl PlatformWindow for WaylandWindow {
             | gpui::TextInputStateChange::SelectionChanged
             | gpui::TextInputStateChange::ContentChanged => {}
         }
-    }
-
-    fn prompt(
-        &self,
-        _level: PromptLevel,
-        _msg: &str,
-        _detail: Option<&str>,
-        _answers: &[PromptButton],
-    ) -> Option<Receiver<usize>> {
-        None
     }
 
     fn activate(&self) {

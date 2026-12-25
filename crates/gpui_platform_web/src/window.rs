@@ -9,10 +9,9 @@ use std::{cell::Cell, cell::RefCell, rc::Rc};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Decorations, DevicePixels, FrameRequestSource, GpuSpecs,
     Modifiers, MouseButton, Pixels, PlatformAtlas, PlatformDisplay, PlatformInputHandler,
-    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size,
-    TextInputConfiguration, TextInputStateChange, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowCallbacks, WindowControls, WindowInsets, WindowParams, WindowVisibility,
-    px,
+    PlatformWindow, Point, RequestFrameOptions, ResizeEdge, Scene, Size, TextInputConfiguration,
+    TextInputStateChange, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowCallbacks, WindowControls, WindowInsets, WindowParams, WindowVisibility, px,
 };
 use gpui_renderer_wgpu::{WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 use wasm_bindgen::prelude::*;
@@ -847,16 +846,6 @@ impl PlatformWindow for WebWindow {
         }
     }
 
-    fn prompt(
-        &self,
-        _level: PromptLevel,
-        _msg: &str,
-        _detail: Option<&str>,
-        _answers: &[PromptButton],
-    ) -> Option<futures::channel::oneshot::Receiver<usize>> {
-        None
-    }
-
     fn activate(&self) {
         // The browser decides whether the page gets the focus. Marking the window
         // active here would hide the later transition from `refresh_active_status`.
@@ -1022,8 +1011,6 @@ impl PlatformWindow for WebWindow {
     fn window_decorations(&self) -> Decorations {
         Decorations::Server
     }
-
-    fn set_app_id(&mut self, _app_id: &str) {}
 
     fn window_controls(&self) -> WindowControls {
         WindowControls {

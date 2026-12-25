@@ -2147,8 +2147,6 @@ impl PlatformWindow for MacWindow {
         window_title(self.0.lock().native_window())
     }
 
-    fn set_app_id(&mut self, _app_id: &str) {}
-
     fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
         let mut this = self.0.lock();
         this.input_region = InputRegion::from_bounds(region);
@@ -2206,10 +2204,6 @@ impl PlatformWindow for MacWindow {
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {
         self.0.as_ref().lock().background_appearance
-    }
-
-    fn is_subpixel_rendering_supported(&self) -> bool {
-        false
     }
 
     fn set_edited(&mut self, edited: bool) {

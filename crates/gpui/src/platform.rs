@@ -439,8 +439,10 @@ pub trait Platform: 'static {
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>);
     fn quit(&self);
     /// Returns whether [`QuitMode::Default`](crate::QuitMode::Default) quits the
-    /// application when its last window closes.
-    fn quits_after_last_window_by_default(&self) -> bool;
+    /// application when its last window closes. By default it keeps running.
+    fn quits_after_last_window_by_default(&self) -> bool {
+        false
+    }
     /// Returns the callbacks that the `on_*` methods below fill in.
     fn callbacks(&self) -> Rc<PlatformCallbacks>;
     /// Switches a capable platform between headless and windowed modes. See
@@ -504,7 +506,11 @@ pub trait Platform: 'static {
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
         self.callbacks().open_urls.set(callback);
     }
-    fn register_url_scheme(&self, url: &str) -> Task<Result<()>>;
+    /// Makes this application open links with the scheme. By default nothing happens, as on iOS,
+    /// which reads the schemes from `Info.plist`.
+    fn register_url_scheme(&self, _url: &str) -> Task<Result<()>> {
+        Task::ready(Ok(()))
+    }
 
     fn prompt_for_paths(
         &self,
@@ -596,7 +602,9 @@ pub trait Platform: 'static {
     /// Registers the callback invoked when the system's thermal state changes.
     fn on_thermal_state_change(&self, _callback: Box<dyn FnMut()>) {}
     /// Prevents App Nap-style throttling without inhibiting idle sleep.
-    fn prevent_app_nap(&self, reason: &str) -> ActivityGuard;
+    fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
+        ActivityGuard::noop()
+    }
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>>;
 
     /// Returns the operating system's power mode, or [`PowerMode::Unknown`]
@@ -666,7 +674,9 @@ pub trait Platform: 'static {
         None
     }
     fn app_path(&self) -> Result<PathBuf>;
-    fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf>;
+    fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
+        gpui_util::sibling_executable(name)
+    }
 
     fn set_cursor_style(&self, style: CursorStyle);
 
@@ -1658,13 +1668,16 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
         self.callbacks().input_handler.take()
     }
+    /// Shows a dialog of the system. GPUI draws the prompt itself where this returns `None`.
     fn prompt(
         &self,
-        level: PromptLevel,
-        msg: &str,
-        detail: Option<&str>,
-        answers: &[PromptButton],
-    ) -> Option<oneshot::Receiver<usize>>;
+        _level: PromptLevel,
+        _msg: &str,
+        _detail: Option<&str>,
+        _answers: &[PromptButton],
+    ) -> Option<oneshot::Receiver<usize>> {
+        None
+    }
     fn activate(&self);
     /// Requests that the operating system draw attention to this window.
     fn request_attention(&self) {}
@@ -1742,7 +1755,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn schedule_frame(&self) {}
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
-    fn is_subpixel_rendering_supported(&self) -> bool;
+    fn is_subpixel_rendering_supported(&self) -> bool {
+        false
+    }
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 
     /// Whether the window's renderer draws [`crate::BackdropEffect`]s. If that changes, the window has to be drawn

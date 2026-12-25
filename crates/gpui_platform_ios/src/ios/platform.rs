@@ -199,11 +199,6 @@ impl Platform for IosPlatform {
         super::application::run(&self.0, on_finish_launching);
     }
 
-    fn quits_after_last_window_by_default(&self) -> bool {
-        // The system decides when an iOS app terminates.
-        false
-    }
-
     fn quit(&self) {
         // iOS apps cannot programmatically quit - they can only be terminated by the user
         // or the system. We can suspend to background though.
@@ -287,11 +282,6 @@ impl Platform for IosPlatform {
 
             Self::open_url_with_system(&native_url);
         }
-    }
-
-    fn register_url_scheme(&self, _url: &str) -> Task<Result<()>> {
-        // URL schemes on iOS are registered in Info.plist, not programmatically
-        Task::ready(Ok(()))
     }
 
     fn prompt_for_paths(

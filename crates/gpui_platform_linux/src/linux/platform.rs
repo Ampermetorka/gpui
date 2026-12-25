@@ -738,10 +738,6 @@ impl Platform for LinuxPlatform {
         });
     }
 
-    fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
-        ActivityGuard::noop()
-    }
-
     #[cfg(not(any(feature = "wayland", feature = "x11")))]
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
         Task::ready(Err(anyhow!(
@@ -1134,10 +1130,6 @@ impl Platform for LinuxPlatform {
         Ok(strip_deleted_suffix(env::current_exe()?, Path::exists))
     }
 
-    fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
-        gpui_util::sibling_executable(name)
-    }
-
     fn set_cursor_style(&self, style: CursorStyle) {
         self.connection.borrow().set_cursor_style(style)
     }
@@ -1246,8 +1238,6 @@ impl Platform for LinuxPlatform {
             .read_clipboard(kind, &self.clipboard_image_preferences.borrow())
             .map(normalize_clipboard_text)
     }
-
-    fn add_recent_document(&self, _path: &Path) {}
 }
 
 async fn write_keyring_credentials(

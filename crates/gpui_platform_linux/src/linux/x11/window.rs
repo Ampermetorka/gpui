@@ -15,10 +15,10 @@ use gpui::{
     AnyWindowHandle, BackdropEffect, Bounds, Decorations, DevicePixels, DisplayId, EffectBuild,
     EffectState, ExternalContentKinds, ExternalDragPayload, FileDropEvent, ForegroundExecutor,
     GpuSpecs, InputRegion, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
-    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
-    ResizeEdge, ScaledPixels, Scene, Size, Task, Tiling, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowCallbacks, WindowDecorations, WindowKind,
-    WindowParams, WindowVisibility, popup::PopupNotSupportedError, px,
+    PlatformInputHandler, PlatformWindow, Point, RequestFrameOptions, ResizeEdge, ScaledPixels,
+    Scene, Size, Task, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowCallbacks, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
+    popup::PopupNotSupportedError, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuSurfaceConfig};
 
@@ -2762,16 +2762,6 @@ impl PlatformWindow for X11Window {
             gpui::TextInputStateChange::FocusGained
             | gpui::TextInputStateChange::SelectionChanged => {}
         }
-    }
-
-    fn prompt(
-        &self,
-        _level: PromptLevel,
-        _msg: &str,
-        _detail: Option<&str>,
-        _answers: &[PromptButton],
-    ) -> Option<futures::channel::oneshot::Receiver<usize>> {
-        None
     }
 
     fn activate(&self) {

@@ -655,10 +655,6 @@ impl Platform for WindowsPlatform {
         )
     }
 
-    fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
-        ActivityGuard::noop()
-    }
-
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
         Task::ready(
             PowerRequest::prevent_idle_sleep(reason)
@@ -1066,10 +1062,6 @@ impl Platform for WindowsPlatform {
 
     fn app_path(&self) -> Result<PathBuf> {
         Ok(std::env::current_exe()?)
-    }
-
-    fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
-        gpui_util::sibling_executable(name)
     }
 
     fn set_cursor_style(&self, style: CursorStyle) {
