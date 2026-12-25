@@ -66,6 +66,16 @@ impl TestWindow {
         let pixel = image.unwrap().reply().unwrap().data;
         u32::from_ne_bytes(pixel.try_into().unwrap())
     }
+
+    /// Vulkan presents on a thread of its own, so the pixel can arrive after `draw` returns.
+    #[track_caller]
+    fn assert_first_pixel(&self, expected: u32) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && self.first_pixel() != expected {
+            std::thread::yield_now();
+        }
+        assert_eq!(self.first_pixel(), expected);
+    }
 }
 
 impl rwh::HasWindowHandle for TestWindow {
@@ -129,7 +139,7 @@ fn isolated_display_shows_nothing_behind_opaque_windows() {
         renderer.update_transparency(transparent);
         // The app paints nothing here, as in the corners of a rounded root element.
         assert!(draw(&mut renderer));
-        assert_eq!(window.first_pixel(), expected, "transparent: {transparent}");
+        window.assert_first_pixel(expected);
     }
 }
 
@@ -187,7 +197,7 @@ fn isolated_display_moves_a_window_from_a_lost_gpu_to_a_new_one() {
     assert_eq!(renderer.viewport_size(), surface_size(48));
     assert!(Rc::ptr_eq(renderer.sprite_atlas(), &atlas));
     assert!(draw(&mut renderer));
-    assert_eq!(window.first_pixel(), 0xff00_0000);
+    window.assert_first_pixel(0xff00_0000);
 }
 
 // On a machine without a GPU, only a software renderer can take over.
@@ -212,7 +222,7 @@ fn isolated_display_draws_again_if_no_gpu_comes_back() {
     assert!(!renderer.device_lost());
     assert!(Rc::ptr_eq(renderer.sprite_atlas(), &atlas));
     assert!(draw(&mut renderer));
-    assert_eq!(window.first_pixel(), 0xff00_0000);
+    window.assert_first_pixel(0xff00_0000);
 }
 
 #[test]
@@ -265,7 +275,7 @@ fn isolated_display_draws_again_after_a_surface_was_released() {
         }
         assert_eq!(renderer.viewport_size(), surface_size(width));
         assert!(Rc::ptr_eq(renderer.sprite_atlas(), &atlas));
-        assert_eq!(window.first_pixel(), expected);
+        window.assert_first_pixel(expected);
     }
 }
 
