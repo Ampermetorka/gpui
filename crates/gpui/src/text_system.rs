@@ -45,6 +45,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
+use unicode_properties::{EmojiStatus, UnicodeEmoji as _};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 /// An opaque identifier for a specific font.
@@ -74,6 +75,55 @@ const UNDERLINE_DESCENT_OFFSET_FACTOR: f32 = 0.618;
 pub fn underline_y_offset(line_height: Pixels, ascent: Pixels, descent: Pixels) -> Pixels {
     let padding_top = (line_height - ascent - descent) / 2.;
     padding_top + ascent + descent * UNDERLINE_DESCENT_OFFSET_FACTOR
+}
+
+/// Returns whether `grapheme` should look like an emoji rather than text, by the rules of
+/// UTS #51.
+pub fn has_emoji_presentation(grapheme: &str) -> bool {
+    if grapheme.contains('\u{FE0E}') {
+        return false;
+    }
+    let mut characters = grapheme.chars();
+    let Some(base) = characters.next().filter(|base| base.is_emoji_char()) else {
+        return false;
+    };
+    match characters.next() {
+        // Digits, `#` and `*` are emoji only in a keycap.
+        Some('\u{FE0F}') => !base.is_ascii() || characters.next() == Some('\u{20E3}'),
+        // Skin tones
+        Some('\u{1F3FB}'..='\u{1F3FF}') => !base.is_ascii(),
+        // One emoji of a joined sequence is enough: the heart of heart on fire (U+2764 U+200D
+        // U+1F525) and the staff of a health worker (U+1F469 U+200D U+2695) are text on their own.
+        Some('\u{200D}') => {
+            is_emoji_by_default(base)
+                || !base.is_ascii() && characters.any(starts_or_requests_emoji)
+        }
+        _ => is_emoji_by_default(base),
+    }
+}
+
+/// Returns whether a grapheme with `character` can have emoji presentation. Rules out most text
+/// without splitting it into graphemes.
+pub fn starts_or_requests_emoji(character: char) -> bool {
+    character == '\u{FE0F}' || is_emoji_by_default(character)
+}
+
+/// Returns whether `character` has the Unicode `Emoji_Presentation` property.
+pub fn is_emoji_by_default(character: char) -> bool {
+    // Every shaped character comes through here, and `emoji_status` searches a table. Skip it for
+    // most scripts.
+    matches!(character, '\u{231A}'..='\u{2B55}' | '\u{1F004}'..='\u{1FFFF}')
+        && has_emoji_presentation_property(character)
+}
+
+fn has_emoji_presentation_property(character: char) -> bool {
+    matches!(
+        character.emoji_status(),
+        EmojiStatus::EmojiPresentation
+            | EmojiStatus::EmojiPresentationAndModifierBase
+            | EmojiStatus::EmojiPresentationAndEmojiComponent
+            | EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
+    )
 }
 
 const MAX_REPORTED_MISSING_GLYPHS: usize = 1024;
@@ -2552,5 +2602,67 @@ mod baseline_offset_tests {
         // Text is painted on the baseline of its layout.
         let layout = platform.layout_line("a", font_size, &[FontRun { font_id, len: 1 }]);
         assert_eq!(layout.baseline_offset(line_height), baseline);
+    }
+}
+
+#[cfg(test)]
+mod emoji_presentation_tests {
+    use super::*;
+
+    #[test]
+    fn emoji_by_default_covers_the_unicode_property() {
+        for character in '\0'..=char::MAX {
+            assert_eq!(
+                is_emoji_by_default(character),
+                has_emoji_presentation_property(character),
+                "{character:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn emoji_presentation_follows_selectors_keycaps_and_zwj() {
+        for emoji in [
+            "\u{2B50}",
+            "\u{1F600}",
+            "\u{1F1EF}\u{1F1F5}",
+            "\u{25B6}\u{FE0F}",
+            "\u{2639}\u{FE0F}",
+            "\u{261D}\u{1F3FD}",
+            "1\u{FE0F}\u{20E3}",
+            "#\u{FE0F}\u{20E3}",
+            "*\u{FE0F}\u{20E3}",
+            "\u{1F469}\u{200D}\u{1F4BB}",
+            "\u{1F469}\u{200D}\u{2695}",
+            "\u{1F3F4}\u{200D}\u{2620}",
+            "\u{2764}\u{200D}\u{1F525}",
+        ] {
+            assert!(has_emoji_presentation(emoji), "{emoji:?}");
+        }
+        for text in [
+            "",
+            "a",
+            "字",
+            "1",
+            "©",
+            "™",
+            "1\u{FE0F}",
+            "#\u{FE0F}",
+            "*\u{FE0F}",
+            "a\u{FE0F}",
+            "a\u{FE0F}\u{20E3}",
+            "1\u{1F3FD}",
+            "1\u{200D}\u{1F525}",
+            "\u{25B6}",
+            "\u{2639}",
+            "\u{2764}",
+            "\u{2764}\u{200D}a",
+            "\u{25B6}\u{FE0E}",
+            "\u{2B50}\u{FE0E}",
+            "\u{1F600}\u{FE0E}",
+            "\u{2764}\u{200D}\u{1F525}\u{FE0E}",
+        ] {
+            assert!(!has_emoji_presentation(text), "{text:?}");
+        }
     }
 }

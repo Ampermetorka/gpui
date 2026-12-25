@@ -1078,7 +1078,7 @@ pub(super) mod tests {
                 matches!(class, CS | EN | ES | ET | L | ON | WS),
                 "{ch:?} {class:?}"
             );
-            assert!(!super::super::asks_for_emoji(ch), "{ch:?}");
+            assert!(!gpui::starts_or_requests_emoji(ch), "{ch:?}");
             assert!(!super::super::has_complex_script(
                 ch.encode_utf8(&mut [0; 4])
             ));

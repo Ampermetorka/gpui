@@ -30,7 +30,6 @@ use gpui_util::{
 };
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard, RwLockWriteGuard};
 use smallvec::SmallVec;
-use unicode_properties::{EmojiStatus, UnicodeEmoji as _};
 use unicode_segmentation::UnicodeSegmentation as _;
 use windows::{
     Win32::{
@@ -2567,46 +2566,6 @@ fn join_emoji_glyphs(text: &str, runs: &mut [ShapedRun]) {
     }
 }
 
-/// Returns whether `grapheme` should look like an emoji rather than text, by the rules of
-/// UTS #51.
-fn has_emoji_presentation(grapheme: &str) -> bool {
-    let mut characters = grapheme.chars();
-    let Some(base) = characters.next().filter(|base| base.is_emoji_char()) else {
-        return false;
-    };
-    match characters.next() {
-        Some('\u{FE0E}') => false,
-        // Digits, `#` and `*` are emoji only in a keycap.
-        Some('\u{FE0F}') => !base.is_ascii() || characters.next() == Some('\u{20E3}'),
-        // Skin tones
-        Some('\u{1F3FB}'..='\u{1F3FF}') => true,
-        _ => is_emoji_by_default(base),
-    }
-}
-
-/// Returns whether a grapheme with `character` can have emoji presentation. Rules out most text
-/// without splitting it into graphemes.
-fn starts_or_requests_emoji(character: char) -> bool {
-    character == '\u{FE0F}' || is_emoji_by_default(character)
-}
-
-fn is_emoji_by_default(character: char) -> bool {
-    // Every shaped character comes through here, and `emoji_status` searches a table. Skip it for
-    // most scripts.
-    matches!(character, '\u{231A}'..='\u{2B55}' | '\u{1F004}'..='\u{1FFFF}')
-        && has_emoji_presentation_property(character)
-}
-
-fn has_emoji_presentation_property(character: char) -> bool {
-    matches!(
-        character.emoji_status(),
-        EmojiStatus::EmojiPresentation
-            | EmojiStatus::EmojiPresentationAndModifierBase
-            | EmojiStatus::EmojiPresentationAndEmojiComponent
-            | EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
-    )
-}
-
 /// Interprets an optional DirectWrite array pointer as a slice, treating a
 /// null pointer with a zero length as an empty slice. A null pointer with a
 /// nonzero length fails with `null_error_message`.
@@ -4712,41 +4671,6 @@ mod tests {
             [(0, true), (6, false), (13, false), (19, true)]
         );
         Ok(())
-    }
-
-    #[test]
-    fn emoji_by_default_covers_the_unicode_property() {
-        for character in '\0'..=char::MAX {
-            assert_eq!(
-                super::is_emoji_by_default(character),
-                super::has_emoji_presentation_property(character),
-                "{character:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn emoji_presentation_follows_selectors_and_keycaps() {
-        for emoji in [
-            "\u{2B50}",
-            "\u{1F600}",
-            "\u{25B6}\u{FE0F}",
-            "\u{261D}\u{1F3FD}",
-            "1\u{FE0F}\u{20E3}",
-        ] {
-            assert!(super::has_emoji_presentation(emoji), "{emoji:?}");
-        }
-        for text in [
-            "",
-            "1",
-            "1\u{FE0F}",
-            "a\u{FE0F}\u{20E3}",
-            "\u{25B6}",
-            "\u{25B6}\u{FE0E}",
-            "\u{2B50}\u{FE0E}",
-        ] {
-            assert!(!super::has_emoji_presentation(text), "{text:?}");
-        }
     }
 
     #[test]

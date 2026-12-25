@@ -25,7 +25,8 @@ use gpui::{
     Font, FontData, FontFaceInfo, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun,
     GenericFontFamily, GlyphId, IsZero as _, LineLayout, MissingGlyph, MissingGlyphSink, Pixels,
     PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ShapedGlyph,
-    ShapedRun, SharedString, Size, TextRenderingMode, point, px, size, swap_rgba_pa_to_bgra,
+    ShapedRun, SharedString, Size, TextRenderingMode, has_emoji_presentation, point, px, size,
+    starts_or_requests_emoji, swap_rgba_pa_to_bgra,
 };
 
 use gpui_util::{
@@ -49,7 +50,6 @@ use swash::{
     scale::{Render, ScaleContext, Source, StrikeWith, outline::Outline},
     zeno::{Format, Mask, Origin, Placement, Scratch, Style as ZenoStyle, Transform, Vector},
 };
-use unicode_properties::{EmojiStatus, UnicodeEmoji as _};
 use unicode_script::{Script, UnicodeScript as _};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -2462,7 +2462,7 @@ impl CosmicTextSystemState {
     ) {
         let run_text = text.get(run_start..run_start + run.len);
         let run_text = run_text.unwrap_or_default();
-        if run_text.is_ascii() || !run_text.contains(asks_for_emoji) {
+        if run_text.is_ascii() || !run_text.contains(starts_or_requests_emoji) {
             return;
         }
         for (offset, grapheme) in run_text.grapheme_indices(true) {
@@ -3128,28 +3128,6 @@ impl CosmicTextSystemState {
 /// Whether a font family is named after emoji, such as Noto Color Emoji, Twemoji and OpenMoji.
 fn is_emoji_family(family: &str) -> bool {
     family.contains("moji") || family.contains("Moji")
-}
-
-/// Whether `grapheme` is shown as an emoji rather than as text:
-/// <https://www.unicode.org/reports/tr51/#Presentation_Style>.
-fn has_emoji_presentation(grapheme: &str) -> bool {
-    grapheme.contains(asks_for_emoji) && !grapheme.contains('\u{fe0e}')
-}
-
-/// Whether `character` is an emoji by default, or U+FE0F, which turns others into one.
-fn asks_for_emoji(character: char) -> bool {
-    match character {
-        '\u{fe0f}' => true,
-        // No emoji by default comes before U+231A, so most text needs no lookup.
-        '\u{231a}'.. => matches!(
-            character.emoji_status(),
-            EmojiStatus::EmojiPresentation
-                | EmojiStatus::EmojiPresentationAndModifierBase
-                | EmojiStatus::EmojiPresentationAndEmojiComponent
-                | EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
-        ),
-        _ => false,
-    }
 }
 
 fn span_metadata(font_id: FontId, right_to_left: bool) -> usize {
@@ -4378,17 +4356,34 @@ mod tests {
         data
     }
 
+    /// A font named `family`, which has as many letters as "GpuiTestColor". Lilex has its only
+    /// emoji "©" too, but not in color.
+    fn color_emoji_font(family: &str) -> Vec<u8> {
+        const FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
+        let mut font = rename_family(FONT, "GpuiTestColor", family);
+        // The last and first characters of the segments of `cmap`, then what to add to get glyphs.
+        let [from, to] = [
+            [
+                0x41_u16, 0x6d, 0xffff, 0, 0x41, 0x6d, 0xffff, 0xffc0, 0xff96,
+            ],
+            [0x6d, 0xa9, 0xffff, 0, 0x6d, 0xa9, 0xffff, 0xff96, 0xff58],
+        ]
+        .map(|segments| segments.map(u16::to_be_bytes).concat());
+        let start = font.windows(from.len()).position(|bytes| bytes == from);
+        let start = start.expect("the font has the letters \"A\" and \"m\"");
+        font[start..start + to.len()].copy_from_slice(&to);
+        font
+    }
+
     #[test]
     fn emoji_use_a_font_that_draws_them_in_color() -> Result<()> {
-        // Its color glyph is "A", and U+FE0F asks for it.
-        const COLOR_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
-        let text = "AA\u{fe0f}A";
+        let text = "A©\u{fe0f}A";
         let text_system = CosmicTextSystem::new_without_system_fonts("Lilex");
         text_system.add_fonts(vec![
             Cow::Borrowed(LILEX),
-            Cow::Borrowed(COLOR_FONT),
+            Cow::Owned(color_emoji_font("GpuiTestColor")),
             Cow::Owned(rename_family(LILEX, "Lilex", "Emoji")),
-            Cow::Owned(rename_family(COLOR_FONT, "GpuiTestColor", "GpuiTestEmoji")),
+            Cow::Owned(color_emoji_font("GpuiTestEmoji")),
         ])?;
         // Loaded as fallbacks first, the fonts would have a second ID.
         for family in text_system.all_font_names() {
@@ -4418,7 +4413,7 @@ mod tests {
                     .map(|run| run.font_id)
             };
             assert_eq!(
-                [0, 1, 5].map(font_at),
+                [0, 1, 6].map(font_at),
                 [Some(font_id), Some(emoji_font_id), Some(font_id)],
                 "{family} with {fallback:?}"
             );
@@ -4483,16 +4478,15 @@ mod tests {
 
     #[test]
     fn primary_and_fallback_color_fonts_do_not_load_system_emoji_fonts() -> Result<()> {
-        const COLOR_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
         let text_system = CosmicTextSystem::new_without_system_fonts("Lilex");
         text_system.add_fonts(vec![
             Cow::Borrowed(LILEX),
-            Cow::Borrowed(COLOR_FONT),
-            Cow::Owned(rename_family(COLOR_FONT, "GpuiTestColor", "UnusedEmoji01")),
+            Cow::Owned(color_emoji_font("GpuiTestColor")),
+            Cow::Owned(color_emoji_font("UnusedEmoji01")),
         ])?;
 
         let primary_color = text_system.font_id(&gpui::font("GpuiTestColor"))?;
-        let text = "A\u{fe0f}";
+        let text = "©\u{fe0f}";
         let _ = text_system.layout_line(
             text,
             gpui::px(16.),
@@ -4535,16 +4529,15 @@ mod tests {
 
     #[test]
     fn system_emoji_fallback_loads_only_until_first_color_match() -> Result<()> {
-        const COLOR_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
         let text_system = CosmicTextSystem::new_without_system_fonts("Lilex");
         text_system.add_fonts(vec![
             Cow::Borrowed(LILEX),
             Cow::Owned(rename_family(LILEX, "Lilex", "Emoji")),
-            Cow::Owned(rename_family(COLOR_FONT, "GpuiTestColor", "FirstEmoji001")),
-            Cow::Owned(rename_family(COLOR_FONT, "GpuiTestColor", "SecondEmoji02")),
+            Cow::Owned(color_emoji_font("FirstEmoji001")),
+            Cow::Owned(color_emoji_font("SecondEmoji02")),
         ])?;
         let font_id = text_system.font_id(&gpui::font("Lilex"))?;
-        let text = "AA\u{fe0f}A";
+        let text = "A©\u{fe0f}A";
         let layout = text_system.layout_line(
             text,
             gpui::px(16.),
@@ -4575,11 +4568,10 @@ mod tests {
 
     #[test]
     fn add_fonts_invalidates_cached_emoji_face_candidates() -> Result<()> {
-        const COLOR_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
         let text_system = CosmicTextSystem::new_without_system_fonts("Lilex");
         text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
         let font_id = text_system.font_id(&gpui::font("Lilex"))?;
-        let text = "A\u{fe0f}";
+        let text = "©\u{fe0f}";
         let _ = text_system.layout_line(
             text,
             gpui::px(16.),
@@ -4593,11 +4585,7 @@ mod tests {
             Some(0)
         );
 
-        text_system.add_fonts(vec![Cow::Owned(rename_family(
-            COLOR_FONT,
-            "GpuiTestColor",
-            "LateEmojiFont",
-        ))])?;
+        text_system.add_fonts(vec![Cow::Owned(color_emoji_font("LateEmojiFont"))])?;
         assert!(text_system.0.read().emoji_faces.is_none());
         let layout = text_system.layout_line(
             text,
@@ -4666,24 +4654,6 @@ mod tests {
             );
         }
         Ok(())
-    }
-
-    #[test]
-    fn emoji_presentation_depends_on_the_whole_grapheme() {
-        for text in [
-            "😀",
-            "🇯🇵",
-            "👩\u{200d}💻",
-            "☹\u{fe0f}",
-            "1\u{fe0f}\u{20e3}",
-            "☝🏽",
-            "❤\u{200d}🔥",
-        ] {
-            assert!(has_emoji_presentation(text), "{text}");
-        }
-        for text in ["a", "字", "1", "©", "™", "☹", "❤", "😀\u{fe0e}"] {
-            assert!(!has_emoji_presentation(text), "{text}");
-        }
     }
 
     /// Every code point of `Bidi_Class=B`, each of which starts a new bidi
@@ -6320,10 +6290,9 @@ mod tests {
 
     #[test]
     fn system_emoji_fonts_are_promoted_lazily_one_at_a_time() -> Result<()> {
-        const COLOR_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
         let mut system_db = cosmic_text::fontdb::Database::new();
-        system_db.load_font_data(rename_family(COLOR_FONT, "GpuiTestColor", "FirstEmoji001"));
-        system_db.load_font_data(rename_family(COLOR_FONT, "GpuiTestColor", "SecondEmoji02"));
+        system_db.load_font_data(color_emoji_font("FirstEmoji001"));
+        system_db.load_font_data(color_emoji_font("SecondEmoji02"));
 
         let text_system =
             CosmicTextSystem::from_locale_and_system_db("en-US".to_string(), system_db, "Lilex");
@@ -6331,7 +6300,7 @@ mod tests {
         let font_id = text_system.font_id(&gpui::font("Lilex"))?;
         assert_eq!(text_system.0.read().font_system.db().len(), 1);
 
-        let text = "AA\u{fe0f}A";
+        let text = "A©\u{fe0f}A";
         let layout = text_system.layout_line(
             text,
             gpui::px(16.),

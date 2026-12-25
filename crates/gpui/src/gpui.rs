@@ -402,6 +402,8 @@ pub use text_system::{
     font_name_with_fallbacks, font_name_with_fallbacks_shared, underline_y_offset,
 };
 #[doc(hidden)]
+pub use text_system::{has_emoji_presentation, is_emoji_by_default, starts_or_requests_emoji};
+#[doc(hidden)]
 pub use touches::Touches;
 pub use transformation::{Easing, TimedTransformation, Transformation, TransformationMatrix};
 pub use util::{FutureExt, Timeout};
