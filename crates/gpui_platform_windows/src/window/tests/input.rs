@@ -1507,6 +1507,72 @@ fn ime_cancellation_only_removes_marked_text() -> anyhow::Result<()> {
 }
 
 #[test]
+fn a_composition_that_ends_without_a_result_leaves_no_text() -> anyhow::Result<()> {
+    use windows::Win32::UI::Input::Ime::{GCS_COMPSTR, GCS_RESULTSTR, IME_COMPOSITION_STRING};
+
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let [cancelled, committed, ended_first, cancelled_by_gpui] = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            enum Step {
+                Compose(IME_COMPOSITION_STRING, &'static str),
+                End,
+                CancelByGpui,
+            }
+            let typed = || Step::Compose(GCS_COMPSTR, "kana");
+            let result = || Step::Compose(GCS_RESULTSTR, "仮名");
+            [
+                vec![typed(), Step::End],
+                vec![typed(), result(), Step::End],
+                vec![typed(), Step::End, result()],
+                vec![typed(), Step::CancelByGpui, Step::End],
+            ]
+            .map(|steps| {
+                let (send, mut edits) = mpsc::unbounded();
+                let field = TextInput {
+                    send,
+                    text: "ABCDE".encode_utf16().collect(),
+                    selected: 2..2,
+                    marked: None,
+                };
+                inner
+                    .state
+                    .input_handler
+                    .set(Some(PlatformInputHandler::new(cx.clone(), Box::new(field))));
+                for step in steps {
+                    match step {
+                        Step::Compose(kind, text) => {
+                            inner.handle_ime_composition_inner(
+                                LPARAM(kind.0 as isize),
+                                |_| Some(text.encode_utf16().collect()),
+                                || (Vec::new(), 0),
+                            );
+                        }
+                        Step::End => {
+                            inner.handle_msg(hwnd, WM_IME_ENDCOMPOSITION, WPARAM(0), LPARAM(0));
+                        }
+                        Step::CancelByGpui => inner.cancel_ime_composition(hwnd),
+                    }
+                }
+                let mut changes = Vec::new();
+                while let Ok(change) = edits.try_recv() {
+                    changes.push(change);
+                }
+                changes
+            })
+        },
+    )?;
+    assert_eq!(cancelled, ["ABkanaCDE", "ABCDE"]);
+    assert_eq!(committed, ["ABkanaCDE", "AB仮名CDE"]);
+    assert_eq!(ended_first, ["ABkanaCDE", "ABCDE", "AB仮名CDE"]);
+    assert_eq!(cancelled_by_gpui, ["ABkanaCDE"]);
+    Ok(())
+}
+
+#[test]
 fn the_clause_that_an_input_method_converts_is_selected() -> anyhow::Result<()> {
     use windows::Win32::UI::Input::Ime::{
         ATTR_CONVERTED, ATTR_INPUT, ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, GCS_COMPATTR,

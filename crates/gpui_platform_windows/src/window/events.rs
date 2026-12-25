@@ -235,6 +235,7 @@ impl WindowsWindowInner {
             WM_PASTE => self.handle_paste_msg(),
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
+            WM_IME_ENDCOMPOSITION => self.handle_ime_end_composition(),
             WM_SETCURSOR => self.handle_set_cursor(lparam),
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
@@ -1027,7 +1028,7 @@ impl WindowsWindowInner {
 
     /// Drops the native composition after the application ended it or moved the
     /// focus, so its text cannot reach the next field.
-    fn cancel_ime_composition(&self, handle: HWND) {
+    pub(super) fn cancel_ime_composition(&self, handle: HWND) {
         if self.state.ime_composing.replace(false) {
             self.state.ime_cancelling.set(true);
             finish_ime_composition(handle, CPS_CANCEL);
@@ -1050,6 +1051,25 @@ impl WindowsWindowInner {
         )
     }
 
+    /// A composition that is cancelled with `CPS_CANCEL` only reports its end,
+    /// so the text it leaves marked is removed here.
+    fn handle_ime_end_composition(&self) -> Option<isize> {
+        if !self.state.ime_cancelling.get() && self.state.ime_composing.replace(false) {
+            self.remove_marked_text();
+        }
+        None
+    }
+
+    fn remove_marked_text(&self) -> Option<()> {
+        // An IME can cancel after the field ended composition and selected
+        // other text. An empty replacement with no range would delete it.
+        self.with_input_handler(|input_handler| {
+            if let Some(marked) = input_handler.marked_text_range() {
+                input_handler.replace_text_in_range(Some(marked), "");
+            }
+        })
+    }
+
     pub(super) fn handle_ime_composition_inner(
         &self,
         lparam: LPARAM,
@@ -1059,13 +1079,7 @@ impl WindowsWindowInner {
         let lparam = lparam.0 as u32;
         if lparam == 0 {
             self.state.ime_composing.set(false);
-            // An IME can cancel after the field ended composition and selected
-            // other text. An empty replacement with no range would delete it.
-            self.with_input_handler(|input_handler| {
-                if let Some(marked) = input_handler.marked_text_range() {
-                    input_handler.replace_text_in_range(Some(marked), "");
-                }
-            })?;
+            self.remove_marked_text()?;
             Some(0)
         } else {
             if lparam & GCS_RESULTSTR.0 > 0 {
