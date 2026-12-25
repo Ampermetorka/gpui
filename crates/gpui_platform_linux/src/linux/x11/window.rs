@@ -2142,6 +2142,22 @@ impl X11WindowStatePtr {
         self.state.borrow_mut().composed_text.keep();
     }
 
+    /// Ends a composition in a window that loses the keyboard. The cursor goes behind its text,
+    /// which can have it in front, as in the Pinyin of fcitx 5.
+    pub(crate) fn commit_composed_text(&self) {
+        let is_marked = self.is_marked();
+        let text = self.state.borrow_mut().composed_text.commit();
+        let ime = match text {
+            Some(text) if is_marked => ImeInput::InsertText(text),
+            _ => ImeInput::UnmarkText,
+        };
+        with_input_handler(
+            &self.state,
+            |state| &mut state.input_handler,
+            |input_handler| ime.dispatch(input_handler),
+        );
+    }
+
     /// Call this when the input method is gone. Then no copy of a composition can follow.
     pub(crate) fn forget_composed_text(&self) {
         self.state.borrow_mut().composed_text = Default::default();

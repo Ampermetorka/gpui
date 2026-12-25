@@ -1906,11 +1906,11 @@ impl X11Client {
                 self.reset_ime();
                 // Not every input method sends the composed text when it is reset. An accent of our
                 // own compose state goes.
-                window.handle_ime(if composing {
-                    ImeInput::UnmarkText
+                if composing {
+                    window.commit_composed_text();
                 } else {
-                    ImeInput::DeleteText
-                });
+                    window.handle_ime(ImeInput::DeleteText);
+                }
                 // The user went to another window through the program that grabbed the pointer, for
                 // example through its menu.
                 self.leave_grabbed_pointer(event.event);
