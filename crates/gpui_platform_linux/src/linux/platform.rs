@@ -1820,32 +1820,43 @@ pub(super) fn clipboard_files(item: &ClipboardItem) -> Option<[(&'static str, St
 #[cfg(feature = "wayland")]
 pub(super) const PIPE_READ_TIMEOUT: Duration = Duration::from_secs(4);
 
+/// How long a whole transfer through a pipe can take, however steadily the data arrives.
+#[cfg(feature = "wayland")]
+pub(super) const PIPE_TRANSFER_TIME: Duration = Duration::from_secs(30);
+
+/// The most bytes that a pasted item can have. Pictures can be far larger than lists of paths.
+#[cfg(feature = "wayland")]
+const CLIPBOARD_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// Reads a pasted item. See [`read_fd_with_limit`] for what ends it.
 #[cfg(feature = "wayland")]
 pub(super) fn read_fd_with_timeout(
     fd: filedescriptor::FileDescriptor,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
-    read_fd_with_limit(fd, timeout, usize::MAX, None)
+    let deadline = std::time::Instant::now() + PIPE_TRANSFER_TIME;
+    read_fd_with_limit(fd, timeout, CLIPBOARD_MAX_BYTES, deadline)
 }
 
-/// Like [`read_fd_with_timeout`], but fails once there are more than `limit` bytes, or at
-/// `deadline`, however steadily the bytes arrive.
+/// Reads a pipe that another program writes until that program closes it. Fails after a pause of
+/// `timeout`, once there are more than `limit` bytes, or at `deadline`, however steadily the bytes
+/// arrive.
 #[cfg(feature = "wayland")]
 pub(super) fn read_fd_with_limit(
     mut fd: filedescriptor::FileDescriptor,
     timeout: Duration,
     limit: usize,
-    deadline: Option<std::time::Instant>,
+    deadline: std::time::Instant,
 ) -> Result<Vec<u8>> {
     fd.set_non_blocking(true)?;
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
-        let left = deadline.map(|at| at.saturating_duration_since(std::time::Instant::now()));
-        if left.is_some_and(|left| left.is_zero()) {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
             anyhow::bail!("the source took too long to write all data to the pipe");
         }
-        let timeout = left.map_or(timeout, |left| left.min(timeout));
+        let timeout = left.min(timeout);
         let mut poll_fds = [filedescriptor::pollfd {
             fd: fd.as_raw_fd(),
             events: filedescriptor::POLLIN,
@@ -3602,7 +3613,8 @@ mod tests {
                 let mut pipe = filedescriptor::Pipe::new().unwrap();
                 pipe.write.write_all(b"image").unwrap();
                 drop(pipe.write);
-                let bytes = read_fd_with_limit(pipe.read, PIPE_READ_TIMEOUT, limit, None);
+                let deadline = std::time::Instant::now() + PIPE_READ_TIMEOUT;
+                let bytes = read_fd_with_limit(pipe.read, PIPE_READ_TIMEOUT, limit, deadline);
                 assert_eq!(bytes.is_ok(), is_read);
             }
         }
@@ -3612,7 +3624,7 @@ mod tests {
             let mut pipe = filedescriptor::Pipe::new().unwrap();
             pipe.write.write_all(b"too late").unwrap();
             drop(pipe.write);
-            let deadline = Some(std::time::Instant::now());
+            let deadline = std::time::Instant::now();
             let bytes = read_fd_with_limit(pipe.read, PIPE_READ_TIMEOUT, usize::MAX, deadline);
             assert!(bytes.is_err());
 
@@ -3627,8 +3639,7 @@ mod tests {
                 }
             });
             let deadline = std::time::Instant::now() + Duration::from_millis(100);
-            let bytes =
-                read_fd_with_limit(pipe.read, PIPE_READ_TIMEOUT, usize::MAX, Some(deadline));
+            let bytes = read_fd_with_limit(pipe.read, PIPE_READ_TIMEOUT, usize::MAX, deadline);
             assert!(bytes.is_err());
             writer.join().unwrap();
         }
@@ -3688,6 +3699,24 @@ mod tests {
             let bytes = read_fd_with_timeout(pipe.read, timeout).unwrap();
             writer.join().unwrap();
             assert_eq!(bytes, vec![b'x'; 1000 * chunks]);
+        }
+
+        #[test]
+        fn refuses_a_pasted_item_that_does_not_end() {
+            let mut pipe = filedescriptor::Pipe::new().unwrap();
+            let writer = std::thread::spawn(move || {
+                let chunk = vec![b'x'; 1024 * 1024];
+                // More than any accepted item, and an end for a reader that has no limit.
+                (0..300).any(|_| pipe.write.write_all(&chunk).is_err())
+            });
+
+            let result = read_fd_with_timeout(pipe.read, PIPE_READ_TIMEOUT);
+            assert!(
+                result.is_err(),
+                "accepted {:?} bytes",
+                result.map(|bytes| bytes.len())
+            );
+            assert!(writer.join().unwrap());
         }
 
         #[test]
