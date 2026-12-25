@@ -9,6 +9,15 @@ Use "Closes #123" for each issue resolved.
 Include artifacts produced when testing: before/after screenshots, GIFs, videos, benchmarks.
 For public API changes, link the prior discussion and describe the impact on applications using GPUI.
 
+## Architecture
+
+A new ability of gpui works on the Mac, Linux and Windows from its first request; a fix inside one system's backend stays there. A few lines are enough:
+
+- **Shared part:** which file or type holds the logic, and which existing one does it extend or replace?
+- **Platform step:** what is left for each system, and why can't it be shared?
+- **Other systems:** how does it work on each of them? If it is for one system only, say what exists only there.
+- **Run on:** which systems you ran it on. If you have no machine for one of them, write the code for it anyway and say that it wasn't run; we test it.
+
 ## Testing
 
 Manually test your changes and report the results.
