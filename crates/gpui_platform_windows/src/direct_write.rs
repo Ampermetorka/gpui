@@ -1,5 +1,6 @@
 mod fallback_fonts;
 mod plain_text;
+mod shaped_words;
 mod simple_text;
 
 use std::{
@@ -44,6 +45,7 @@ use gpui::*;
 
 use fallback_fonts::FallbackFonts;
 use plain_text::{PlainTextAnalyzer, PlainTextScratch};
+use shaped_words::ShapedWords;
 
 pub(crate) struct FontRenderingParams {
     gamma_ratios: [f32; 4],
@@ -101,6 +103,7 @@ struct FontInfo {
     tab_interval_em: OnceLock<f32>,
     simple_text_needs_no_typography: OnceLock<bool>,
     draws_own_face: AtomicBool,
+    shaped_words: Mutex<ShapedWords>,
 }
 
 impl FontInfo {
@@ -483,6 +486,7 @@ impl DirectWriteState {
                 tab_interval_em: OnceLock::new(),
                 simple_text_needs_no_typography: OnceLock::new(),
                 draws_own_face: AtomicBool::new(false),
+                shaped_words: Mutex::default(),
             },
             key,
         ))
@@ -523,6 +527,7 @@ impl DirectWriteState {
             tab_interval_em: OnceLock::new(),
             simple_text_needs_no_typography: OnceLock::new(),
             draws_own_face: AtomicBool::new(false),
+            shaped_words: Mutex::default(),
         })
     }
 
@@ -837,6 +842,7 @@ impl DirectWriteState {
                     tab_interval_em: OnceLock::new(),
                     simple_text_needs_no_typography: OnceLock::new(),
                     draws_own_face: AtomicBool::new(false),
+                    shaped_words: Mutex::default(),
                 };
                 Some(font_info)
             });
