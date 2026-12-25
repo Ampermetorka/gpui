@@ -1957,3 +1957,141 @@ fn drags_with_files_are_accepted() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn losing_capture_cancels_held_client_buttons_without_duplicates() -> anyhow::Result<()> {
+    use gpui::{AppContext, Empty, WindowOptions, point, px};
+    use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON};
+
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let (stolen, multi, normal, late_release, missed_second_up, title_bar) = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, first, _| {
+            let second = cx
+                .open_window(
+                    WindowOptions {
+                        show: false,
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| Empty),
+                )
+                .await
+                .unwrap();
+            let other = second
+                .update(cx, |_, window, _| super::window_hwnd(window))
+                .unwrap();
+            let inner = platform.window_for_test(first).unwrap();
+            let releases = Rc::new(RefCell::new(Vec::new()));
+            inner.state.callbacks.input.set(Some(Box::new({
+                let releases = releases.clone();
+                move |event| {
+                    if let PlatformInput::MouseUp(up) = event {
+                        releases.borrow_mut().push((up.button, up.position));
+                    }
+                    DispatchEventResult::default()
+                }
+            })));
+            let left = Some(WPARAM(MK_LBUTTON.0 as usize));
+            let both = Some(WPARAM((MK_LBUTTON | MK_RBUTTON).0 as usize));
+            // The cancellation is already queued, so it runs first.
+            let drain = async || cx.foreground_executor().spawn(async {}).await;
+            let take = || std::mem::take(&mut *releases.borrow_mut());
+
+            // 1. Capture stolen while left is held cancels it at (-1, -1).
+            // SAFETY: Both windows belong to the test thread and messages carry only scalars.
+            unsafe {
+                SendMessageW(first, WM_LBUTTONDOWN, left, None);
+                SendMessageW(other, WM_LBUTTONDOWN, left, None);
+            }
+            drain().await;
+            let stolen = take();
+            // SAFETY: Release the second window's capture before the next scenario.
+            unsafe { SendMessageW(other, WM_LBUTTONUP, None, None) };
+
+            // 2. Right released while left stays held; capture loss only cancels left.
+            // SAFETY: Both windows belong to the test thread and messages carry only scalars.
+            unsafe {
+                SendMessageW(first, WM_LBUTTONDOWN, left, None);
+                SendMessageW(first, WM_RBUTTONDOWN, both, None);
+                SendMessageW(first, WM_RBUTTONUP, left, None);
+                SendMessageW(other, WM_LBUTTONDOWN, left, None);
+            }
+            drain().await;
+            let multi = take();
+            // SAFETY: Release the second window's capture before the next scenario.
+            unsafe { SendMessageW(other, WM_LBUTTONUP, None, None) };
+
+            // 3. Normal release emits exactly one mouse up despite synchronous WM_CAPTURECHANGED.
+            // SAFETY: First window belongs to the test thread and messages carry only scalars.
+            unsafe {
+                SendMessageW(first, WM_LBUTTONDOWN, left, None);
+                SendMessageW(first, WM_LBUTTONUP, None, None);
+            }
+            drain().await;
+            let normal = take();
+
+            // 4. Real mouse up arriving after capture loss suppresses the queued cancel.
+            // SAFETY: Both windows belong to the test thread and messages carry only scalars.
+            unsafe {
+                SendMessageW(first, WM_LBUTTONDOWN, left, None);
+                SendMessageW(other, WM_LBUTTONDOWN, left, None);
+                SendMessageW(first, WM_LBUTTONUP, None, None);
+            }
+            drain().await;
+            let late_release = take();
+            // SAFETY: Release the second window's capture.
+            unsafe { SendMessageW(other, WM_LBUTTONUP, None, None) };
+
+            // 5. Normal final release with no held flags clears any stale button bit before ReleaseCapture.
+            // SAFETY: First window belongs to the test thread and messages carry only scalars.
+            unsafe {
+                SendMessageW(first, WM_LBUTTONDOWN, left, None);
+                SendMessageW(first, WM_RBUTTONDOWN, both, None);
+                SendMessageW(first, WM_LBUTTONUP, None, None);
+            }
+            drain().await;
+            let missed_second_up = take();
+
+            // 6. The app handles a press in its own title bar, which takes the capture too.
+            let caption = Some(WPARAM(HTCAPTION as usize));
+            // SAFETY: Both windows belong to the test thread and messages carry only scalars.
+            unsafe {
+                SendMessageW(first, WM_NCLBUTTONDOWN, caption, None);
+                SendMessageW(other, WM_LBUTTONDOWN, left, None);
+            }
+            drain().await;
+            let title_bar = take();
+            // SAFETY: Release the second window's capture.
+            unsafe { SendMessageW(other, WM_LBUTTONUP, None, None) };
+
+            (
+                stolen,
+                multi,
+                normal,
+                late_release,
+                missed_second_up,
+                title_bar,
+            )
+        },
+    )?;
+
+    let cancelled = point(px(-1.), px(-1.));
+    assert_eq!(stolen, [(MouseButton::Left, cancelled)]);
+    assert_eq!(title_bar, [(MouseButton::Left, cancelled)]);
+    assert_eq!(
+        multi,
+        [
+            (MouseButton::Right, point(px(0.), px(0.))),
+            (MouseButton::Left, cancelled),
+        ]
+    );
+    assert_eq!(normal, [(MouseButton::Left, point(px(0.), px(0.)))]);
+    assert_eq!(late_release, [(MouseButton::Left, point(px(0.), px(0.)))]);
+    assert_eq!(
+        missed_second_up,
+        [(MouseButton::Left, point(px(0.), px(0.)))]
+    );
+    Ok(())
+}
