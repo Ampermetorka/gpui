@@ -1407,6 +1407,34 @@ impl WaylandWindowStatePtr {
         self.state.borrow().surface.clone()
     }
 
+    pub(super) fn activate(&self) {
+        self.show();
+        let state = self.state.borrow();
+        if let Some(activation) = &state.globals.activation {
+            if let Some(token) = state.client.take_activation_token() {
+                activation.activate(token, &state.surface);
+                return;
+            }
+            let token = activation.get_activation_token(
+                &state.globals.qh,
+                PendingActivation::Window(state.surface.id()),
+            );
+            if let Some(app_id) = state.app_id.clone() {
+                token.set_app_id(wayland_string(&app_id));
+            }
+            // Without a recent press the compositor won't grant focus, but still request a
+            // token: KWin and Mutter mark the window as demanding attention and end their
+            // launch feedback once the token is passed to `activate`.
+            if let Some(context) = state.client.activation_context() {
+                token.set_serial(context.serial.as_raw(), &state.client.seat());
+                token.set_surface(&context.requesting_surface);
+            } else {
+                token.set_surface(&state.surface);
+            }
+            token.commit();
+        }
+    }
+
     pub(crate) fn toplevel(&self) -> Option<xdg_toplevel::XdgToplevel> {
         self.state.borrow().surface_state.toplevel().cloned()
     }
@@ -1484,6 +1512,20 @@ impl WaylandWindowStatePtr {
     pub(crate) fn is_dismissed(&self) -> bool {
         self.xdg_surface()
             .is_some_and(|xdg_surface| !xdg_surface.is_alive())
+    }
+
+    /// Whether the window was opened with `show: false` and hasn't been activated since.
+    pub(crate) fn is_hidden(&self) -> bool {
+        matches!(
+            self.frame_loop.get(),
+            FrameLoop::UnconfiguredHidden | FrameLoop::Hidden
+        )
+    }
+
+    /// Acts as if the window had been opened with `show: false`.
+    #[cfg(test)]
+    pub(crate) fn hide_for_test(&self) {
+        self.frame_loop.set(FrameLoop::Hidden);
     }
 
     pub(crate) fn is_grabbing_popup(&self) -> bool {
@@ -2807,31 +2849,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn activate(&self) {
-        self.0.show();
-        let state = self.borrow();
-        if let Some(activation) = &state.globals.activation {
-            if let Some(token) = state.client.take_activation_token() {
-                activation.activate(token, &state.surface);
-                return;
-            }
-            let token = activation.get_activation_token(
-                &state.globals.qh,
-                PendingActivation::Window(state.surface.id()),
-            );
-            if let Some(app_id) = state.app_id.clone() {
-                token.set_app_id(wayland_string(&app_id));
-            }
-            // Without a recent press the compositor won't grant focus, but still request a
-            // token: KWin and Mutter mark the window as demanding attention and end their
-            // launch feedback once the token is passed to `activate`.
-            if let Some(context) = state.client.activation_context() {
-                token.set_serial(context.serial.as_raw(), &state.client.seat());
-                token.set_surface(&context.requesting_surface);
-            } else {
-                token.set_surface(&state.surface);
-            }
-            token.commit();
-        }
+        self.0.activate();
     }
 
     fn request_attention(&self) {
