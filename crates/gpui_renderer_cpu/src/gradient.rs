@@ -1,6 +1,6 @@
 //! Linear gradients, dithered like in the shaders of `gpui_renderer_wgpu`.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 
 use gpui::{Bounds, ColorSpace, ScaledPixels};
 
@@ -28,8 +28,64 @@ pub(crate) enum Ramp {
     /// The bytes of finished pixels for each row and column of [`DITHER`], so that a row only looks
     /// them up.
     Opaque(Box<[[[[u8; 4]; RAMP]; 4]; 4]>),
-    /// Colors without dithering, because the pixels also depend on what is under them.
-    Translucent(Box<[Channels; RAMP]>),
+    Translucent(TranslucentRamp),
+}
+
+/// How many pixels a translucent gradient draws before it computes the layers for them. A small one
+/// that changes in every frame would take longer to compute them than to draw.
+const PIXELS_WITHOUT_LAYERS: usize = 16 * RAMP;
+
+pub(crate) struct TranslucentRamp {
+    /// Colors without dithering.
+    colors: Box<[Channels; RAMP]>,
+    /// How many pixels were drawn from the colors.
+    drawn: Cell<usize>,
+    layers: OnceCell<Box<LayerRamps>>,
+}
+
+/// Layers with dithering for each row and column of [`DITHER`].
+type LayerRamps = [[[Layer; RAMP]; 4]; 4];
+
+impl TranslucentRamp {
+    /// The layers for the next `pixels`, if enough were drawn without them.
+    fn layers(&self, pixels: usize) -> Option<&LayerRamps> {
+        let drawn = self.drawn.get();
+        if drawn < PIXELS_WITHOUT_LAYERS {
+            self.drawn.set(drawn + pixels);
+            return None;
+        }
+        Some(self.layers.get_or_init(|| self.compute_layers()))
+    }
+
+    fn compute_layers(&self) -> Box<LayerRamps> {
+        let mut ramps = Box::new([[[Layer::default(); RAMP]; 4]; 4]);
+        for (ramp, dither) in ramps.iter_mut().flatten().zip(DITHER.as_flattened()) {
+            let color_offset = dither * 65535.0;
+            let (color_more, color_less) = (
+                color_offset.max(0.0) as u16,
+                (-color_offset).max(0.0) as u16,
+            );
+            let weight_offset = dither * 1.5 * f32::from(FULL);
+            let (weight_more, weight_less) = (
+                weight_offset.max(0.0) as u16,
+                (-weight_offset).max(0.0) as u16,
+            );
+            for (layer, &[b, g, r, alpha]) in ramp.iter_mut().zip(self.colors.iter()) {
+                let channels = [
+                    b.saturating_add(color_more).saturating_sub(color_less),
+                    g.saturating_add(color_more).saturating_sub(color_less),
+                    r.saturating_add(color_more).saturating_sub(color_less),
+                    u16::MAX,
+                ];
+                let weight = alpha
+                    .saturating_add(weight_more)
+                    .saturating_sub(weight_less)
+                    .min(FULL);
+                *layer = Layer::weighted(channels, weight);
+            }
+        }
+        ramps
+    }
 }
 
 /// Computed when it is needed.
@@ -148,13 +204,18 @@ impl<'a> Gradient<'a> {
 
     pub(crate) fn fill_diagonal(&self, ramp: &LazyRamp, row: &mut [u32], x: i32, y: i32) {
         let ramp = ramp.get_or_init(|| self.ramp());
-        let dither = Dither::at(x, y);
         let y_term = (y as f32 + 0.5 - self.center[1]) * self.step[1];
         let [start, end] = self.stops;
         let center_x = self.center[0];
         let step_x = self.step[0];
+        let layers = match ramp {
+            Ramp::Opaque(_) => None,
+            Ramp::Translucent(ramp) => ramp.layers(row.len()),
+        };
+        let layers = layers.map(|layers| &layers[y as usize % 4]);
         let mut steps = [0; CHUNK];
-        let mut colors = [Channels::default(); CHUNK];
+        let mut sources = [Channels::default(); CHUNK];
+        let mut keeps = [Channels::default(); CHUNK];
         let mut weights = [0u16; CHUNK];
         for (pixels, chunk_x) in row.chunks_mut(CHUNK).zip((x..).step_by(CHUNK)) {
             let len = pixels.len();
@@ -175,13 +236,18 @@ impl<'a> Gradient<'a> {
             } else {
                 None
             };
-            if let Ramp::Opaque(ramps) = ramp
-                && let Some(step) = uniform
-            {
-                let ramps = ramps[y as usize % 4].each_ref();
-                let colors = ramps.map(|ramp| u32::from_le_bytes(ramp[step]));
-                blend::repeat(pixels, colors, chunk_x as usize % 4);
-                continue;
+            if let Some(step) = uniform {
+                if let Ramp::Opaque(ramps) = ramp {
+                    let ramps = ramps[y as usize % 4].each_ref();
+                    let colors = ramps.map(|ramp| u32::from_le_bytes(ramp[step]));
+                    blend::repeat(pixels, colors, chunk_x as usize % 4);
+                    continue;
+                }
+                if let Some(layers) = layers {
+                    let layers = layers.each_ref().map(|ramp| ramp[step]);
+                    Pattern::new(layers, chunk_x as usize % 4).blend(pixels);
+                    continue;
+                }
             }
             let chunk_steps = &mut steps[..len];
             fill_steps(
@@ -200,8 +266,19 @@ impl<'a> Gradient<'a> {
                     look_up(pixels, chunk_x, &ramps[y as usize % 4], chunk_steps);
                 }
                 Ramp::Translucent(ramp) => {
-                    look_up_translucent(&mut colors, &mut weights, ramp, chunk_steps);
-                    dither.blend(pixels, &colors, &weights);
+                    if let Some(layers) = layers {
+                        look_up_layers(
+                            pixels,
+                            chunk_x,
+                            layers,
+                            chunk_steps,
+                            &mut sources,
+                            &mut keeps,
+                        );
+                    } else {
+                        look_up_translucent(&mut sources, &mut weights, &ramp.colors, chunk_steps);
+                        Dither::at(x, y).blend(pixels, &sources, &weights);
+                    }
                 }
             }
         }
@@ -225,7 +302,11 @@ impl<'a> Gradient<'a> {
             *color = [b, g, r, fourth];
         }
         if !self.is_opaque {
-            return Ramp::Translucent(colors);
+            return Ramp::Translucent(TranslucentRamp {
+                colors,
+                drawn: Cell::new(0),
+                layers: OnceCell::new(),
+            });
         }
         let mut ramps = Box::new([[[[0; 4]; RAMP]; 4]; 4]);
         for (ramp, dither) in ramps.iter_mut().flatten().zip(DITHER.as_flattened()) {
@@ -257,6 +338,31 @@ fn look_up(pixels: &mut [u32], x: i32, ramps: &[[[u8; 4]; RAMP]; 4], steps: &[u3
     for ((pixel, step), ramp) in rest.iter_mut().zip(rest_steps).zip(ramps) {
         *pixel = u32::from_le_bytes(ramp[*step as usize % RAMP]);
     }
+}
+
+fn look_up_layers(
+    pixels: &mut [u32],
+    x: i32,
+    ramps: &[[Layer; RAMP]; 4],
+    steps: &[u32],
+    sources: &mut [Channels; CHUNK],
+    keeps: &mut [Channels; CHUNK],
+) {
+    let ramps: [_; 4] = std::array::from_fn(|index| &ramps[(x as usize % 4 + index) % 4]);
+    let n = steps.len();
+    let (src_blocks, src_rest) = sources[..n].as_chunks_mut::<4>();
+    let (keep_blocks, keep_rest) = keeps[..n].as_chunks_mut::<4>();
+    let (step_blocks, step_rest) = steps.as_chunks::<4>();
+    for ((src, keep), steps) in src_blocks.iter_mut().zip(keep_blocks).zip(step_blocks) {
+        for (((src, keep), step), ramp) in src.iter_mut().zip(keep).zip(steps).zip(ramps) {
+            (*src, *keep) = ramp[*step as usize % RAMP].parts();
+        }
+    }
+    for (((src, keep), step), ramp) in src_rest.iter_mut().zip(keep_rest).zip(step_rest).zip(ramps)
+    {
+        (*src, *keep) = ramp[*step as usize % RAMP].parts();
+    }
+    blend::blend_row(pixels, &sources[..n], &keeps[..n]);
 }
 
 fn look_up_translucent(
@@ -837,5 +943,130 @@ mod tests {
             &mut ramps,
         );
         verify(&far, 1 << 22, 10, 131);
+    }
+
+    #[test]
+    fn translucent_diagonal_uniform_and_mixed_chunks_match_single_pixels() {
+        let bounds = Bounds {
+            origin: point(0.0.into(), 0.0.into()),
+            size: size(256.0.into(), 256.0.into()),
+        };
+        let dst_alphas = [0u8, 1, 127, 128, 254, 255];
+        let alpha_pairs = [
+            (0.0, 0.0),
+            (0.001, 0.001),
+            (0.25, 0.75),
+            (0.5, 0.5),
+            (0.999, 0.999),
+            (0.4, 1.0),
+            (1.0, 0.0),
+        ];
+        let angles = [20.0, 70.0, 110.0, 160.0, 200.0, 250.0, 290.0, 340.0];
+        let stop_pairs = [(-0.2, 1.2), (0.3, 0.7), (0.5, 0.5), (0.7, 0.3), (0.0, 0.0)];
+        for (idx, &(a0, a1)) in alpha_pairs.iter().enumerate() {
+            let color_space = if idx % 2 == 0 {
+                ColorSpace::Srgb
+            } else {
+                ColorSpace::Oklab
+            };
+            let angle = angles[idx % angles.len()];
+            for &(start, end) in &stop_pairs {
+                let mut ramps = Ramps::default();
+                let gradient = Gradient::new(
+                    angle,
+                    [
+                        ([0.15, 0.65, 0.92, a0], start),
+                        ([0.95, 0.25, 0.12, a1], end),
+                    ],
+                    color_space,
+                    &bounds,
+                    &mut ramps,
+                );
+                assert!(!gradient.is_opaque || (a0 >= 1.0 && a1 >= 1.0));
+                let Direction::Diagonal(ramp) = gradient.direction else {
+                    panic!("expected diagonal gradient");
+                };
+                for x in [-3_i32, -1, 0, 1, 2, 3] {
+                    for y in [0, 1, 2, 3, 19] {
+                        for len in [1, 2, 3, 4, 5, 63, 64, 65, 191, 257] {
+                            let mut row: Vec<u32> = (0..len)
+                                .map(|i| {
+                                    let b = ((i * 37 + idx * 13) & 255) as u8;
+                                    let g = ((i * 73 + y as usize * 19) & 255) as u8;
+                                    let r = ((i * 11 + x.rem_euclid(4) as usize * 53) & 255) as u8;
+                                    let a = dst_alphas[i % dst_alphas.len()];
+                                    u32::from_le_bytes([b, g, r, a])
+                                })
+                                .collect();
+                            let want: Vec<u32> = row
+                                .iter()
+                                .zip(x..)
+                                .map(|(&below, px)| expected(&gradient, px, y, below))
+                                .collect();
+                            gradient.fill_diagonal(ramp, &mut row, x, y);
+                            assert_eq!(
+                                row, want,
+                                "a=({a0},{a1}) angle={angle} stops=({start},{end}) x={x} y={y} len={len}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_translucent_gradients_compute_no_layers() {
+        let bounds = Bounds {
+            origin: point(0.0.into(), 0.0.into()),
+            size: size(64.0.into(), 64.0.into()),
+        };
+        let mut ramps = Ramps::default();
+        let colors = [([0.2, 0.4, 0.8, 0.5], 0.0), ([0.9, 0.3, 0.1, 0.75], 1.0)];
+        let gradient = Gradient::new(45.0, colors, ColorSpace::Srgb, &bounds, &mut ramps);
+        let Direction::Diagonal(ramp) = gradient.direction else {
+            panic!("expected diagonal gradient");
+        };
+        let mut pictures = Vec::new();
+        for picture in 0..6 {
+            let mut pixels = vec![0x80_40_60_80_u32; 64 * 64];
+            for (row, y) in pixels.chunks_mut(64).zip(0..) {
+                gradient.fill_diagonal(ramp, row, 0, y);
+            }
+            let Some(Ramp::Translucent(ramp)) = ramp.get() else {
+                panic!("expected a translucent ramp");
+            };
+            let has_drawn_enough = picture * 64 * 64 >= PIXELS_WITHOUT_LAYERS;
+            assert_eq!(ramp.layers.get().is_some(), has_drawn_enough);
+            pictures.push(pixels);
+        }
+        assert!(pictures.iter().all(|picture| *picture == pictures[0]));
+    }
+
+    #[test]
+    fn translucent_diagonal_ramps_are_computed_once() {
+        let bounds = Bounds {
+            origin: point(0.0.into(), 0.0.into()),
+            size: size(256.0.into(), 256.0.into()),
+        };
+        let mut ramps = Ramps::default();
+        let mut row = [0x80_40_60_80_u32; 128];
+        COMPUTED_RAMPS.set(0);
+        for _ in 0..3 {
+            let gradient = Gradient::new(
+                135.0,
+                [([0.2, 0.4, 0.8, 0.5], 0.25), ([0.9, 0.3, 0.1, 0.75], 0.75)],
+                ColorSpace::Oklab,
+                &bounds,
+                &mut ramps,
+            );
+            let Direction::Diagonal(ramp) = gradient.direction else {
+                panic!("expected diagonal gradient");
+            };
+            for y in 0..8 {
+                gradient.fill_diagonal(ramp, &mut row, 0, y);
+            }
+        }
+        assert_eq!(COMPUTED_RAMPS.get(), 1);
     }
 }
