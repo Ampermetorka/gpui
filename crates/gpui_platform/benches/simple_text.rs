@@ -140,7 +140,7 @@ const MESSAGE_WITH_SYMBOLS: &str = "✓ Съешь ещё этих мягких 
                                     по дороге домой ⭐";
 
 /// Every frame shows messages that no frame before it has shown.
-#[gpui::bench(inputs = ["plain", "emoji", "symbols", "chinese", "japanese", "korean"], input_name = "messages")]
+#[gpui::bench(inputs = ["plain", "emoji", "symbols", "chinese", "japanese", "korean", "arabic", "hebrew", "hindi", "thai"], input_name = "messages")]
 fn open_chat(case: &&str, cx: &mut BenchAppContext) {
     let message = match *case {
         "plain" => MESSAGE,
@@ -149,6 +149,12 @@ fn open_chat(case: &&str, cx: &mut BenchAppContext) {
         "chinese" => "今天天气很好，我们一起去公园散步吧，然后再去吃午饭，你觉得怎么样",
         "japanese" => "今日は天気がいいので、公園を散歩してから、お昼ご飯を食べに行きましょう",
         "korean" => "오늘은 날씨가 좋으니 공원에서 산책하고 점심을 먹으러 갑시다",
+        "arabic" => "سلام، امروز هوا خیلی خوب است، می\u{200c}خواهی بعد از ظهر با هم به پارک برویم؟",
+        "hebrew" => {
+            "שלום, היום מזג האוויר נעים מאוד, אולי נלך יחד לפארק ואחר כך נאכל ארוחת צהריים?"
+        }
+        "hindi" => "नमस्ते, आज मौसम बहुत अच्छा है, क्या हम शाम को पार्क में घूमने चलें और फिर खाना खाएँ?",
+        "thai" => "สวัสดี วันนี้อากาศดีมาก ไปเดินเล่น ที่สวนกันไหม แล้วค่อยไปกินข้าว",
         _ => unreachable!(),
     };
     let emoji = include_bytes!("../../gpui/test_fonts/GpuiTestEmoji.ttf");

@@ -1,4 +1,5 @@
 mod choose_fallback;
+mod complex_line;
 #[cfg(all(feature = "fontconfig", target_os = "linux", not(target_env = "ohos")))]
 mod fontconfig;
 mod simple_line;
@@ -8,8 +9,8 @@ mod system_fallback_tests;
 use anyhow::{Context as _, Ok, Result};
 use cosmic_text::{
     Attrs, AttrsList, Ellipsize, Fallback as _, Family, Font as CosmicTextFont,
-    FontFeatures as CosmicFontFeatures, FontSystem, ShapeBuffer, ShapeLine, ShapeWord, Stretch,
-    Style, Weight,
+    FontFeatures as CosmicFontFeatures, FontSystem, ShapeBuffer, ShapeLine, ShapeSpan, ShapeWord,
+    Stretch, Style, Weight,
     fallback::{FontFallbackIter, PlatformFallback},
     skrifa::{
         MetadataProvider as _, Tag as SkrifaTag,
@@ -2156,8 +2157,9 @@ impl CosmicTextSystemState {
         }
     }
 
-    /// Shapes text that isn't empty and has no paragraph separator.
-    fn shape_line(&mut self, text: &str, font_runs: &[FontRun], first_segment: bool) -> ShapeLine {
+    /// The attributes that select the fonts of a text, including those of its emoji and of
+    /// characters for which the application chose a fallback.
+    fn text_attributes(&mut self, text: &str, font_runs: &[FontRun]) -> AttrsList {
         let mut attrs_list = AttrsList::new(&Attrs::new());
         let mut offs = 0;
         for run in font_runs {
@@ -2217,6 +2219,13 @@ impl CosmicTextSystemState {
             self.add_emoji_spans(text, offs, run, &properties, &mut attrs_list);
             offs = run_end;
         }
+        attrs_list
+    }
+
+    /// Shapes text that isn't empty and has no paragraph separator.
+    fn shape_line(&mut self, text: &str, font_runs: &[FontRun], first_segment: bool) -> ShapeLine {
+        let mut attrs_list = self.text_attributes(text, font_runs);
+        let offs = font_runs.iter().map(|run| run.len).sum();
         self.choose_fallback_fonts(text, font_runs, &mut attrs_list);
 
         // Even a single partial span can split a word from the default attributes.
@@ -2238,12 +2247,12 @@ impl CosmicTextSystemState {
             ShapeLine::new(&mut self.font_system, text, &attrs_list, shaping, 4)
         };
         let mut promoted_any = false;
-        while self.promote_missing_system_fallbacks(text, offs, &attrs_list, &line) {
+        while self.promote_missing_system_fallbacks(text, offs, &attrs_list, &line.spans) {
             promoted_any = true;
             line.build(&mut self.font_system, text, &attrs_list, shaping, 4);
         }
         let promoted_faces = self.promoted_system_faces.len();
-        if self.prefer_fallback_families(text, offs, &mut attrs_list, &line) {
+        if self.prefer_fallback_families(text, offs, &mut attrs_list, &line.spans) {
             promoted_any |= self.promoted_system_faces.len() != promoted_faces;
             has_partial_span = true;
             line.build(&mut self.font_system, text, &attrs_list, shaping, 4);
@@ -2752,14 +2761,14 @@ impl CosmicTextSystemState {
         text: &str,
         covered_len: usize,
         attrs_list: &AttrsList,
-        line: &ShapeLine,
+        spans: &[ShapeSpan],
     ) -> bool {
         if self.system_db.is_empty() {
             return false;
         }
 
         let mut word_scripts = SmallVec::<[Script; 4]>::new();
-        for span in &line.spans {
+        for span in spans {
             for word in &span.words {
                 let mut needs_check = false;
                 for glyph in &word.glyphs {
@@ -2899,7 +2908,7 @@ impl CosmicTextSystemState {
         false
     }
 
-    /// Gives the letters that `line` draws in a fallback font a face of a preferred family.
+    /// Gives the letters that `spans` draw in a fallback font a face of a preferred family.
     ///
     /// cosmic-text 0.19 skips a family that lacks the weight of the text, and then takes the
     /// font with the nearest weight, whatever its family. Chinese letters of semibold text
@@ -2910,10 +2919,10 @@ impl CosmicTextSystemState {
         text: &str,
         covered_len: usize,
         attrs_list: &mut AttrsList,
-        line: &ShapeLine,
+        spans: &[ShapeSpan],
     ) -> bool {
         let mut chosen = Vec::new();
-        for word in line.spans.iter().flat_map(|span| &span.words) {
+        for word in spans.iter().flat_map(|span| &span.words) {
             for glyph in &word.glyphs {
                 if glyph.glyph_id == 0 || glyph.start >= covered_len {
                     continue;
@@ -4319,7 +4328,7 @@ mod tests {
     }
 
     /// Replaces a font's family name with another one of the same length.
-    fn rename_family(data: &[u8], from: &str, to: &str) -> Vec<u8> {
+    pub(super) fn rename_family(data: &[u8], from: &str, to: &str) -> Vec<u8> {
         let [from, to] = [from, to].map(|name| {
             let bytes = name.encode_utf16().flat_map(u16::to_be_bytes);
             bytes.collect::<Vec<_>>()
@@ -4923,7 +4932,7 @@ mod tests {
     }
 
     /// `data` with the weight class of its `OS/2` table set to `weight`.
-    fn with_weight(data: &[u8], weight: u16) -> Result<Vec<u8>> {
+    pub(super) fn with_weight(data: &[u8], weight: u16) -> Result<Vec<u8>> {
         with_os2_field(data, 4, weight)
     }
 
