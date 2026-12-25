@@ -1665,6 +1665,8 @@ impl Scene {
         self.customs.iter().any(|custom| custom.effect().is_some())
     }
 
+    /// The primitives that can be drawn together. The scene must be [finished](Self::finish) for this,
+    /// because a batch ends where the order or the texture of the sorted primitives changes.
     #[cfg_attr(
         all(
             any(target_os = "linux", target_os = "freebsd"),
@@ -1707,9 +1709,18 @@ fn sort_in_place<T: Copy>(
     scratch: &mut SortScratch,
     key: impl Fn(&T) -> (u32, u32),
 ) {
-    // Most neighbors have the same key, which is cheaper to find out than their order.
-    let same_keys = primitives.chunk_by(|a, b| key(a) == key(b));
-    if same_keys.is_sorted_by_key(|run| key(&run[0])) {
+    // Often all keys are the same, which is cheaper to find out than their order.
+    let Some(first) = primitives.first().map(&key) else {
+        return;
+    };
+    let Some(other) = primitives.iter().position(|item| key(item) != first) else {
+        return;
+    };
+    let joined_key = |item: &T| {
+        let (major, minor) = key(item);
+        u64::from(major) << 32 | u64::from(minor)
+    };
+    if primitives[other - 1..].is_sorted_by_key(joined_key) {
         return;
     }
 
@@ -2542,13 +2553,26 @@ fn advance_sprite_batch_end<T>(
     texture_id: AtlasTextureId,
     order_and_texture: impl Fn(&T) -> (DrawOrder, AtlasTextureId),
 ) -> usize {
-    let mut end = start + 1;
-    while end < slice.len() {
-        let (order, tex) = order_and_texture(&slice[end]);
-        if order > max_order || tex != texture_id {
+    let mut end = start;
+    while let Some(sprite) = slice.get(end) {
+        let key = order_and_texture(sprite);
+        let (order, texture) = key;
+        if order > max_order || texture != texture_id {
             break;
         }
-        end += 1;
+        // Sprites with the same key are next to each other. Often these are all that are left.
+        let is_same = |sprite: &T| order_and_texture(sprite) == key;
+        if slice.last().is_some_and(is_same) {
+            return slice.len();
+        }
+        // There can also be only a few, so don't look far ahead at first.
+        let mut step = 1;
+        while slice.get(end + step).is_some_and(is_same) {
+            end += step;
+            step *= 2;
+        }
+        let near = &slice[end..slice.len().min(end + step)];
+        end += near.partition_point(is_same);
     }
     end
 }
@@ -5002,6 +5026,37 @@ mod tests {
         assert_eq!(scene.monochrome_sprites.len(), 1); // translated sprite
         assert!(scene.subpixel_sprites.is_empty());
         assert!(scene.polychrome_sprites.is_empty());
+    }
+
+    #[test]
+    fn a_batch_ends_at_the_first_sprite_with_another_texture_or_a_later_order() {
+        let texture = |index| AtlasTextureId {
+            index,
+            kind: crate::AtlasTextureKind::Monochrome,
+        };
+        // How many sprites of each order and texture come after each other.
+        for runs in [
+            vec![(1, 0, 40)],
+            vec![(1, 0, 1), (1, 1, 1), (2, 1, 1), (3, 1, 1), (3, 2, 1)],
+            vec![(1, 0, 3), (2, 0, 17), (4, 0, 8), (4, 1, 5), (5, 1, 2)],
+            vec![(1, 2, 7), (2, 0, 16), (2, 1, 1), (2, 2, 33), (7, 2, 4)],
+        ] {
+            let sprites: Vec<_> = runs
+                .iter()
+                .flat_map(|&(order, index, count)| vec![(order, texture(index)); count])
+                .collect();
+            for (start, &(order, texture)) in sprites.iter().enumerate() {
+                for max_order in (order..9).chain([DrawOrder::MAX]) {
+                    let is_other = |sprite: &(DrawOrder, AtlasTextureId)| {
+                        sprite.0 > max_order || sprite.1 != texture
+                    };
+                    let length = sprites[start..].iter().position(is_other);
+                    let expected = length.map_or(sprites.len(), |length| start + length);
+                    let end = advance_sprite_batch_end(&sprites, start, max_order, texture, |s| *s);
+                    assert_eq!(end, expected, "{runs:?} from {start} to order {max_order}");
+                }
+            }
+        }
     }
 
     #[test]

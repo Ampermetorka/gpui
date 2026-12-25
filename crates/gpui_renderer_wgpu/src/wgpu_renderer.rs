@@ -5543,6 +5543,7 @@ mod tests {
         right.bounds = scaled_bounds(20., 0., 8., 8.);
         right.content_mask.bounds = right.bounds;
         scene.polychrome_sprites.extend([left, right, left]);
+        scene.finish();
         let viewport = device_size(32, 8);
         let full = renderer.render_scene_to_image(&scene, viewport)?;
         let groups = &mut renderer.core.resources.atlas_texture_bind_groups;
