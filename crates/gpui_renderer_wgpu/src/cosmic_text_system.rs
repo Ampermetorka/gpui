@@ -2033,16 +2033,34 @@ impl CosmicTextSystemState {
         (max_ascent, max_descent)
     }
 
-    fn layout_line_no_separators(
+    /// The parts of a run in its own font, and in those of `fallback_chain`.
+    fn user_fallback_spans(
         &mut self,
         text: &str,
-        font_size: Pixels,
-        font_runs: &[FontRun],
-        first_segment: bool,
-    ) -> LineLayout {
+        run_start: usize,
+        run: &FontRun,
+        fallback_chain: &[UserFallbackCandidate],
+    ) -> SmallVec<[(usize, usize, Option<usize>); 4]> {
+        let primary_loaded = self.loaded_font(run.font_id);
+        let primary_font = Arc::clone(&primary_loaded.font);
+        let primary_charmap = primary_loaded.charmap;
+        compute_run_spans_with_slots(
+            text,
+            run_start,
+            run.len,
+            fallback_chain.len(),
+            &mut |ch| {
+                primary_charmap.is_some_and(|charmap| charmap.map(&primary_font, ch).is_some())
+            },
+            &mut |slot, ch| self.user_fallback_covers_char(&fallback_chain[slot], ch),
+        )
+    }
+
+    /// The attributes that select the fonts of a text, including those of emoji and of characters
+    /// for which the application chose a fallback. Returns the end of the font runs too.
+    fn text_attributes(&mut self, text: &str, font_runs: &[FontRun]) -> (AttrsList, usize) {
         let mut attrs_list = AttrsList::new(&Attrs::new());
         let mut offs = 0;
-        let (max_ascent, max_descent) = self.ascent_and_descent(text, font_size, font_runs);
         for run in font_runs {
             if run.len == 0 && !text.is_empty() {
                 continue;
@@ -2059,24 +2077,9 @@ impl CosmicTextSystemState {
             if properties.fallback_chain.is_empty() {
                 attrs_list.add_span(offs..run_end, &primary_attrs);
             } else {
-                let primary_loaded = self.loaded_font(run.font_id);
-                let primary_font = Arc::clone(&primary_loaded.font);
-                let primary_charmap = primary_loaded.charmap;
-                let mut primary_covers = |ch: char| {
-                    primary_charmap.is_some_and(|charmap| charmap.map(&primary_font, ch).is_some())
-                };
-                let mut fallback_covers = |slot: usize, ch: char| {
-                    self.user_fallback_covers_char(&properties.fallback_chain[slot], ch)
-                };
-                let spans = compute_run_spans_with_slots(
-                    text,
-                    offs,
-                    run.len,
-                    properties.fallback_chain.len(),
-                    &mut primary_covers,
-                    &mut fallback_covers,
-                );
-                for (start, end, slot) in spans {
+                for (start, end, slot) in
+                    self.user_fallback_spans(text, offs, run, &properties.fallback_chain)
+                {
                     match slot {
                         None => attrs_list.add_span(start..end, &primary_attrs),
                         Some(ix) => {
@@ -2100,6 +2103,18 @@ impl CosmicTextSystemState {
             self.add_emoji_spans(text, offs, run, &properties, &mut attrs_list);
             offs = run_end;
         }
+        (attrs_list, offs)
+    }
+
+    fn layout_line_no_separators(
+        &mut self,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+        first_segment: bool,
+    ) -> LineLayout {
+        let (max_ascent, max_descent) = self.ascent_and_descent(text, font_size, font_runs);
+        let (mut attrs_list, offs) = self.text_attributes(text, font_runs);
         // cosmic-text shapes an ellipsis for an empty text too, which panics when no font has been
         // loaded yet.
         if text.is_empty() {
@@ -2131,12 +2146,12 @@ impl CosmicTextSystemState {
             ShapeLine::new(&mut self.font_system, text, &attrs_list, shaping, 4)
         };
         let mut promoted_any = false;
-        while self.promote_missing_system_fallbacks(text, offs, &attrs_list, &line) {
+        while self.promote_missing_system_fallbacks(text, offs, &attrs_list, words_of(&line)) {
             promoted_any = true;
             line.build(&mut self.font_system, text, &attrs_list, shaping, 4);
         }
         let promoted_faces = self.promoted_system_faces.len();
-        if self.prefer_fallback_families(text, offs, &mut attrs_list, &line) {
+        if self.prefer_fallback_families(text, offs, &mut attrs_list, words_of(&line)) {
             promoted_any |= self.promoted_system_faces.len() != promoted_faces;
             has_partial_span = true;
             line.build(&mut self.font_system, text, &attrs_list, shaping, 4);
@@ -2212,25 +2227,11 @@ impl CosmicTextSystemState {
                 && a.font_weight == b.font_weight
         }) {
             let glyph = &group[0];
-            let mut font_id = span_font_id(glyph.metadata);
-            if self.loaded_fonts.get(font_id.0).is_none_or(|loaded_font| {
-                loaded_font.font.id() != glyph.font_id
-                    || (loaded_font.weight_axis.is_some()
-                        && loaded_font.weight != glyph.font_weight)
-            }) {
-                match self.font_id_for_cosmic_id(glyph.font_id, glyph.font_weight) {
-                    std::result::Result::Ok(resolved_id) => {
-                        font_id = resolved_id;
-                    }
-                    Err(error) => {
-                        log::warn!(
-                            "failed to resolve cosmic font id {:?}: {error:#}",
-                            glyph.font_id
-                        );
-                        continue;
-                    }
-                }
-            }
+            let span_font_id = span_font_id(glyph.metadata);
+            let Some(font_id) = self.glyph_font(span_font_id, glyph.font_id, glyph.font_weight)
+            else {
+                continue;
+            };
             let loaded_font = self.loaded_font(font_id);
             // Neighboring spans can fall back to the same face.
             let run = if let Some(last_run) = runs
@@ -2271,6 +2272,29 @@ impl CosmicTextSystemState {
             descent: descent.into(),
             runs,
             len: text.len(),
+        }
+    }
+
+    /// The font of a glyph from a span that asked for `span_font_id`, but could get another one.
+    fn glyph_font(
+        &mut self,
+        span_font_id: FontId,
+        cosmic_id: cosmic_text::fontdb::ID,
+        weight: cosmic_text::Weight,
+    ) -> Option<FontId> {
+        let is_own = |loaded_font: &LoadedFont| {
+            loaded_font.font.id() == cosmic_id
+                && (loaded_font.weight_axis.is_none() || loaded_font.weight == weight)
+        };
+        if self.loaded_fonts.get(span_font_id.0).is_some_and(is_own) {
+            return Some(span_font_id);
+        }
+        match self.font_id_for_cosmic_id(cosmic_id, weight) {
+            std::result::Result::Ok(font_id) => Some(font_id),
+            Err(error) => {
+                log::warn!("failed to resolve cosmic font id {cosmic_id:?}: {error:#}");
+                None
+            }
         }
     }
 
@@ -2735,149 +2759,141 @@ impl CosmicTextSystemState {
         }
     }
 
-    fn promote_missing_system_fallbacks(
+    fn promote_missing_system_fallbacks<'a>(
         &mut self,
         text: &str,
         covered_len: usize,
         attrs_list: &AttrsList,
-        line: &ShapeLine,
+        words: impl IntoIterator<Item = &'a ShapeWord>,
     ) -> bool {
         if self.system_db.is_empty() {
             return false;
         }
 
         let mut word_scripts = SmallVec::<[Script; 4]>::new();
-        for span in &line.spans {
-            for word in &span.words {
-                let mut needs_check = false;
-                for glyph in &word.glyphs {
-                    if glyph.glyph_id == 0 || glyph.start >= covered_len {
-                        needs_check = true;
-                        break;
-                    }
-                    let expected_font_id = span_font_id(glyph.metadata);
-                    if self
-                        .loaded_fonts
-                        .get(expected_font_id.0)
-                        .is_none_or(|loaded| loaded.font.id() != glyph.font_id)
-                    {
-                        needs_check = true;
-                        break;
-                    }
+        for word in words {
+            let mut needs_check = false;
+            for glyph in &word.glyphs {
+                if glyph.glyph_id == 0 || glyph.start >= covered_len {
+                    needs_check = true;
+                    break;
                 }
-                if !needs_check {
-                    continue;
+                let expected_font_id = span_font_id(glyph.metadata);
+                if self
+                    .loaded_fonts
+                    .get(expected_font_id.0)
+                    .is_none_or(|loaded| loaded.font.id() != glyph.font_id)
+                {
+                    needs_check = true;
+                    break;
                 }
+            }
+            if !needs_check {
+                continue;
+            }
 
-                let mut word_scripts_computed = false;
-                let mut collect_word_scripts = |scripts: &mut SmallVec<[Script; 4]>| {
-                    if word_scripts_computed {
-                        return;
-                    }
-                    word_scripts_computed = true;
-                    scripts.clear();
-                    for g in &word.glyphs {
-                        if let Some(cluster) = text.get(g.start..g.end) {
-                            for ch in cluster.chars() {
-                                match ch.script() {
-                                    Script::Common
-                                    | Script::Inherited
-                                    | Script::Latin
-                                    | Script::Unknown => {}
-                                    script if !scripts.contains(&script) => {
-                                        scripts.push(script);
-                                    }
-                                    _ => {}
+            let mut word_scripts_computed = false;
+            let mut collect_word_scripts = |scripts: &mut SmallVec<[Script; 4]>| {
+                if word_scripts_computed {
+                    return;
+                }
+                word_scripts_computed = true;
+                scripts.clear();
+                for g in &word.glyphs {
+                    if let Some(cluster) = text.get(g.start..g.end) {
+                        for ch in cluster.chars() {
+                            match ch.script() {
+                                Script::Common
+                                | Script::Inherited
+                                | Script::Latin
+                                | Script::Unknown => {}
+                                script if !scripts.contains(&script) => {
+                                    scripts.push(script);
                                 }
+                                _ => {}
                             }
                         }
                     }
+                }
+            };
+
+            for glyph in &word.glyphs {
+                let expected_font_id =
+                    (glyph.start < covered_len).then(|| span_font_id(glyph.metadata));
+                if glyph.glyph_id != 0 {
+                    if let Some(id) = expected_font_id {
+                        if self
+                            .loaded_fonts
+                            .get(id.0)
+                            .is_some_and(|loaded| loaded.font.id() == glyph.font_id)
+                        {
+                            continue;
+                        }
+                    } else {
+                        let sans_serif = self.font_system.db().family_name(&Family::SansSerif);
+                        if self
+                            .font_system
+                            .db()
+                            .face(glyph.font_id)
+                            .is_some_and(|face| face_has_family(face, sans_serif))
+                        {
+                            continue;
+                        }
+                    }
+                }
+
+                let Some(cluster) = text.get(glyph.start..glyph.end) else {
+                    continue;
                 };
+                let mut span_attrs = None;
+                let current_active_face = (glyph.glyph_id != 0).then_some(glyph.font_id);
 
-                for glyph in &word.glyphs {
-                    let expected_font_id =
-                        (glyph.start < covered_len).then(|| span_font_id(glyph.metadata));
-                    if glyph.glyph_id != 0 {
-                        if let Some(id) = expected_font_id {
-                            if self
-                                .loaded_fonts
-                                .get(id.0)
-                                .is_some_and(|loaded| loaded.font.id() == glyph.font_id)
-                            {
-                                continue;
-                            }
-                        } else {
-                            let sans_serif = self.font_system.db().family_name(&Family::SansSerif);
-                            if self
-                                .font_system
-                                .db()
-                                .face(glyph.font_id)
-                                .is_some_and(|face| face_has_family(face, sans_serif))
-                            {
-                                continue;
-                            }
-                        }
-                    }
-
-                    let Some(cluster) = text.get(glyph.start..glyph.end) else {
+                for ch in cluster.chars() {
+                    if is_ignorable_fallback_char(ch) || self.uncovered_system_chars.contains(&ch) {
                         continue;
+                    }
+                    let (weight, style, stretch) = *span_attrs.get_or_insert_with(|| {
+                        let attrs = attrs_list.get_span(glyph.start);
+                        (attrs.weight, attrs.style, attrs.stretch)
+                    });
+                    let probe_script = match ch.script() {
+                        Script::Common | Script::Inherited | Script::Latin | Script::Unknown => {
+                            collect_word_scripts(&mut word_scripts);
+                            word_scripts.first().copied()
+                        }
+                        script => Some(script),
                     };
-                    let mut span_attrs = None;
-                    let current_active_face = (glyph.glyph_id != 0).then_some(glyph.font_id);
+                    let probe_key = SystemFallbackProbeKey {
+                        character: ch,
+                        script: probe_script,
+                        weight: weight.0,
+                        style,
+                        stretch,
+                    };
+                    if self.probed_system_fallbacks.contains(&probe_key) {
+                        continue;
+                    }
+                    if expected_font_id.is_some_and(|id| charmap_covers(&self.loaded_fonts, id, ch))
+                    {
+                        continue;
+                    }
+                    collect_word_scripts(&mut word_scripts);
 
-                    for ch in cluster.chars() {
-                        if is_ignorable_fallback_char(ch)
-                            || self.uncovered_system_chars.contains(&ch)
-                        {
-                            continue;
-                        }
-                        let (weight, style, stretch) = *span_attrs.get_or_insert_with(|| {
-                            let attrs = attrs_list.get_span(glyph.start);
-                            (attrs.weight, attrs.style, attrs.stretch)
-                        });
-                        let probe_script = match ch.script() {
-                            Script::Common
-                            | Script::Inherited
-                            | Script::Latin
-                            | Script::Unknown => {
-                                collect_word_scripts(&mut word_scripts);
-                                word_scripts.first().copied()
-                            }
-                            script => Some(script),
-                        };
-                        let probe_key = SystemFallbackProbeKey {
-                            character: ch,
-                            script: probe_script,
-                            weight: weight.0,
-                            style,
-                            stretch,
-                        };
-                        if self.probed_system_fallbacks.contains(&probe_key) {
-                            continue;
-                        }
-                        if expected_font_id
-                            .is_some_and(|id| charmap_covers(&self.loaded_fonts, id, ch))
-                        {
-                            continue;
-                        }
-                        collect_word_scripts(&mut word_scripts);
-
-                        let outcome = self.promote_system_fallback_for_char(
-                            ch,
-                            &word_scripts,
-                            weight,
-                            style,
-                            stretch,
-                            current_active_face,
-                            &[],
-                        );
-                        self.probed_system_fallbacks.insert(probe_key);
-                        match outcome {
-                            SystemFallbackOutcome::Promoted => return true,
-                            SystemFallbackOutcome::Covered => {}
-                            SystemFallbackOutcome::Uncovered => {
-                                self.uncovered_system_chars.insert(ch);
-                            }
+                    let outcome = self.promote_system_fallback_for_char(
+                        ch,
+                        &word_scripts,
+                        weight,
+                        style,
+                        stretch,
+                        current_active_face,
+                        &[],
+                    );
+                    self.probed_system_fallbacks.insert(probe_key);
+                    match outcome {
+                        SystemFallbackOutcome::Promoted => return true,
+                        SystemFallbackOutcome::Covered => {}
+                        SystemFallbackOutcome::Uncovered => {
+                            self.uncovered_system_chars.insert(ch);
                         }
                     }
                 }
@@ -2887,21 +2903,21 @@ impl CosmicTextSystemState {
         false
     }
 
-    /// Gives the letters that `line` draws in a fallback font a face of a preferred family.
+    /// Gives the letters that `words` draw in a fallback font a face of a preferred family.
     ///
     /// cosmic-text 0.19 skips a family that lacks the weight of the text, and then takes the
     /// font with the nearest weight, whatever its family. Chinese letters of semibold text
     /// come from a serif font then, and "▶" is drawn as a color emoji. Returns whether
     /// `attrs_list` has changed.
-    fn prefer_fallback_families(
+    fn prefer_fallback_families<'a>(
         &mut self,
         text: &str,
         covered_len: usize,
         attrs_list: &mut AttrsList,
-        line: &ShapeLine,
+        words: impl IntoIterator<Item = &'a ShapeWord>,
     ) -> bool {
         let mut chosen = Vec::new();
-        for word in line.spans.iter().flat_map(|span| &span.words) {
+        for word in words {
             for glyph in &word.glyphs {
                 if glyph.glyph_id == 0 || glyph.start >= covered_len {
                     continue;
@@ -3975,6 +3991,10 @@ fn has_complex_script(text: &str) -> bool {
         })
 }
 
+fn words_of(line: &ShapeLine) -> impl Iterator<Item = &ShapeWord> {
+    line.spans.iter().flat_map(|span| &span.words)
+}
+
 fn has_several_scripts(text: &str) -> bool {
     has_complex_script(text) && !letter_scripts(text).all_equal()
 }
@@ -4307,7 +4327,7 @@ mod tests {
     }
 
     /// Replaces a font's family name with another one of the same length.
-    fn rename_family(data: &[u8], from: &str, to: &str) -> Vec<u8> {
+    pub(super) fn rename_family(data: &[u8], from: &str, to: &str) -> Vec<u8> {
         let [from, to] = [from, to].map(|name| {
             let bytes = name.encode_utf16().flat_map(u16::to_be_bytes);
             bytes.collect::<Vec<_>>()
@@ -4911,7 +4931,7 @@ mod tests {
     }
 
     /// `data` with the weight class of its `OS/2` table set to `weight`.
-    fn with_weight(data: &[u8], weight: u16) -> Result<Vec<u8>> {
+    pub(super) fn with_weight(data: &[u8], weight: u16) -> Result<Vec<u8>> {
         with_os2_field(data, 4, weight)
     }
 

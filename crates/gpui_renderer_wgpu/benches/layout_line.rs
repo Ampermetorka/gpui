@@ -7,6 +7,7 @@ const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.t
 const IBM_PLEX: &[u8] =
     include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
 const TEST_EMOJI: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestEmoji.ttf");
+const TOFU: &[u8] = include_bytes!("../../gpui_visual_tests/fonts/GpuiVisualTofu.ttf");
 const NOTO_HEBREW: &[u8] =
     include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansHebrew-Regular.ttf");
 
@@ -56,6 +57,8 @@ fn bench_layout_line(c: &mut Criterion) {
             Cow::Borrowed(LILEX),
             Cow::Borrowed(IBM_PLEX),
             Cow::Borrowed(TEST_EMOJI),
+            // Draws the Chinese text.
+            Cow::Borrowed(TOFU),
         ])
         .unwrap();
 
@@ -89,6 +92,12 @@ fn bench_layout_line(c: &mut Criterion) {
         font_id: runs_cyrillic[0].font_id,
     }];
 
+    let text_chinese = "今天天气很好，我们下午三点在地铁站见面，然后一起去公园吧！ OK?";
+    let runs_chinese = vec![FontRun {
+        len: text_chinese.len(),
+        font_id: runs_cyrillic[0].font_id,
+    }];
+
     let runs_no_fallback = vec![FontRun {
         len: text.len(),
         font_id: font_id_no_fallback,
@@ -118,6 +127,10 @@ fn bench_layout_line(c: &mut Criterion) {
 
     group.bench_function("message_with_emoji", |b| {
         b.iter(|| system.layout_line(text_emoji, px(14.0), &runs_emoji))
+    });
+
+    group.bench_function("chinese_message", |b| {
+        b.iter(|| system.layout_line(text_chinese, px(14.0), &runs_chinese))
     });
 
     group.bench_function("mixed_direction_paragraphs", |b| {
