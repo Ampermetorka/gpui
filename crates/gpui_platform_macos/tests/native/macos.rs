@@ -11,7 +11,7 @@ use gpui::{Menu, MenuItem, SystemMenuType};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::{MainThreadMarker, class, msg_send};
 use objc2_app_kit::{NSApplication, NSCursor, NSMenu, NSView};
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName};
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName, NSPoint};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
@@ -336,6 +336,36 @@ async fn open_window(show: bool, cx: &mut AsyncApp) -> WindowHandle<EmptyView> {
     cx.open_window(options, |_, cx| cx.new(|_| EmptyView))
         .await
         .unwrap()
+}
+
+#[test]
+async fn the_input_region_limits_which_clicks_a_window_gets(cx: &mut AsyncApp) {
+    let handle = open_window(false, cx).await;
+    handle
+        .update(cx, |_, window, _| {
+            let view = native_view(window);
+            let native = view.window().unwrap();
+            // SAFETY: The view is attached to its window, whose views stay alive.
+            let superview = unsafe { view.superview() }.unwrap();
+            let height = f32::from(window.viewport_size().height);
+            let hits = |x: f32, y: f32| {
+                let position = NSPoint::new(x.into(), (height - y).into());
+                view.hitTest(superview.convertPoint_fromView(position, None))
+                    .is_some()
+            };
+            let rect = Bounds::new(point(px(20.), px(15.)), size(px(60.), px(40.)));
+
+            assert!(!native.ignoresMouseEvents() && hits(10., 10.));
+            window.set_input_region(Some(&[rect]));
+            assert!(!native.ignoresMouseEvents());
+            assert!(hits(21., 16.) && hits(79., 54.));
+            assert!(!hits(10., 10.) && !hits(50., 60.) && !hits(81., 35.));
+            window.set_input_region(Some(&[]));
+            assert!(native.ignoresMouseEvents() && !hits(50., 35.));
+            window.set_input_region(None);
+            assert!(!native.ignoresMouseEvents() && hits(10., 10.));
+        })
+        .unwrap();
 }
 
 #[test]
