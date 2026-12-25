@@ -278,6 +278,22 @@ impl WindowRenderer {
         }
     }
 
+    /// Says whether the user is dragging an edge of the window.
+    ///
+    /// Until that ends, the window keeps its textures while it fits into them. Only call this for a
+    /// window that can show the part that [`frame_crop`](Self::frame_crop) returns.
+    pub fn set_resizing(&mut self, is_resizing: bool) {
+        if let Some(renderer) = self.ready_mut() {
+            renderer.set_resizing(is_resizing);
+        }
+    }
+
+    /// The part of the textures that the next frame covers, from their top left corner, unless it
+    /// covers all of them.
+    pub fn frame_crop(&self) -> Option<Size<DevicePixels>> {
+        self.ready().and_then(SurfaceRenderer::frame_crop)
+    }
+
     pub fn draw(&mut self, scene: &Scene) -> bool {
         self.ready_mut()
             .is_some_and(|renderer| renderer.draw(scene))
