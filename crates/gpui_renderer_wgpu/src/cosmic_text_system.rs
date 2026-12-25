@@ -47,7 +47,7 @@ use std::{
 };
 use swash::{
     scale::{Render, ScaleContext, Source, StrikeWith, outline::Outline},
-    zeno::{Format, Mask, Origin, Placement, Scratch, Style as ZenoStyle, Vector},
+    zeno::{Format, Mask, Origin, Placement, Scratch, Style as ZenoStyle, Transform, Vector},
 };
 use unicode_properties::{EmojiStatus, UnicodeEmoji as _};
 use unicode_script::{Script, UnicodeScript as _};
@@ -68,6 +68,7 @@ pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>, Mutex<Rasterizer>);
 struct RasterFont {
     font: Arc<CosmicTextFont>,
     coords: Vec<swash::NormalizedCoord>,
+    slanted: bool,
     hinted_sizes: crate::hinted_sizes::HintedSizes,
 }
 
@@ -114,10 +115,13 @@ impl Rasterizer {
             .normalized_coords(&raster_font.coords)
             .build();
         let glyph = u16::try_from(glyph_id.0)?;
-        let outline = scaler
+        let mut outline = scaler
             .scale_color_outline(glyph)
             .or_else(|| scaler.scale_outline(glyph))
             .context("glyph has no scalable outline")?;
+        if raster_font.slanted {
+            outline.transform(&SLANT);
+        }
         let bounds = outline.bounds();
         Ok(Bounds::from_corners(
             point(bounds.min.x, bounds.min.y),
@@ -177,6 +181,9 @@ impl Rasterizer {
                 if scaler.has_outlines()
                     && scaler.scale_outline_into(glyph_id, &mut self.scratch_outline)
                 {
+                    if raster_font.slanted {
+                        self.scratch_outline.transform(&SLANT);
+                    }
                     self.outlines.insert(key, self.scratch_outline.clone());
                 }
             }
@@ -365,6 +372,16 @@ impl Rasterizer {
     }
 }
 
+/// Slants the glyphs of a family without an italic face, as much as Skia does.
+const SLANT: Transform = Transform {
+    xx: 1.,
+    xy: 0.,
+    yx: 0.25,
+    yy: 1.,
+    x: 0.,
+    y: 0.,
+};
+
 fn outline_key(params: &RenderGlyphParams) -> OutlineKey {
     let pixel_size = f32::from(params.font_size) * params.scale_factor;
     OutlineKey::new(params.font_id, params.glyph_id, pixel_size)
@@ -502,6 +519,8 @@ struct LoadedFontKey {
     weight: u16,
     /// The weight the font was requested at, which its fallback faces follow.
     requested_weight: u16,
+    /// Whether an upright face stands in for an italic one.
+    slanted: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -739,6 +758,9 @@ struct LoadedFont {
     /// The variation coordinates `weight` is drawn with; none for a face
     /// without a weight axis.
     coords: Vec<swash::NormalizedCoord>,
+    /// Whether the glyphs of this upright face are drawn slanted, because the family has no
+    /// italic face. Bitmaps and color glyphs stay upright.
+    slanted: bool,
 }
 
 /// The normalized variation coordinates that draw `font` at `weight`.
@@ -946,6 +968,7 @@ impl CosmicTextSystem {
                 .map(|loaded| RasterFont {
                     font: Arc::clone(&loaded.font),
                     coords: loaded.coords.clone(),
+                    slanted: loaded.slanted,
                     hinted_sizes: Default::default(),
                 })
                 .collect()
@@ -1036,6 +1059,10 @@ impl PlatformTextSystem for CosmicTextSystem {
         let database_id = state
             .resolve_active_database_id(chosen.database_id, chosen.from_system_db)
             .context("Could not load font")?;
+        let slanted = font.style != gpui::FontStyle::Normal
+            && state
+                .face_for(chosen.database_id, chosen.from_system_db)
+                .is_some_and(|face| face.style == Style::Normal);
         let requested_weight = cosmic_weight(font.weight);
         let weight = chosen
             .weight_axis
@@ -1052,6 +1079,7 @@ impl PlatformTextSystem for CosmicTextSystem {
                 font: key.clone(),
                 weight: weight.0,
                 requested_weight: weight.0,
+                slanted,
             };
             if let Some(&font_id) = state.loaded_font_ids_by_key.get(&base_key) {
                 if has_requested_fallbacks
@@ -1076,6 +1104,7 @@ impl PlatformTextSystem for CosmicTextSystem {
                 font: key.clone(),
                 weight: weight.0,
                 requested_weight: requested_weight.0,
+                slanted,
             };
             if let Some(&font_id) = state.loaded_font_ids_by_key.get(&requested_key)
                 && state.loaded_fonts[font_id.0].user_fallback_chain_generation == fonts_generation
@@ -1087,6 +1116,7 @@ impl PlatformTextSystem for CosmicTextSystem {
                 font: key.clone(),
                 weight: weight.0,
                 requested_weight: weight.0,
+                slanted,
             };
             if let Some(&font_id) = state.loaded_font_ids_by_key.get(&empty_chain_key) {
                 let loaded = &state.loaded_fonts[font_id.0];
@@ -1114,6 +1144,7 @@ impl PlatformTextSystem for CosmicTextSystem {
             font: key,
             weight: weight.0,
             requested_weight: stored_requested_weight.0,
+            slanted,
         };
         if let Some(&font_id) = state.loaded_font_ids_by_key.get(&loaded_key) {
             let loaded = &mut state.loaded_fonts[font_id.0];
@@ -1148,6 +1179,7 @@ impl PlatformTextSystem for CosmicTextSystem {
             requested_weight: stored_requested_weight,
             weight_axis: chosen.weight_axis,
             coords,
+            slanted,
         });
         state.loaded_font_ids_by_key.insert(loaded_key, font_id);
         Ok(font_id)
@@ -1701,6 +1733,7 @@ impl CosmicTextSystemState {
             font: FontKey::new(candidate.family.clone(), candidate.features.clone(), None),
             weight: candidate.weight.0,
             requested_weight: candidate.weight.0,
+            slanted: false,
         };
         if let Some(&font_id) = self.loaded_font_ids_by_key.get(&key) {
             candidate.loaded_font_id.store(font_id.0, Ordering::Relaxed);
@@ -1733,6 +1766,7 @@ impl CosmicTextSystemState {
             requested_weight: candidate.weight,
             weight_axis: candidate.weight_axis,
             coords,
+            slanted: false,
         });
         self.loaded_font_ids_by_key.insert(key, font_id);
         candidate.loaded_font_id.store(font_id.0, Ordering::Relaxed);
@@ -1840,6 +1874,7 @@ impl CosmicTextSystemState {
         }
         if let Some(ix) = self.loaded_fonts.iter().position(|loaded_font| {
             loaded_font.font.id() == id
+                && !loaded_font.slanted
                 && loaded_font
                     .weight_axis
                     .is_none_or(|axis| loaded_font.weight == axis.clamp(weight))
@@ -1885,6 +1920,7 @@ impl CosmicTextSystemState {
                 requested_weight: weight,
                 weight_axis,
                 coords,
+                slanted: false,
             });
             self.font_ids_by_cosmic_id.insert((id, asked.0), font_id);
             if let Some(clamped) = clamped
@@ -4922,7 +4958,8 @@ mod tests {
                 ..regular.clone()
             };
             let font_id = text_system.font_id(&requested)?;
-            assert_eq!(font_id, regular_id);
+            // Slanted text has a font of its own, drawn with the same face.
+            assert_eq!(font_id == regular_id, style == gpui::FontStyle::Normal);
             assert_eq!(
                 text_system.font_weight_and_style(font_id)?,
                 (gpui::FontWeight::NORMAL, gpui::FontStyle::Normal)
@@ -5089,6 +5126,54 @@ mod tests {
             start = end;
         }
         assert_eq!(start, text.len());
+    }
+
+    #[test]
+    fn italic_text_is_slanted_when_the_family_has_no_italic_face() -> Result<()> {
+        let system = text_system()?;
+        system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+        let text = "Hill";
+        let line = |font: &Font| -> Result<_> {
+            let font_id = system.font_id(font)?;
+            let runs = [FontRun {
+                len: text.len(),
+                font_id,
+            }];
+            let layout = system.layout_line(text, gpui::px(32.), &runs);
+            assert_eq!(layout.runs.len(), 1);
+            assert_eq!(layout.runs[0].font_id, font_id);
+            let glyph = layout.runs[0].glyphs.iter().next().context("no glyph")?.id;
+            let bounds = system.typographic_bounds(font_id, glyph)?;
+            let raster = system.glyph_raster_bounds(&RenderGlyphParams {
+                font_id,
+                glyph_id: glyph,
+                font_size: gpui::px(32.),
+                subpixel_variant: point(0, 0),
+                scale_factor: 1.,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            })?;
+            Ok((font_id, layout.width, bounds, raster))
+        };
+        // The upright text keeps its face, whichever is used first.
+        let slanted = line(&gpui::font("Lilex").italic())?;
+        let upright = line(&gpui::font("Lilex"))?;
+        assert_ne!(slanted.0, upright.0);
+        assert_eq!(slanted.1, upright.1);
+        assert_eq!(slanted.2.size.height, upright.2.size.height);
+        let shift = slanted.2.size.width - upright.2.size.width;
+        assert!((shift - upright.2.size.height * 0.25).abs() < 1., "{shift}");
+        assert_eq!(slanted.3.size.height, upright.3.size.height);
+        assert!(slanted.3.size.width.0 >= upright.3.size.width.0 + 5);
+
+        // A family with an italic face uses it.
+        system.add_fonts(vec![Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf"
+        ))])?;
+        let italic = system.font_id(&gpui::font("IBM Plex Sans").italic())?;
+        assert!(!system.0.read().loaded_font(italic).slanted);
+        Ok(())
     }
 
     #[test]
