@@ -119,6 +119,14 @@ impl TestClient {
         self.try_dispatch().expect("event loop");
     }
 
+    /// Like `dispatch`, but waits until a timer runs out or something else happens.
+    pub(in crate::linux::wayland) fn wait_for_event(&mut self) {
+        let limit = Duration::from_secs(10);
+        self.event_loop
+            .dispatch(limit, &mut ())
+            .expect("event loop");
+    }
+
     /// Like `dispatch`, for a connection that may have failed.
     pub(super) fn try_dispatch(&mut self) -> calloop::Result<()> {
         self.event_loop.dispatch(Duration::ZERO, &mut ())

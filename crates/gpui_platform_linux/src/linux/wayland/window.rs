@@ -1590,11 +1590,7 @@ impl WaylandWindowStatePtr {
     fn complete_frame(&self) {
         let mut state = self.state.borrow_mut();
 
-        let frame_loop = self.frame_loop.get();
-        if frame_loop == FrameLoop::AwaitingCallback {
-            return;
-        }
-
+        // A frame that lost the GPU may not have reached the compositor, which then never calls back.
         if state
             .renderer
             .as_ref()
@@ -1602,6 +1598,11 @@ impl WaylandWindowStatePtr {
         {
             self.frame_loop.set(FrameLoop::Parked);
             state.client.schedule_gpu_recovery();
+            return;
+        }
+
+        let frame_loop = self.frame_loop.get();
+        if frame_loop == FrameLoop::AwaitingCallback {
             return;
         }
 
